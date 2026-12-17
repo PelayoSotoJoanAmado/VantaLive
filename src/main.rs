@@ -84,9 +84,11 @@ fn main() {
         let secs = arg_value(&args, "--secs")
             .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(3)
-            .clamp(1, 30);
+            .clamp(1, 60);
         let out_dir = arg_value(&args, "--out").unwrap_or_else(|| "dist".to_string());
-        let code = match run_windows_selftest(&out_dir, secs) {
+        let capture_display = flag(&args, "--display");
+        let fps = if flag(&args, "--60") { 60 } else { 30 };
+        let code = match run_windows_selftest(&out_dir, secs, fps, capture_display) {
             Ok(()) => 0,
             Err(err) => {
                 eprintln!("[ERROR] Windows selftest failed: {err}");
@@ -97,7 +99,7 @@ fn main() {
         std::process::exit(code);
     }
     println!(
-        "Midulive {} — Windows port ({}) — usa `--selftest --secs 3` para grabar un MP4 de prueba por GPU",
+        "Midulive {} — Windows port ({}) — usa `--selftest --display --secs 5` para grabar tu pantalla por GPU a MP4",
         env!("CARGO_PKG_VERSION"),
         platform::windows::BACKEND_NAME,
     );
@@ -105,19 +107,26 @@ fn main() {
 }
 
 #[cfg(target_os = "windows")]
-fn run_windows_selftest(out_dir: &str, secs: u32) -> Result<(), String> {
+fn run_windows_selftest(
+    out_dir: &str,
+    secs: u32,
+    fps: u32,
+    capture_display: bool,
+) -> Result<(), String> {
     use engine::flv::{self, StreamInfo};
     use engine::output::{Headers, OutputWorkers};
     use engine::recorder::Recorder;
+    use platform::windows::capture::DesktopCapture;
     use platform::windows::gpu::GpuDevice;
     use platform::windows::h264_encoder::{H264EncoderConfig, WindowsH264Encoder};
     use std::sync::Arc;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
-    let width = 1280u32;
-    let height = 720u32;
-    let fps = 30u32;
-    let bitrate_kbps = 4_000u32;
+    let (width, height, bitrate_kbps) = if capture_display {
+        (1920u32, 1080u32, if fps >= 60 { 8_000u32 } else { 6_000u32 })
+    } else {
+        (1280u32, 720u32, 4_000u32)
+    };
 
     let gpu = GpuDevice::new()?;
     let ginfo = gpu.info();
@@ -125,6 +134,15 @@ fn run_windows_selftest(out_dir: &str, secs: u32) -> Result<(), String> {
         "GPU: {} (VRAM {} MB, video_support={})",
         ginfo.name, ginfo.dedicated_video_memory_mb, ginfo.video_support
     );
+
+    let mut desktop = if capture_display {
+        let cap = DesktopCapture::new(&gpu, width, height)?;
+        let (dw, dh) = cap.desktop_size();
+        println!("Capture: DXGI Desktop Duplication ({dw}x{dh} -> {width}x{height} NV12 on GPU)");
+        Some(cap)
+    } else {
+        None
+    };
 
     let cfg = H264EncoderConfig {
         width,
@@ -157,6 +175,7 @@ fn run_windows_selftest(out_dir: &str, secs: u32) -> Result<(), String> {
     let mp4_path = recorder.path.clone();
 
     let total_input_frames = secs * fps;
+    let frame_period = Duration::from_nanos(1_000_000_000 / u64::from(fps));
     let started = Instant::now();
     let mut encoded_frames = 0u32;
 
@@ -185,11 +204,33 @@ fn run_windows_selftest(out_dir: &str, secs: u32) -> Result<(), String> {
         }
     };
 
-    for i in 0..total_input_frames {
-        let tex = WindowsH264Encoder::make_test_nv12_texture(&gpu, width, height, i)?;
-        let pts_ms = (u64::from(i) * 1000 / u64::from(fps)) as u32;
-        let frames = encoder.encode_texture(&tex, pts_ms)?;
-        push_encoded(frames, &mut encoded_frames);
+    if let Some(cap) = desktop.as_mut() {
+        // Espera breve inicial para asegurar que el primer frame real del escritorio esté en VRAM.
+        for _ in 0..10 {
+            let _ = cap.capture_nv12(20)?;
+            if cap.has_captured_frame() {
+                break;
+            }
+        }
+        let rec_start = Instant::now();
+        for i in 0..total_input_frames {
+            let target_time = rec_start + frame_period * i;
+            let now = Instant::now();
+            if target_time > now {
+                std::thread::sleep(target_time - now);
+            }
+            let tex = cap.capture_nv12(4)?;
+            let pts_ms = (u64::from(i) * 1000 / u64::from(fps)) as u32;
+            let frames = encoder.encode_texture(tex, pts_ms)?;
+            push_encoded(frames, &mut encoded_frames);
+        }
+    } else {
+        for i in 0..total_input_frames {
+            let tex = WindowsH264Encoder::make_test_nv12_texture(&gpu, width, height, i)?;
+            let pts_ms = (u64::from(i) * 1000 / u64::from(fps)) as u32;
+            let frames = encoder.encode_texture(&tex, pts_ms)?;
+            push_encoded(frames, &mut encoded_frames);
+        }
     }
     let tail = encoder.finish()?;
     push_encoded(tail, &mut encoded_frames);
