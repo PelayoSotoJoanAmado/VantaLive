@@ -1,0 +1,31 @@
+# Midulive Windows Port — AGENTS.md
+
+Guía operativa para agentes trabajando en el port de **Midulive** (Rust, originalmente macOS 14+ / Apple Silicon) hacia **Windows**.
+
+## 1. Arquitectura y fronteras
+- **Regla de oro de seguridad:** `src/main.rs` declara `#![forbid(unsafe_code)]`. Todo FFI `unsafe` (macOS o futuro Windows Win32/COM/DirectX) vive exclusivamente en `crates/platform/` con comentario `// SAFETY:`.
+- **Núcleo portable (Rust puro):** `src/config.rs`, `src/i18n.rs`, `src/oauth.rs`, `src/twitch/`, `src/youtube/`, `src/engine/rtmp.rs`, `src/engine/flv.rs`, `src/engine/output.rs`, `src/engine/recorder.rs`.
+- **Capa nativa macOS a abstraer/reemplazar en Windows:**
+  - Compositor GPU: `Metal` + `IOSurface` → Direct3D 11/12 o `wgpu`
+  - Encoding: `VideoToolbox` → Media Foundation / NVENC / AMF / QuickSync
+  - Captura: `ScreenCaptureKit` + `AVFoundation` → `Windows.Graphics.Capture` + WASAPI + Media Foundation
+  - Audio AAC: `AudioToolbox` → Media Foundation AAC / encoder portable
+  - Web source: `WKWebView` → WebView2
+  - Segmentación de fondo: `Vision` → opcional en v1 (futuro ONNX Runtime / DirectML)
+  - UI: `vendor/gpui-pre-apple` (Metal) → evaluar backend Windows de GPUI
+
+## 2. Principios de ingeniería (estilo `pstack`)
+1. **Inspecciona antes de editar:** lee el código y corre scripts de diagnóstico antes de proponer cambios.
+2. **Separa lo determinista de lo no determinista:** nunca escanees manualmente 50 archivos si existe un script en `.agents/skills/*/scripts/`. Usa scripts para inventarios, compilación y tests; reserva el razonamiento para diseño de `trait`s y debugging.
+3. **Verificación obligatoria (`VERIFY`):** ninguna tarea está terminada sin verificación ejecutable (`cargo check`, `cargo test`, o salida real de un script de verificación). Si el toolchain de Rust aún no está instalado, repórtalo explícitamente en vez de asumir que compila.
+4. **Cambios incrementales y limpios:** arregla causas raíz, no parches superficiales. Mantén los diffs pequeños y enfocados por fase.
+5. **Licencia y marca:** este repo es GPL-3.0 con términos adicionales (`NOTICE.md`, `TRADEMARKS.md`). Cualquier distribución de fork debe acreditar *"Based on Midulive by midudev"* y usar nombre e ícono propios.
+
+## 3. Convenciones del código
+- **Idioma en UI:** toda cadena visible usa `tr("Español", "English")` o `trf!(...)`. Logs y CLI (`--selftest`) van en inglés.
+- **Comandos de verificación (cuando Rust esté instalado):**
+  - `cargo check --workspace`
+  - `cargo test`
+  - `cargo clippy -p midulive-platform -- -W clippy::undocumented_unsafe_blocks`
+- **Auditoría determinista de acoplamiento macOS:**
+  - `python .agents/skills/macos-port-audit/scripts/audit_macos_coupling.py`

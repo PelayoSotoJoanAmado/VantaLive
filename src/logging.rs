@@ -119,6 +119,7 @@ pub fn init() {
             let spawned = std::thread::Builder::new()
                 .name("midulive-log".into())
                 .spawn(move || {
+                    #[cfg(target_os = "macos")]
                     platform::process::set_thread_qos(platform::process::ThreadQos::Utility);
                     writer(rx, file)
                 });

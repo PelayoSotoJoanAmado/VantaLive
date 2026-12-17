@@ -173,6 +173,7 @@ impl Recorder {
 const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const SPACE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
+#[cfg(unix)]
 fn check_free_space(dir: &Path) -> std::io::Result<()> {
     let Ok(stats) = rustix::fs::statvfs(dir) else { return Ok(()) };
     let free = stats.f_bavail.saturating_mul(stats.f_frsize);
@@ -183,6 +184,12 @@ fn check_free_space(dir: &Path) -> std::io::Result<()> {
             "Low disk space ({gb:.1} GB): recording closed"
         )));
     }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_free_space(_dir: &Path) -> std::io::Result<()> {
+    // TODO(windows): comprobar espacio libre con GetDiskFreeSpaceExW en crates/platform.
     Ok(())
 }
 
@@ -1111,6 +1118,7 @@ mod tests {
     /// Con VideoToolbox de verdad: dos sesiones con perfiles distintos (otro
     /// SPS) en el mismo MP4. `MIDULIVE_MP4_OUT` guarda el archivo para
     /// decodificarlo (p. ej. `ffmpeg -v error -i ARCHIVO -f null -`).
+    #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "VideoToolbox; deja el MP4 en MIDULIVE_MP4_OUT"]
     fn codec_change_mid_recording_with_real_encoders() {

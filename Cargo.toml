@@ -13,10 +13,20 @@ bytes = "1.12.1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crossbeam-channel = "0.5.17"
 dirs = "7.0.0"
-dispatch2 = "0.3.1"
 getrandom = "0.3"
-gpui-kit = "0.10.0"
 log = "0.4.35"
+parking_lot = "0.13.0"
+platform = { package = "midulive-platform", path = "crates/platform" }
+rustls = "0.23"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11"
+tempfile = "3.27.0"
+webpki-roots = "1.0.12"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = "0.3.1"
+gpui-kit = "0.10.0"
 objc2 = "0.6"
 objc2-app-kit = "0.3"
 objc2-core-foundation = "0.3"
@@ -26,15 +36,7 @@ objc2-core-media = "0.3"
 objc2-core-video = { version = "0.3", features = ["objc2-io-surface"] }
 objc2-foundation = "0.3"
 objc2-metal = { version = "0.3", features = ["objc2-io-surface"] }
-parking_lot = "0.13.0"
-platform = { package = "midulive-platform", path = "crates/platform" }
 rustix = { version = "1", features = ["event", "fs"] }
-rustls = "0.23"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-sha2 = "0.11"
-tempfile = "3.27.0"
-webpki-roots = "1.0.12"
 
 [workspace]
 members = ["crates/platform"]
@@ -64,7 +66,7 @@ lto = "fat"
 codegen-units = 1
 strip = true
 
-[dev-dependencies]
+[target.'cfg(target_os = "macos")'.dev-dependencies]
 gpui-pre-apple = { version = "=0.3.12", features = ["test-support"] }
 # test-support directo sobre GPUI (la feature equivalente de gpui-kit arrastra un backend incompatible).
 gpui-pre = { version = "=0.3.12", features = ["test-support"] }

@@ -11,13 +11,20 @@ mod config;
 mod engine;
 mod logging;
 mod oauth;
+#[cfg(target_os = "macos")]
 mod obs_import;
+#[cfg(target_os = "macos")]
 mod selftest;
+#[cfg(target_os = "macos")]
 mod twitch;
+#[cfg(target_os = "macos")]
 mod update;
+#[cfg(target_os = "macos")]
 mod youtube;
+#[cfg(target_os = "macos")]
 mod ui;
 
+#[cfg(target_os = "macos")]
 fn main() {
     // WebKit (fuentes de navegador) usa en este proceso su propio asignador, cuyo
     // hilo de limpieza suspende periódicamente todos los hilos (también los de
@@ -64,18 +71,37 @@ fn main() {
     ui::run();
 }
 
+#[cfg(target_os = "windows")]
+fn main() {
+    logging::init();
+    log::info!(
+        "Midulive {} · Windows ({})",
+        env!("CARGO_PKG_VERSION"),
+        platform::windows::BACKEND_NAME,
+    );
+    println!(
+        "Midulive {} — Windows port ({}) — portable core ready",
+        env!("CARGO_PKG_VERSION"),
+        platform::windows::BACKEND_NAME,
+    );
+    logging::flush();
+}
+
 /// ¿Está la opción `name` entre los argumentos?
+#[cfg(target_os = "macos")]
 fn flag(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
 }
 
 /// El valor de la opción `name` (el argumento que la sigue).
+#[cfg(target_os = "macos")]
 fn arg_value(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
 }
 
 /// Reemplaza el proceso por el mismo ejecutable, con los mismos argumentos y
 /// `key=value` en el entorno. Sólo vuelve si no se pudo (y se sigue sin ella).
+#[cfg(target_os = "macos")]
 fn relaunch_with_env(key: &str, value: &str) {
     use std::os::unix::process::CommandExt;
     let Ok(exe) = std::env::current_exe() else { return };
