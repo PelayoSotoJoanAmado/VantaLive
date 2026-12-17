@@ -15,7 +15,7 @@ Guía operativa para agentes trabajando en el port de **Midulive** (Rust, origin
   - UI: `vendor/gpui-pre-apple` (Metal) → evaluar backend Windows de GPUI
 
 ## 2. Principios de ingeniería (estilo `pstack`)
-1. **Inspecciona antes de editar:** lee el código y corre scripts de diagnóstico antes de proponer cambios.
+1. **Inspecciona antes de editar:** lee `docs/WINDOWS_ROADMAP.md`, revisa `git log -n 5 --oneline` y corre scripts de diagnóstico antes de proponer cambios. Al cerrar un hito, marca `[x]` en `docs/WINDOWS_ROADMAP.md`.
 2. **Separa lo determinista de lo no determinista:** nunca escanees manualmente 50 archivos si existe un script en `.agents/skills/*/scripts/`. Usa scripts para inventarios, compilación y tests; reserva el razonamiento para diseño de `trait`s y debugging.
 3. **Verificación obligatoria (`VERIFY`):** ninguna tarea está terminada sin verificación ejecutable (`cargo check`, `cargo test`, o salida real de un script de verificación). Si el toolchain de Rust aún no está instalado, repórtalo explícitamente en vez de asumir que compila.
 4. **Cambios incrementales y limpios:** arregla causas raíz, no parches superficiales. Mantén los diffs pequeños y enfocados por fase.

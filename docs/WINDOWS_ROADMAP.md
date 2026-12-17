@@ -1,0 +1,26 @@
+# Midulive Windows Port — Roadmap
+
+Estado vivo del port de Midulive (macOS → Windows) en la rama `windows-port`.
+**Regla:** al cerrar cualquier hito, marca `[x]` aquí con su commit SHA y verifica con `python .agents/skills/verify-midulive/scripts/verify.py --all`.
+
+## Fase 1 — Base de compilación y núcleo portable
+- [x] **Hito 1:** Condicionar `build.rs` y `crates/platform` para Windows (`x86_64-pc-windows-msvc`). (`e5202a9`)
+- [x] **Hito 2:** Compilar y pasar tests del núcleo portable (`config`, `i18n`, `oauth`, `flv`, `rtmp`, `output`, `recorder` MP4, `voice`) en Windows + corregir URLs `file:///` en `src/config.rs`. (`e5202a9`)
+
+## Fase 2 — Grabador nativo GPU zero-copy en Windows (CLI / `--selftest`)
+- [x] **Hito 3.1:** Dispositivo Direct3D 11 hardware (`video_support=true`) + detector Media Foundation H.264/HEVC (`AMDh264Encoder`). (`0ca3a4c`)
+- [x] **Hito 3.2:** Encoder H.264 hardware (`IMFDXGIDeviceManager` zero-copy NV12 → AVCC) conectado al muxer MP4 nativo (`--selftest`). (`0ca3a4c`)
+- [x] **Hito 3.3:** Captura real de pantalla DXGI Desktop Duplication + conversión BGRA→NV12 en GPU (`ID3D11VideoProcessor`, `--selftest --display`). (`135bccd`)
+- [x] **Hito 3.4:** Audio real del sistema (WASAPI loopback) + encoder AAC-LC Media Foundation sincronizado en MP4 A/V. (`da8b86a`)
+- [x] **Verificación:** Skill determinista `.agents/skills/verify-midulive/` con auditoría binaria de boxes MP4 (`ftyp`, `mdat`, `moov`, `avc1`, `mp4a`). (`d7e3599`)
+- [x] **Hito 3.5:** Enumeración de dispositivos DXGI/WASAPI (`--selftest --list`) y comprobación real de espacio libre en disco (`GetDiskFreeSpaceExW`). (`f380b00`)
+- [ ] **Hito 3.6:** Mezclador de audio Windows (WASAPI loopback + micrófono `--mic`, integrando `src/engine/voice.rs` y protección anti-clipping).
+- [ ] **Hito 3.7:** Captura de cámara web (Media Foundation `IMFSourceReader`) y captura de ventana específica (`Windows.Graphics.Capture`).
+
+## Fase 3 — Interfaz gráfica (UI) en Windows
+- [ ] **Hito 4.1:** Plan técnico de UI Windows (`docs/WINDOWS_UI_PLAN.md`): evaluar GPUI backend Windows (D3D11/Direct2D) vs UI nativa ligera v1 para grabador.
+- [ ] **Hito 4.2:** Ventana funcional v1 en Windows (preview en vivo, selector de monitor/audio, botón Grabar/Detener).
+
+## Fase 4 — Multistream y paridad completa
+- [ ] **Hito 5.1:** Conectar `rtmp.rs`, `output.rs`, `twitch/` y `youtube/` al motor Windows (multistream simultáneo + grabación).
+- [ ] **Hito 5.2:** Fuentes avanzadas (WebView2 para navegador, texto/overlays, segmentación de fondo opcional DirectML/ONNX).
