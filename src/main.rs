@@ -79,22 +79,146 @@ fn main() {
         env!("CARGO_PKG_VERSION"),
         platform::windows::BACKEND_NAME,
     );
+    let args: Vec<String> = std::env::args().collect();
+    if flag(&args, "--selftest") {
+        let secs = arg_value(&args, "--secs")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(3)
+            .clamp(1, 30);
+        let out_dir = arg_value(&args, "--out").unwrap_or_else(|| "dist".to_string());
+        let code = match run_windows_selftest(&out_dir, secs) {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("[ERROR] Windows selftest failed: {err}");
+                1
+            }
+        };
+        logging::flush();
+        std::process::exit(code);
+    }
     println!(
-        "Midulive {} — Windows port ({}) — portable core ready",
+        "Midulive {} — Windows port ({}) — usa `--selftest --secs 3` para grabar un MP4 de prueba por GPU",
         env!("CARGO_PKG_VERSION"),
         platform::windows::BACKEND_NAME,
     );
     logging::flush();
 }
 
+#[cfg(target_os = "windows")]
+fn run_windows_selftest(out_dir: &str, secs: u32) -> Result<(), String> {
+    use engine::flv::{self, StreamInfo};
+    use engine::output::{Headers, OutputWorkers};
+    use engine::recorder::Recorder;
+    use platform::windows::gpu::GpuDevice;
+    use platform::windows::h264_encoder::{H264EncoderConfig, WindowsH264Encoder};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    let width = 1280u32;
+    let height = 720u32;
+    let fps = 30u32;
+    let bitrate_kbps = 4_000u32;
+
+    let gpu = GpuDevice::new()?;
+    let ginfo = gpu.info();
+    println!(
+        "GPU: {} (VRAM {} MB, video_support={})",
+        ginfo.name, ginfo.dedicated_video_memory_mb, ginfo.video_support
+    );
+
+    let cfg = H264EncoderConfig {
+        width,
+        height,
+        fps,
+        bitrate_bps: bitrate_kbps * 1000,
+    };
+    let mut encoder = WindowsH264Encoder::new(&gpu, cfg)?;
+    println!(
+        "Encoder: H.264 {} ({}x{}@{}fps, {} kbps)",
+        if encoder.is_hardware() { "hardware" } else { "software" },
+        width,
+        height,
+        fps,
+        bitrate_kbps
+    );
+
+    let info = StreamInfo {
+        width,
+        height,
+        fps,
+        video_kbps: bitrate_kbps,
+        audio_kbps: 0,
+        hevc: false,
+    };
+    let workers = OutputWorkers::default();
+    let noop_kf = Arc::new(|_, _| {});
+    let recorder = Recorder::start(out_dir, info, Headers::default(), noop_kf, &workers)
+        .map_err(|e| format!("Recorder::start failed: {e}"))?;
+    let mp4_path = recorder.path.clone();
+
+    let total_input_frames = secs * fps;
+    let started = Instant::now();
+    let mut encoded_frames = 0u32;
+
+    let push_encoded = |frames: Vec<platform::windows::h264_encoder::EncodedFrame>,
+                        encoded_frames: &mut u32| {
+        for f in frames {
+            if let Some(avcc) = f.avcc_header {
+                let hdr = flv::video_sequence_header_track(&avcc, false, 0);
+                recorder.push(&hdr);
+            }
+            if let Some(pkt) = flv::video_frame_track(
+                f.avcc_data.len(),
+                f.keyframe,
+                f.pts_ms,
+                0,
+                false,
+                0,
+                |dst| {
+                    dst.extend_from_slice(&f.avcc_data);
+                    true
+                },
+            ) {
+                recorder.push(&pkt);
+                *encoded_frames += 1;
+            }
+        }
+    };
+
+    for i in 0..total_input_frames {
+        let tex = WindowsH264Encoder::make_test_nv12_texture(&gpu, width, height, i)?;
+        let pts_ms = (u64::from(i) * 1000 / u64::from(fps)) as u32;
+        let frames = encoder.encode_texture(&tex, pts_ms)?;
+        push_encoded(frames, &mut encoded_frames);
+    }
+    let tail = encoder.finish()?;
+    push_encoded(tail, &mut encoded_frames);
+
+    drop(recorder);
+    workers.wait();
+
+    let elapsed = started.elapsed().as_secs_f64();
+    let file_bytes = std::fs::metadata(&mp4_path).map(|m| m.len()).unwrap_or(0);
+    println!(
+        "Selftest OK: {} frames encoded in {:.2}s ({:.1} fps) -> {} ({} bytes)",
+        encoded_frames,
+        elapsed,
+        f64::from(encoded_frames) / elapsed.max(0.001),
+        mp4_path.display(),
+        file_bytes
+    );
+    if encoded_frames == 0 || file_bytes == 0 {
+        return Err("MP4 output is empty".to_string());
+    }
+    Ok(())
+}
+
 /// ¿Está la opción `name` entre los argumentos?
-#[cfg(target_os = "macos")]
 fn flag(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
 }
 
 /// El valor de la opción `name` (el argumento que la sigue).
-#[cfg(target_os = "macos")]
 fn arg_value(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
 }

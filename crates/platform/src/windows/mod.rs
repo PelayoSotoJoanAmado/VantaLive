@@ -5,6 +5,10 @@
 //! Todo el FFI `unsafe` de Windows vive exclusivamente bajo este módulo con
 //! comentario `// SAFETY:`.
 
+pub mod gpu;
+pub mod h264_encoder;
+pub mod mf;
+
 /// Identifica el backend nativo activo en tiempo de compilación.
 pub const BACKEND_NAME: &str = "windows-d3d11-mf";
 
@@ -51,5 +55,22 @@ mod tests {
             let _ = tx.send(42u32);
         });
         assert_eq!(rx.recv().expect("worker should reply"), 42);
+    }
+
+    #[test]
+    fn d3d11_device_and_h264_encoders_are_detected() {
+        let gpu = gpu::GpuDevice::new().expect("D3D11 hardware GPU should initialize on Windows");
+        let info = gpu.info();
+        assert!(!info.name.is_empty(), "GPU adapter name should not be empty");
+        println!(
+            "[GPU] {} (vendor=0x{:04x}, vram={} MB, video_support={})",
+            info.name, info.vendor_id, info.dedicated_video_memory_mb, info.video_support
+        );
+
+        let h264 = mf::enumerate_video_encoders(false).expect("MF H.264 enumeration should succeed");
+        assert!(!h264.is_empty(), "At least one H.264 MFT encoder should exist on Windows");
+        for enc in &h264 {
+            println!("[H.264] {} (hardware={})", enc.name, enc.hardware);
+        }
     }
 }

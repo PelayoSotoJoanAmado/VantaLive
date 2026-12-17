@@ -3997,6 +3997,7 @@ dependencies = [
  "objc2-video-toolbox",
  "objc2-vision",
  "objc2-web-kit",
+ "windows 0.61.3",
 ]
 
 [[package]]
