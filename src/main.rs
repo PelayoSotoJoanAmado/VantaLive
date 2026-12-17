@@ -116,6 +116,8 @@ fn run_windows_selftest(
     use engine::flv::{self, StreamInfo};
     use engine::output::{Headers, OutputWorkers};
     use engine::recorder::Recorder;
+    use platform::windows::aac::{AUDIO_SAMPLE_RATE, WindowsAacEncoder};
+    use platform::windows::audio_capture::WasapiCapture;
     use platform::windows::capture::DesktopCapture;
     use platform::windows::gpu::GpuDevice;
     use platform::windows::h264_encoder::{H264EncoderConfig, WindowsH264Encoder};
@@ -127,6 +129,7 @@ fn run_windows_selftest(
     } else {
         (1280u32, 720u32, 4_000u32)
     };
+    let audio_kbps = 160u32;
 
     let gpu = GpuDevice::new()?;
     let ginfo = gpu.info();
@@ -140,6 +143,27 @@ fn run_windows_selftest(
         let (dw, dh) = cap.desktop_size();
         println!("Capture: DXGI Desktop Duplication ({dw}x{dh} -> {width}x{height} NV12 on GPU)");
         Some(cap)
+    } else {
+        None
+    };
+
+    let mut wasapi = if capture_display {
+        match WasapiCapture::system_loopback() {
+            Ok(cap) => {
+                let (rate, ch) = cap.format_info();
+                println!("Audio: WASAPI system loopback ({rate} Hz, {ch} ch -> 48 kHz stereo AAC-LC {audio_kbps} kbps)");
+                Some(cap)
+            }
+            Err(err) => {
+                eprintln!("[WARN] WASAPI loopback unavailable ({err}); recording video only");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut aac_encoder = if wasapi.is_some() {
+        Some(WindowsAacEncoder::new(audio_kbps * 1000)?)
     } else {
         None
     };
@@ -165,12 +189,16 @@ fn run_windows_selftest(
         height,
         fps,
         video_kbps: bitrate_kbps,
-        audio_kbps: 0,
+        audio_kbps: if aac_encoder.is_some() { audio_kbps } else { 0 },
         hevc: false,
     };
+    let mut headers = Headers::default();
+    if aac_encoder.is_some() {
+        headers.update(&flv::audio_sequence_header());
+    }
     let workers = OutputWorkers::default();
     let noop_kf = Arc::new(|_, _| {});
-    let recorder = Recorder::start(out_dir, info, Headers::default(), noop_kf, &workers)
+    let recorder = Recorder::start(out_dir, info, headers, noop_kf, &workers)
         .map_err(|e| format!("Recorder::start failed: {e}"))?;
     let mp4_path = recorder.path.clone();
 
@@ -178,6 +206,8 @@ fn run_windows_selftest(
     let frame_period = Duration::from_nanos(1_000_000_000 / u64::from(fps));
     let started = Instant::now();
     let mut encoded_frames = 0u32;
+    let mut encoded_audio = 0u32;
+    let mut pcm_buf: Vec<i16> = Vec::with_capacity(AUDIO_SAMPLE_RATE as usize);
 
     let push_encoded = |frames: Vec<platform::windows::h264_encoder::EncodedFrame>,
                         encoded_frames: &mut u32| {
@@ -212,6 +242,12 @@ fn run_windows_selftest(
                 break;
             }
         }
+        // Descarta cualquier audio acumulado antes de t=0.
+        if let Some(aud) = wasapi.as_mut() {
+            pcm_buf.clear();
+            let _ = aud.drain_into(&mut pcm_buf);
+            pcm_buf.clear();
+        }
         let rec_start = Instant::now();
         for i in 0..total_input_frames {
             let target_time = rec_start + frame_period * i;
@@ -223,6 +259,21 @@ fn run_windows_selftest(
             let pts_ms = (u64::from(i) * 1000 / u64::from(fps)) as u32;
             let frames = encoder.encode_texture(tex, pts_ms)?;
             push_encoded(frames, &mut encoded_frames);
+
+            if let (Some(aud), Some(aac)) = (wasapi.as_mut(), aac_encoder.as_mut()) {
+                pcm_buf.clear();
+                let _ = aud.drain_into(&mut pcm_buf);
+                // Si Windows no entrega paquetes en silencio total, generamos silencio exacto
+                // para mantener el reloj de audio continuo sin huecos.
+                if pcm_buf.is_empty() {
+                    let frame_samples = (AUDIO_SAMPLE_RATE / fps) as usize * 2;
+                    pcm_buf.resize(frame_samples, 0);
+                }
+                for pkt in aac.encode_pcm_i16(&pcm_buf)? {
+                    recorder.push(&flv::audio_frame_track(&pkt.data, pkt.pts_ms, 0));
+                    encoded_audio += 1;
+                }
+            }
         }
     } else {
         for i in 0..total_input_frames {
@@ -234,6 +285,12 @@ fn run_windows_selftest(
     }
     let tail = encoder.finish()?;
     push_encoded(tail, &mut encoded_frames);
+    if let Some(aac) = aac_encoder.as_mut() {
+        for pkt in aac.finish()? {
+            recorder.push(&flv::audio_frame_track(&pkt.data, pkt.pts_ms, 0));
+            encoded_audio += 1;
+        }
+    }
 
     drop(recorder);
     workers.wait();
@@ -241,8 +298,9 @@ fn run_windows_selftest(
     let elapsed = started.elapsed().as_secs_f64();
     let file_bytes = std::fs::metadata(&mp4_path).map(|m| m.len()).unwrap_or(0);
     println!(
-        "Selftest OK: {} frames encoded in {:.2}s ({:.1} fps) -> {} ({} bytes)",
+        "Selftest OK: {} video frames + {} AAC packets in {:.2}s ({:.1} fps) -> {} ({} bytes)",
         encoded_frames,
+        encoded_audio,
         elapsed,
         f64::from(encoded_frames) / elapsed.max(0.001),
         mp4_path.display(),

@@ -5,6 +5,8 @@
 //! Todo el FFI `unsafe` de Windows vive exclusivamente bajo este módulo con
 //! comentario `// SAFETY:`.
 
+pub mod aac;
+pub mod audio_capture;
 pub mod capture;
 pub mod gpu;
 pub mod h264_encoder;
