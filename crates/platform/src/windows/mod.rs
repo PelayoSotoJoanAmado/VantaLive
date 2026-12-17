@@ -8,6 +8,7 @@
 pub mod aac;
 pub mod audio_capture;
 pub mod capture;
+pub mod devices;
 pub mod gpu;
 pub mod h264_encoder;
 pub mod mf;

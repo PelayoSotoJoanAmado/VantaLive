@@ -81,6 +81,17 @@ fn main() {
     );
     let args: Vec<String> = std::env::args().collect();
     if flag(&args, "--selftest") {
+        if flag(&args, "--list") {
+            let code = match run_windows_list() {
+                Ok(()) => 0,
+                Err(err) => {
+                    eprintln!("[ERROR] Windows device listing failed: {err}");
+                    1
+                }
+            };
+            logging::flush();
+            std::process::exit(code);
+        }
         let secs = arg_value(&args, "--secs")
             .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(3)
@@ -104,6 +115,58 @@ fn main() {
         platform::windows::BACKEND_NAME,
     );
     logging::flush();
+}
+
+#[cfg(target_os = "windows")]
+fn run_windows_list() -> Result<(), String> {
+    use platform::windows::devices::{AudioFlow, enumerate_audio_devices, enumerate_displays};
+    use platform::windows::gpu::GpuDevice;
+
+    let gpu = GpuDevice::new()?;
+    let ginfo = gpu.info();
+    println!(
+        "GPU: {} (vendor=0x{:04x}, VRAM {} MB, video_support={})",
+        ginfo.name, ginfo.vendor_id, ginfo.dedicated_video_memory_mb, ginfo.video_support
+    );
+
+    let displays = enumerate_displays(&gpu)?;
+    println!("Monitors ({}):", displays.len());
+    if displays.is_empty() {
+        println!("  (none)");
+    } else {
+        for d in &displays {
+            let primary = if d.primary { " [primary]" } else { "" };
+            let attached = if d.attached_to_desktop { "" } else { " [detached]" };
+            println!(
+                "  [{}] {} — {}x{} at ({}, {}){}{}",
+                d.index, d.name, d.width, d.height, d.x, d.y, primary, attached
+            );
+        }
+    }
+
+    let outputs = enumerate_audio_devices(AudioFlow::Output)?;
+    println!("Audio outputs ({}):", outputs.len());
+    if outputs.is_empty() {
+        println!("  (none)");
+    } else {
+        for dev in &outputs {
+            let def = if dev.is_default { " [default]" } else { "" };
+            println!("  - {}{}", dev.name, def);
+        }
+    }
+
+    let inputs = enumerate_audio_devices(AudioFlow::Input)?;
+    println!("Audio inputs ({}):", inputs.len());
+    if inputs.is_empty() {
+        println!("  (none)");
+    } else {
+        for dev in &inputs {
+            let def = if dev.is_default { " [default]" } else { "" };
+            println!("  - {}{}", dev.name, def);
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
