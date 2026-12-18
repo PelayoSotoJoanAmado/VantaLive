@@ -19,7 +19,7 @@ Estado vivo del port de Midulive (macOS → Windows) en la rama `windows-port`.
 
 ## Fase 3 — Interfaz gráfica (UI) en Windows
 - [x] **Hito 4.1:** Plan técnico de UI Windows (`docs/WINDOWS_UI_PLAN.md`): evaluar GPUI backend Windows (D3D11/Direct2D) vs UI nativa ligera v1 para grabador. (`windows-port`)
-- [ ] **Hito 4.2:** Ventana funcional v1 en Windows (preview en vivo, selector de monitor/audio, botón Grabar/Detener).
+- [x] **Hito 4.2:** Ventana funcional v1 en Windows (preview en vivo, selector de monitor/audio, botón Grabar/Detener). (`windows-port`)
 
 ## Fase 4 — Multistream y paridad completa
 - [ ] **Hito 5.1:** Conectar `rtmp.rs`, `output.rs`, `twitch/` y `youtube/` al motor Windows (multistream simultáneo + grabación).

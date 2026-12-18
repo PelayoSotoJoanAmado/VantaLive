@@ -80,6 +80,7 @@ def step_doctor(root: Path, env: dict[str, str]) -> dict:
         "clippy",
         "-p",
         "midulive-platform",
+        "--all-targets",
         "--",
         "-D",
         "clippy::undocumented_unsafe_blocks",
@@ -146,13 +147,50 @@ def step_drive(root: Path, env: dict[str, str], evidence_dir: Path, display: boo
     }
 
 
+def step_smoke_ui(root: Path, env: dict[str, str], evidence_dir: Path, secs: int) -> dict:
+    run_dir = evidence_dir / "smoke-ui"
+    if run_dir.exists():
+        shutil.rmtree(run_dir)
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    cmd = ["cargo", "run", "--quiet", "--", "--smoke-ui", "--secs", str(secs), "--out", str(run_dir)]
+    rc, out, dt = run_cmd(cmd, env, root)
+    mp4s = sorted(run_dir.glob("*.mp4"))
+    mp4_check = inspect_mp4_boxes(mp4s[-1]) if mp4s else None
+
+    tracks_ok = False
+    if mp4_check:
+        tracks_ok = (
+            mp4_check["has_ftyp"]
+            and mp4_check["has_moov"]
+            and mp4_check["has_mdat"]
+            and mp4_check["has_avc1"]
+            and mp4_check["has_mp4a"]
+        )
+
+    ok = rc == 0 and mp4_check is not None and tracks_ok
+    runtime_lines = [
+        l for l in out.splitlines()
+        if l.startswith(("Smoke UI OK:", "[ERROR]", "[WARN]"))
+    ]
+    return {
+        "ok": ok,
+        "step": "smoke-ui",
+        "secs": dt,
+        "runtime_log": runtime_lines,
+        "mp4": mp4_check,
+        "output_tail": out.splitlines()[-15:] if not ok else [],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify Midulive Windows port end to end.")
     parser.add_argument("--doctor", action="store_true", help="Check toolchain and clippy unsafe docs")
     parser.add_argument("--unit", action="store_true", help="Run workspace unit tests")
     parser.add_argument("--drive-synthetic", action="store_true", help="Record 2s synthetic GPU MP4")
     parser.add_argument("--drive-av", action="store_true", help="Record 3s real DXGI+WASAPI A/V MP4")
-    parser.add_argument("--all", action="store_true", help="Run doctor + unit + drive-av")
+    parser.add_argument("--smoke-ui", action="store_true", help="Drive native Win32 UI 3s live preview + A/V MP4 recording")
+    parser.add_argument("--all", action="store_true", help="Run doctor + unit + drive-av + smoke-ui")
     parser.add_argument(
         "--evidence-dir",
         default="dist/verify-evidence",
@@ -160,7 +198,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    if not any([args.doctor, args.unit, args.drive_synthetic, args.drive_av, args.all]):
+    if not any([args.doctor, args.unit, args.drive_synthetic, args.drive_av, args.smoke_ui, args.all]):
         args.all = True
 
     root = Path.cwd()
@@ -177,6 +215,8 @@ def main() -> int:
         steps.append(step_drive(root, env, evidence_dir, display=False, secs=2))
     if args.all or args.drive_av:
         steps.append(step_drive(root, env, evidence_dir, display=True, secs=3))
+    if args.all or args.smoke_ui:
+        steps.append(step_smoke_ui(root, env, evidence_dir, secs=3))
 
     overall_ok = all(s["ok"] for s in steps)
     report = {
@@ -192,7 +232,7 @@ def main() -> int:
     for s in steps:
         status = "PASS" if s["ok"] else "FAIL"
         print(f"  [{status}] {s['step']}")
-        if s["step"].startswith("drive-"):
+        if s["step"].startswith("drive-") or s["step"] == "smoke-ui":
             for line in s.get("runtime_log", []):
                 print(f"         {line}")
             if s.get("mp4"):

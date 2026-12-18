@@ -38,7 +38,7 @@ python .agents/skills/verify-midulive/scripts/verify.py --doctor
 
 ## Drive
 
-Run the full verification suite (doctor + workspace unit tests + real 3s 1080p DXGI/WASAPI A/V recording + ISO BMFF MP4 box verification):
+Run the full verification suite (doctor + workspace unit tests + real 3s 1080p DXGI/WASAPI A/V recording + 3s native Win32 UI GPU preview recording + ISO BMFF MP4 box verification):
 
 ```powershell
 python .agents/skills/verify-midulive/scripts/verify.py --all
@@ -50,6 +50,7 @@ Or run targeted checks:
 python .agents/skills/verify-midulive/scripts/verify.py --unit
 python .agents/skills/verify-midulive/scripts/verify.py --drive-synthetic
 python .agents/skills/verify-midulive/scripts/verify.py --drive-av
+python .agents/skills/verify-midulive/scripts/verify.py --smoke-ui
 ```
 
 See [features/README.md](features/README.md) for the mapped user journeys.
@@ -58,7 +59,8 @@ See [features/README.md](features/README.md) for the mapped user journeys.
 
 Proof artifacts are written to `dist/verify-evidence/` (gitignored):
 - `dist/verify-evidence/verify-report.json`: structured JSON pass/fail report with timings, runtime stdout lines, and MP4 box audit (`ftyp`, `moov`, `mdat`, `avc1`, `mp4a`, `size_bytes`).
-- `dist/verify-evidence/av-display/Midulive *.mp4`: real playable 1080p H.264 + 48 kHz AAC-LC recording.
+- `dist/verify-evidence/av-display/Midulive *.mp4`: real playable 1080p H.264 + 48 kHz AAC-LC recording from `--selftest --display`.
+- `dist/verify-evidence/smoke-ui/Midulive *.mp4`: real playable 1080p H.264 + 48 kHz AAC-LC recording driven through the native Win32 UI (`--smoke-ui`).
 
 Proof standards:
 - Never claim a recording works from exit code alone: `verify.py` parses the MP4 binary boxes to prove `ftyp`, `moov`, `mdat`, `avc1`, and (for `--display`) `mp4a` are present.

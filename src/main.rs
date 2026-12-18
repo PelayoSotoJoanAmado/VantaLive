@@ -23,6 +23,8 @@ mod update;
 mod youtube;
 #[cfg(target_os = "macos")]
 mod ui;
+#[cfg(target_os = "windows")]
+mod ui_windows;
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -129,12 +131,31 @@ fn main() {
         logging::flush();
         std::process::exit(code);
     }
-    println!(
-        "Midulive {} — Windows port ({}) — usa `--selftest --display --secs 5` para grabar tu pantalla por GPU a MP4",
-        env!("CARGO_PKG_VERSION"),
-        platform::windows::BACKEND_NAME,
-    );
+    if flag(&args, "--smoke-ui") {
+        let secs = arg_value(&args, "--secs")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(3)
+            .clamp(1, 60);
+        let out_dir = arg_value(&args, "--out").unwrap_or_else(|| "dist".to_string());
+        let code = match ui_windows::run_smoke(secs, &out_dir) {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("[ERROR] Windows Smoke UI failed: {err}");
+                1
+            }
+        };
+        logging::flush();
+        std::process::exit(code);
+    }
+    let code = match ui_windows::run() {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("[ERROR] Windows UI failed: {err}");
+            1
+        }
+    };
     logging::flush();
+    std::process::exit(code);
 }
 
 #[cfg(target_os = "windows")]

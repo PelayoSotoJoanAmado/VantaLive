@@ -144,7 +144,13 @@ pub struct WasapiCapture {
 impl WasapiCapture {
     /// Captura el audio del sistema (loopback del dispositivo de salida por defecto).
     pub fn system_loopback() -> Result<Self, String> {
-        Self::open(true, None)
+        Self::system_loopback_device(None)
+    }
+
+    /// Captura el audio del sistema (loopback) en el endpoint de salida `device_id`
+    /// de WASAPI, o el dispositivo de salida predeterminado si es `None`.
+    pub fn system_loopback_device(device_id: Option<&str>) -> Result<Self, String> {
+        Self::open(true, device_id)
     }
 
     /// Captura el micrófono por defecto.
@@ -557,6 +563,14 @@ mod tests {
                 "mismatch at output frame {i}: whole={a:?} vs split={b:?}"
             );
         }
+    }
+
+    #[test]
+    fn system_loopback_device_rejects_empty_and_interior_nul_ids() {
+        let empty = WasapiCapture::system_loopback_device(Some(""));
+        assert!(empty.is_err(), "empty device id should be rejected");
+        let nul = WasapiCapture::system_loopback_device(Some("dev\0id"));
+        assert!(nul.is_err(), "interior NUL device id should be rejected");
     }
 
     #[test]

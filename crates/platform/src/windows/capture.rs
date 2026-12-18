@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::Interface;
 
-/// Capturador de monitor principal zero-copy en GPU (DXGI → D3D11 VideoProcessor → NV12).
+/// Capturador de monitor zero-copy en GPU (DXGI → D3D11 VideoProcessor → NV12).
 pub struct DesktopCapture {
     duplication: IDXGIOutputDuplication,
     video_device: ID3D11VideoDevice,
@@ -32,6 +32,7 @@ pub struct DesktopCapture {
     processor: ID3D11VideoProcessor,
     nv12_output: ID3D11Texture2D,
     output_view: ID3D11VideoProcessorOutputView,
+    output_index: u32,
     src_width: u32,
     src_height: u32,
     out_width: u32,
@@ -43,6 +44,27 @@ impl DesktopCapture {
     /// Abre DXGI Desktop Duplication sobre el monitor principal (`output_index = 0`)
     /// y prepara el conversor hardware BGRA → NV12 hacia `out_width x out_height`.
     pub fn new(gpu: &GpuDevice, out_width: u32, out_height: u32) -> Result<Self, String> {
+        Self::new_for_output(gpu, 0, out_width, out_height)
+    }
+
+    /// Abre DXGI Desktop Duplication sobre `adapter.EnumOutputs(output_index)`
+    /// y configura la conversión GPU BGRA → NV12 a `out_width x out_height`.
+    pub fn new_for_output(
+        gpu: &GpuDevice,
+        output_index: u32,
+        out_width: u32,
+        out_height: u32,
+    ) -> Result<Self, String> {
+        if out_width < 2
+            || out_height < 2
+            || !out_width.is_multiple_of(2)
+            || !out_height.is_multiple_of(2)
+        {
+            return Err(format!(
+                "DesktopCapture output dimensions must be even and >= 2x2 (got {out_width}x{out_height})"
+            ));
+        }
+
         let dxgi_device: IDXGIDevice = gpu
             .device()
             .cast()
@@ -53,20 +75,20 @@ impl DesktopCapture {
                 .GetAdapter()
                 .map_err(|e| format!("IDXGIDevice::GetAdapter failed: {e}"))?
         };
-        // SAFETY: `EnumOutputs(0)` devuelve el monitor principal del adaptador.
+        // SAFETY: `EnumOutputs(output_index)` devuelve la salida DXGI correspondiente al monitor solicitado.
         let output = unsafe {
             adapter
-                .EnumOutputs(0)
-                .map_err(|e| format!("IDXGIAdapter::EnumOutputs(0) failed: {e}"))?
+                .EnumOutputs(output_index)
+                .map_err(|e| format!("IDXGIAdapter::EnumOutputs({output_index}) failed: {e}"))?
         };
         let output1: IDXGIOutput1 = output
             .cast()
-            .map_err(|e| format!("IDXGIOutput -> IDXGIOutput1 cast failed: {e}"))?;
+            .map_err(|e| format!("IDXGIOutput({output_index}) -> IDXGIOutput1 cast failed: {e}"))?;
         // SAFETY: `DuplicateOutput` crea la sesión de duplicación DXGI asociada a `gpu.device()`.
         let duplication = unsafe {
             output1
                 .DuplicateOutput(gpu.device())
-                .map_err(|e| format!("IDXGIOutput1::DuplicateOutput failed: {e}"))?
+                .map_err(|e| format!("IDXGIOutput1::DuplicateOutput({output_index}) failed: {e}"))?
         };
         // SAFETY: `GetDesc` devuelve una estructura POD con la resolución exacta de la superficie duplicada.
         let dup_desc = unsafe { duplication.GetDesc() };
@@ -175,12 +197,30 @@ impl DesktopCapture {
             processor,
             nv12_output,
             output_view,
+            output_index,
             src_width,
             src_height,
             out_width,
             out_height,
             has_frame: false,
         })
+    }
+
+    pub fn output_index(&self) -> u32 {
+        self.output_index
+    }
+
+    /// Devuelve una referencia a la textura NV12 actual en GPU (`DXGI_FORMAT_NV12`).
+    pub fn nv12_texture(&self) -> &ID3D11Texture2D {
+        &self.nv12_output
+    }
+
+    /// Copia el último frame NV12 capturado en VRAM hacia `slot` (no-op si `!has_frame`).
+    pub fn copy_preview_to(&self, slot: &super::preview::PreviewFrameSlot) -> Result<(), String> {
+        if !self.has_frame {
+            return Ok(());
+        }
+        slot.update_from_texture(&self.nv12_output)
     }
 
     pub fn desktop_size(&self) -> (u32, u32) {
@@ -305,6 +345,25 @@ mod tests {
                 break;
             }
         }
+        assert_eq!(cap.output_index(), 0);
         println!("[CAPTURE] captured_frame={}", cap.has_captured_frame());
+    }
+
+    #[test]
+    fn new_for_output_validates_dimensions_and_reports_output_index() {
+        let gpu = GpuDevice::new().expect("GPU D3D11 should initialize");
+        for &(w, h) in &[(0, 720), (1280, 0), (1281, 720), (1280, 721), (1, 2)] {
+            let err = DesktopCapture::new_for_output(&gpu, 0, w, h)
+                .err()
+                .expect("invalid dimensions should fail");
+            assert!(err.contains("even"), "unexpected error: {err}");
+        }
+        let err = DesktopCapture::new_for_output(&gpu, 999, 1280, 720)
+            .err()
+            .expect("non-existent output index should fail");
+        assert!(
+            err.contains("999"),
+            "error should include output_index 999, got: {err}"
+        );
     }
 }
