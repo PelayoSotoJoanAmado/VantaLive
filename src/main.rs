@@ -99,7 +99,27 @@ fn main() {
         let out_dir = arg_value(&args, "--out").unwrap_or_else(|| "dist".to_string());
         let capture_display = flag(&args, "--display");
         let fps = if flag(&args, "--60") { 60 } else { 30 };
-        let code = match run_windows_selftest(&out_dir, secs, fps, capture_display) {
+        let use_mic = flag(&args, "--mic");
+        let mic_device = arg_value(&args, "--mic-device");
+        let mic_gain = match arg_value(&args, "--mic-gain") {
+            Some(raw) => match raw.parse::<f32>() {
+                Ok(v) if v.is_finite() => v,
+                _ => {
+                    eprintln!("[WARN] Invalid --mic-gain '{raw}'; using default 1.0");
+                    1.0
+                }
+            },
+            None => 1.0,
+        };
+        let code = match run_windows_selftest(
+            &out_dir,
+            secs,
+            fps,
+            capture_display,
+            use_mic,
+            mic_device.as_deref(),
+            mic_gain,
+        ) {
             Ok(()) => 0,
             Err(err) => {
                 eprintln!("[ERROR] Windows selftest failed: {err}");
@@ -170,20 +190,46 @@ fn run_windows_list() -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
+fn resolve_mic_device_id(query: &str) -> Result<Option<(String, String)>, String> {
+    use platform::windows::devices::{AudioFlow, enumerate_audio_devices};
+
+    if query.trim().is_empty() {
+        return Ok(None);
+    }
+    let inputs = enumerate_audio_devices(AudioFlow::Input)?;
+    if let Some(exact) = inputs.iter().find(|d| d.id == query) {
+        return Ok(Some((exact.id.clone(), exact.name.clone())));
+    }
+    let query_lower = query.to_lowercase();
+    if let Some(matched) = inputs
+        .iter()
+        .find(|d| d.name.to_lowercase().contains(&query_lower))
+    {
+        return Ok(Some((matched.id.clone(), matched.name.clone())));
+    }
+    Ok(None)
+}
+
+#[cfg(target_os = "windows")]
 fn run_windows_selftest(
     out_dir: &str,
     secs: u32,
     fps: u32,
     capture_display: bool,
+    use_mic: bool,
+    mic_device: Option<&str>,
+    mic_gain: f32,
 ) -> Result<(), String> {
     use engine::flv::{self, StreamInfo};
     use engine::output::{Headers, OutputWorkers};
     use engine::recorder::Recorder;
+    use engine::voice::{ClipDetector, LIMITER_LOOKAHEAD, Limiter, VoiceChain};
     use platform::windows::aac::{AUDIO_SAMPLE_RATE, WindowsAacEncoder};
     use platform::windows::audio_capture::WasapiCapture;
     use platform::windows::capture::DesktopCapture;
     use platform::windows::gpu::GpuDevice;
     use platform::windows::h264_encoder::{H264EncoderConfig, WindowsH264Encoder};
+    use platform::windows::mixer::{self, MixerConfig, WindowsAudioMixer};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -210,26 +256,90 @@ fn run_windows_selftest(
         None
     };
 
-    let mut wasapi = if capture_display {
+    let mut wasapi_sys = if capture_display {
         match WasapiCapture::system_loopback() {
             Ok(cap) => {
-                let (rate, ch) = cap.format_info();
-                println!("Audio: WASAPI system loopback ({rate} Hz, {ch} ch -> 48 kHz stereo AAC-LC {audio_kbps} kbps)");
+                if !use_mic {
+                    let (rate, ch) = cap.format_info();
+                    println!(
+                        "Audio: WASAPI system loopback ({rate} Hz, {ch} ch -> 48 kHz stereo AAC-LC {audio_kbps} kbps)"
+                    );
+                }
                 Some(cap)
             }
             Err(err) => {
-                eprintln!("[WARN] WASAPI loopback unavailable ({err}); recording video only");
+                let tail = if use_mic {
+                    "continuing without loopback"
+                } else {
+                    "recording video only"
+                };
+                eprintln!("[WARN] WASAPI loopback unavailable ({err}); {tail}");
                 None
             }
         }
     } else {
         None
     };
-    let mut aac_encoder = if wasapi.is_some() {
+
+    let mut wasapi_mic = if capture_display && use_mic {
+        let target = match mic_device {
+            Some(query) => match resolve_mic_device_id(query) {
+                Ok(Some((id, name))) => Some((Some(id), Some(name))),
+                Ok(None) => {
+                    eprintln!("[WARN] Microphone matching '{query}' not found; continuing without mic");
+                    None
+                }
+                Err(err) => {
+                    eprintln!("[WARN] Failed to enumerate audio inputs ({err}); continuing without mic");
+                    None
+                }
+            },
+            None => Some((None, None)),
+        };
+
+        target.and_then(|(id, name)| match WasapiCapture::microphone_device(id.as_deref()) {
+            Ok(cap) => Some((cap, name)),
+            Err(err) => {
+                eprintln!("[WARN] WASAPI microphone unavailable ({err}); continuing without mic");
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    let mut aac_encoder = if wasapi_sys.is_some() || wasapi_mic.is_some() {
         Some(WindowsAacEncoder::new(audio_kbps * 1000)?)
     } else {
         None
     };
+
+    if use_mic && aac_encoder.is_some() {
+        match (wasapi_sys.as_ref(), wasapi_mic.as_ref()) {
+            (Some(sys), Some((mic, name))) => {
+                let (sr, sc) = sys.format_info();
+                let (mr, mc) = mic.format_info();
+                let label = name.as_deref().unwrap_or("default");
+                println!(
+                    "Audio: WASAPI loopback ({sr} Hz, {sc} ch) + mic [{label}] ({mr} Hz, {mc} ch, VoiceChain + Limiter) -> 48 kHz stereo AAC-LC {audio_kbps} kbps"
+                );
+            }
+            (Some(sys), None) => {
+                let (sr, sc) = sys.format_info();
+                println!(
+                    "Audio: WASAPI loopback ({sr} Hz, {sc} ch, Limiter) -> 48 kHz stereo AAC-LC {audio_kbps} kbps"
+                );
+            }
+            (None, Some((mic, name))) => {
+                let (mr, mc) = mic.format_info();
+                let label = name.as_deref().unwrap_or("default");
+                println!(
+                    "Audio: WASAPI mic [{label}] ({mr} Hz, {mc} ch, VoiceChain + Limiter) -> 48 kHz stereo AAC-LC {audio_kbps} kbps"
+                );
+            }
+            (None, None) => {}
+        }
+    }
 
     let cfg = H264EncoderConfig {
         width,
@@ -271,6 +381,19 @@ fn run_windows_selftest(
     let mut encoded_frames = 0u32;
     let mut encoded_audio = 0u32;
     let mut pcm_buf: Vec<i16> = Vec::with_capacity(AUDIO_SAMPLE_RATE as usize);
+    let mut sys_f32: Vec<[f32; 2]> = Vec::with_capacity(4096);
+    let mut mic_f32: Vec<[f32; 2]> = Vec::with_capacity(4096);
+    let mut mix_f32: Vec<[f32; 2]> = Vec::with_capacity(4096);
+    let mut mixer = WindowsAudioMixer::new(MixerConfig {
+        mic_gain,
+        ..MixerConfig::default()
+    });
+    let mut voice_chain = VoiceChain::default();
+    let mut clip_detector = ClipDetector::default();
+    let mut limiter = Limiter::default();
+    let mut clip_warned = false;
+    let mut emitted_frames = 0usize;
+    let mut limiter_discarded = 0usize;
 
     let push_encoded = |frames: Vec<platform::windows::h264_encoder::EncodedFrame>,
                         encoded_frames: &mut u32| {
@@ -306,7 +429,18 @@ fn run_windows_selftest(
             }
         }
         // Descarta cualquier audio acumulado antes de t=0.
-        if let Some(aud) = wasapi.as_mut() {
+        if use_mic {
+            if let Some(aud) = wasapi_sys.as_mut() {
+                sys_f32.clear();
+                let _ = aud.drain_f32_into(&mut sys_f32);
+                sys_f32.clear();
+            }
+            if let Some((mic, _)) = wasapi_mic.as_mut() {
+                mic_f32.clear();
+                let _ = mic.drain_f32_into(&mut mic_f32);
+                mic_f32.clear();
+            }
+        } else if let Some(aud) = wasapi_sys.as_mut() {
             pcm_buf.clear();
             let _ = aud.drain_into(&mut pcm_buf);
             pcm_buf.clear();
@@ -323,7 +457,59 @@ fn run_windows_selftest(
             let frames = encoder.encode_texture(tex, pts_ms)?;
             push_encoded(frames, &mut encoded_frames);
 
-            if let (Some(aud), Some(aac)) = (wasapi.as_mut(), aac_encoder.as_mut()) {
+            if use_mic {
+                if let Some(sys) = wasapi_sys.as_mut() {
+                    sys_f32.clear();
+                    match sys.drain_f32_into(&mut sys_f32) {
+                        Ok(_) => mixer.push_system(&sys_f32),
+                        Err(err) => {
+                            eprintln!("[WARN] WASAPI loopback capture error ({err}); disabling loopback");
+                            wasapi_sys = None;
+                        }
+                    }
+                }
+                if let Some((mic, _)) = wasapi_mic.as_mut() {
+                    mic_f32.clear();
+                    match mic.drain_f32_into(&mut mic_f32) {
+                        Ok(_) => {
+                            if !mic_f32.is_empty() {
+                                if clip_detector.scan(&mic_f32) > 0 && !clip_warned {
+                                    eprintln!("[WARN] Microphone input clipping detected");
+                                    clip_warned = true;
+                                }
+                                voice_chain.process(&mut mic_f32);
+                                mixer.push_mic(&mic_f32);
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("[WARN] WASAPI microphone capture error ({err}); disabling mic");
+                            wasapi_mic = None;
+                        }
+                    }
+                }
+                if let Some(aac) = aac_encoder.as_mut() {
+                    let target_total =
+                        ((u64::from(i) + 1) * u64::from(AUDIO_SAMPLE_RATE) / u64::from(fps)) as usize;
+                    let needed = target_total.saturating_sub(emitted_frames);
+                    let lookahead_rem = LIMITER_LOOKAHEAD.saturating_sub(limiter_discarded);
+                    let pull = needed + lookahead_rem;
+                    mix_f32.clear();
+                    mixer.mix_exact_f32(pull, &mut mix_f32);
+                    limiter.process(&mut mix_f32);
+
+                    let skip = lookahead_rem.min(mix_f32.len());
+                    limiter_discarded += skip;
+                    let emit_slice = &mix_f32[skip..];
+                    pcm_buf.clear();
+                    mixer::f32_stereo_to_i16(emit_slice, &mut pcm_buf);
+                    emitted_frames += emit_slice.len();
+
+                    for pkt in aac.encode_pcm_i16(&pcm_buf)? {
+                        recorder.push(&flv::audio_frame_track(&pkt.data, pkt.pts_ms, 0));
+                        encoded_audio += 1;
+                    }
+                }
+            } else if let (Some(aud), Some(aac)) = (wasapi_sys.as_mut(), aac_encoder.as_mut()) {
                 pcm_buf.clear();
                 let _ = aud.drain_into(&mut pcm_buf);
                 // Si Windows no entrega paquetes en silencio total, generamos silencio exacto
@@ -349,6 +535,16 @@ fn run_windows_selftest(
     let tail = encoder.finish()?;
     push_encoded(tail, &mut encoded_frames);
     if let Some(aac) = aac_encoder.as_mut() {
+        if use_mic && limiter_discarded == LIMITER_LOOKAHEAD {
+            let mut flush_buf = vec![[0.0f32; 2]; LIMITER_LOOKAHEAD];
+            limiter.process(&mut flush_buf);
+            pcm_buf.clear();
+            mixer::f32_stereo_to_i16(&flush_buf, &mut pcm_buf);
+            for pkt in aac.encode_pcm_i16(&pcm_buf)? {
+                recorder.push(&flv::audio_frame_track(&pkt.data, pkt.pts_ms, 0));
+                encoded_audio += 1;
+            }
+        }
         for pkt in aac.finish()? {
             recorder.push(&flv::audio_frame_track(&pkt.data, pkt.pts_ms, 0));
             encoded_audio += 1;

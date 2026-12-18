@@ -14,11 +14,11 @@ Estado vivo del port de Midulive (macOS → Windows) en la rama `windows-port`.
 - [x] **Hito 3.4:** Audio real del sistema (WASAPI loopback) + encoder AAC-LC Media Foundation sincronizado en MP4 A/V. (`da8b86a`)
 - [x] **Verificación:** Skill determinista `.agents/skills/verify-midulive/` con auditoría binaria de boxes MP4 (`ftyp`, `mdat`, `moov`, `avc1`, `mp4a`). (`d7e3599`)
 - [x] **Hito 3.5:** Enumeración de dispositivos DXGI/WASAPI (`--selftest --list`) y comprobación real de espacio libre en disco (`GetDiskFreeSpaceExW`). (`f380b00`)
-- [ ] **Hito 3.6:** Mezclador de audio Windows (WASAPI loopback + micrófono `--mic`, integrando `src/engine/voice.rs` y protección anti-clipping).
+- [x] **Hito 3.6:** Mezclador de audio Windows (WASAPI loopback + micrófono `--mic`, integrando `src/engine/voice.rs` y protección anti-clipping). (`windows-port`)
 - [ ] **Hito 3.7:** Captura de cámara web (Media Foundation `IMFSourceReader`) y captura de ventana específica (`Windows.Graphics.Capture`).
 
 ## Fase 3 — Interfaz gráfica (UI) en Windows
-- [ ] **Hito 4.1:** Plan técnico de UI Windows (`docs/WINDOWS_UI_PLAN.md`): evaluar GPUI backend Windows (D3D11/Direct2D) vs UI nativa ligera v1 para grabador.
+- [x] **Hito 4.1:** Plan técnico de UI Windows (`docs/WINDOWS_UI_PLAN.md`): evaluar GPUI backend Windows (D3D11/Direct2D) vs UI nativa ligera v1 para grabador. (`windows-port`)
 - [ ] **Hito 4.2:** Ventana funcional v1 en Windows (preview en vivo, selector de monitor/audio, botón Grabar/Detener).
 
 ## Fase 4 — Multistream y paridad completa

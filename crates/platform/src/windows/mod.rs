@@ -12,6 +12,7 @@ pub mod devices;
 pub mod gpu;
 pub mod h264_encoder;
 pub mod mf;
+pub mod mixer;
 
 /// Identifica el backend nativo activo en tiempo de compilación.
 pub const BACKEND_NAME: &str = "windows-d3d11-mf";
