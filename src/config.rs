@@ -1805,6 +1805,9 @@ pub struct UiSettings {
     pub hidden_canvases: Vec<Canvas>,
     /// Idioma de la interfaz.
     pub language: crate::i18n::Language,
+    /// Modo Gaming (Windows): suspende el readback del preview durante la
+    /// grabación para mantener el 100 % del vídeo en VRAM sin pérdida de FPS.
+    pub pause_preview_on_record: bool,
 }
 
 impl Default for Config {

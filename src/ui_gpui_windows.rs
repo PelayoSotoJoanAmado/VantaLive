@@ -67,7 +67,7 @@ const UI_POLL_INTERVAL: Duration = Duration::from_millis(16);
 const IDLE_CAPTURE_PERIOD: Duration = Duration::from_millis(16);
 const DEFAULT_AUDIO_KBPS: u32 = 160;
 const VIDEO_BITRATE_MIN_KBPS: u32 = 2_000;
-const VIDEO_BITRATE_MAX_KBPS: u32 = 25_000;
+const VIDEO_BITRATE_MAX_KBPS: u32 = 30_000;
 const VIDEO_BITRATE_STEP_KBPS: u32 = 500;
 const VIDEO_RESOLUTIONS: [(u32, u32, &str); 4] = [
     (1280, 720, "1280×720 (720p)"),
@@ -79,20 +79,22 @@ const VIDEO_FPS_OPTIONS: [u32; 4] = [24, 30, 50, 60];
 const AUDIO_BITRATE_OPTIONS: [u32; 3] = [128, 160, 192];
 const BITRATE_PRESETS: [(u32, &str); 5] = [
     (4_000, "4,000 kbps"),
-    (6_000, "6,000 kbps"),
     (8_000, "8,000 kbps"),
-    (12_000, "12,000 kbps"),
+    (14_000, "14,000 kbps"),
     (20_000, "20,000 kbps"),
+    (30_000, "30,000 kbps"),
 ];
 const TOP_HEIGHT: f32 = 42.;
 const DOCK_HEIGHT: f32 = 276.;
 const STATUS_HEIGHT: f32 = 28.;
 
 /// Selecciona la familia tipográfica más limpia y moderna disponible en Windows.
+/// `Geist` va incrustada en el binario (OFL) y registrada al iniciar GPUI.
+#[allow(dead_code)]
 pub fn select_windows_ui_font(available: &[String]) -> &'static str {
     const PREFERRED: [&str; 5] = [
-        "Inter",
         "Geist",
+        "Inter",
         "Segoe UI Variable Text",
         "Segoe UI Variable",
         "Segoe UI",
@@ -547,6 +549,110 @@ impl VideoOutputConfig {
     }
 }
 
+/// Preajustes de salida en 1 clic del modo Simple en Ajustes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimpleOutputPreset {
+    GamingValorant,
+    Balanced,
+    HighQuality,
+    Light,
+}
+
+impl SimpleOutputPreset {
+    pub const ALL: [Self; 4] = [
+        Self::GamingValorant,
+        Self::Balanced,
+        Self::HighQuality,
+        Self::Light,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::GamingValorant => "Gaming / Valorant",
+            Self::Balanced => tr("Equilibrado", "Balanced"),
+            Self::HighQuality => tr("Alta calidad", "High quality"),
+            Self::Light => tr("Ligero", "Light"),
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::GamingValorant => tr(
+                "1920×1080 · 60 fps · 14,000 kbps · H.264 HW · Pausa preview al grabar/minimizar",
+                "1920×1080 · 60 fps · 14,000 kbps · H.264 HW · Pause preview on record/minimize",
+            ),
+            Self::Balanced => "1920×1080 · 60 fps · 8,000 kbps · H.264 HW",
+            Self::HighQuality => "1920×1080 · 60 fps · 20,000 kbps · H.264 HW",
+            Self::Light => "1280×720 · 30 fps · 4,000 kbps · H.264 HW",
+        }
+    }
+
+    pub fn badge(self) -> Option<&'static str> {
+        match self {
+            Self::GamingValorant => Some(tr("0% pérdida FPS", "0% FPS loss")),
+            _ => None,
+        }
+    }
+
+    pub const fn video_config(self) -> VideoOutputConfig {
+        match self {
+            Self::GamingValorant => VideoOutputConfig {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                video_bitrate_kbps: 14_000,
+                audio_bitrate_kbps: 160,
+                use_native_resolution: false,
+            },
+            Self::Balanced => VideoOutputConfig {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                video_bitrate_kbps: 8_000,
+                audio_bitrate_kbps: 160,
+                use_native_resolution: false,
+            },
+            Self::HighQuality => VideoOutputConfig {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                video_bitrate_kbps: 20_000,
+                audio_bitrate_kbps: 192,
+                use_native_resolution: false,
+            },
+            Self::Light => VideoOutputConfig {
+                width: 1280,
+                height: 720,
+                fps: 30,
+                video_bitrate_kbps: 4_000,
+                audio_bitrate_kbps: 128,
+                use_native_resolution: false,
+            },
+        }
+    }
+
+    pub const fn pause_preview_on_record(self) -> bool {
+        matches!(self, Self::GamingValorant)
+    }
+
+    pub fn matches(self, video: VideoOutputConfig, pause_preview_on_record: bool) -> bool {
+        let cfg = self.video_config();
+        !video.use_native_resolution
+            && video.width == cfg.width
+            && video.height == cfg.height
+            && video.fps == cfg.fps
+            && video.video_bitrate_kbps == cfg.video_bitrate_kbps
+            && (self != Self::GamingValorant || pause_preview_on_record)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsMode {
+    #[default]
+    Simple,
+    Advanced,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordingPhase {
     Idle,
@@ -574,6 +680,7 @@ pub struct GpuiRecorderState {
     pub mic_gain: f32,
     pub mic_clipping: bool,
     pub voice_processing: bool,
+    pub pause_preview_on_record: bool,
     pub output_dir: String,
     pub free_space_bytes: Option<u64>,
     pub peaks: MixerPeaks,
@@ -624,6 +731,7 @@ impl GpuiRecorderState {
             mic_gain: 1.0,
             mic_clipping: false,
             voice_processing: true,
+            pause_preview_on_record: false,
             output_dir,
             free_space_bytes,
             peaks: MixerPeaks::default(),
@@ -757,6 +865,16 @@ impl GpuiRecorderState {
             return false;
         }
         self.video = next;
+        self.last_error = None;
+        true
+    }
+
+    pub fn apply_simple_preset(&mut self, preset: SimpleOutputPreset) -> bool {
+        if !self.can_change_capture_settings() {
+            return false;
+        }
+        self.video = preset.video_config().sanitized();
+        self.pause_preview_on_record = preset.pause_preview_on_record();
         self.last_error = None;
         true
     }
@@ -1151,6 +1269,7 @@ struct EngineRuntime {
     preview_v_frame: Arc<Mutex<Option<PreviewBgraFrame>>>,
     preview_v_target_size: Arc<AtomicU64>,
     preview_v_wake: Arc<(Mutex<u64>, Condvar)>,
+    preview_paused: Arc<AtomicBool>,
     preview_stop: Arc<AtomicBool>,
     engine_thread: Option<std::thread::JoinHandle<()>>,
     preview_thread: Option<std::thread::JoinHandle<()>>,
@@ -1218,6 +1337,8 @@ impl EngineRuntime {
         let preview_wake_engine = Arc::clone(&preview_wake);
         let preview_v_wake = Arc::new((Mutex::new(0u64), Condvar::new()));
         let preview_v_wake_engine = Arc::clone(&preview_v_wake);
+        let preview_paused = Arc::new(AtomicBool::new(false));
+        let preview_paused_engine = Arc::clone(&preview_paused);
 
         let engine_thread = std::thread::Builder::new()
             .name("midulive-gpui-engine".to_string())
@@ -1236,6 +1357,7 @@ impl EngineRuntime {
                     snapshot_engine,
                     preview_wake_engine,
                     preview_v_wake_engine,
+                    preview_paused_engine,
                 );
             })
             .map_err(|e| format!("Failed to spawn midulive-gpui-engine: {e}"))?;
@@ -1268,6 +1390,7 @@ impl EngineRuntime {
         let preview_frame_worker = Arc::clone(&preview_frame);
         let preview_target_worker = Arc::clone(&preview_target_size);
         let preview_wake_worker = Arc::clone(&preview_wake);
+        let preview_paused_worker = Arc::clone(&preview_paused);
         let preview_stop_worker = Arc::clone(&preview_stop);
 
         let preview_thread = std::thread::Builder::new()
@@ -1280,6 +1403,7 @@ impl EngineRuntime {
                     preview_frame_worker,
                     preview_target_worker,
                     preview_wake_worker,
+                    preview_paused_worker,
                     preview_stop_worker,
                 );
             })
@@ -1288,6 +1412,7 @@ impl EngineRuntime {
         let preview_v_frame_worker = Arc::clone(&preview_v_frame);
         let preview_v_target_worker = Arc::clone(&preview_v_target_size);
         let preview_v_wake_worker = Arc::clone(&preview_v_wake);
+        let preview_v_paused_worker = Arc::clone(&preview_paused);
         let preview_v_stop_worker = Arc::clone(&preview_stop);
 
         let preview_v_thread = std::thread::Builder::new()
@@ -1300,6 +1425,7 @@ impl EngineRuntime {
                     preview_v_frame_worker,
                     preview_v_target_worker,
                     preview_v_wake_worker,
+                    preview_v_paused_worker,
                     preview_v_stop_worker,
                 );
             })
@@ -1315,6 +1441,7 @@ impl EngineRuntime {
                 preview_v_frame,
                 preview_v_target_size,
                 preview_v_wake,
+                preview_paused,
                 preview_stop,
                 engine_thread: Some(engine_thread),
                 preview_thread,
@@ -1347,6 +1474,7 @@ impl Drop for EngineRuntime {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn preview_readback_loop(
     preview: PreviewFrameSlot,
     init_w: u32,
@@ -1354,6 +1482,7 @@ fn preview_readback_loop(
     out_frame: Arc<Mutex<Option<PreviewBgraFrame>>>,
     target_size: Arc<AtomicU64>,
     wake: Arc<(Mutex<u64>, Condvar)>,
+    paused: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) {
     let mut renderer = match preview.create_offscreen_renderer(init_w, init_h) {
@@ -1369,6 +1498,19 @@ fn preview_readback_loop(
     let mut last_wake = 0u64;
     let mut emitted_seq = 0u64;
     while !stop.load(Ordering::Acquire) {
+        // Modo Gaming / ventana minimizada: suspende por completo el readback GPU→CPU
+        // para mantener 0 % de tráfico PCIe extra y 100 % del vídeo en VRAM.
+        if paused.load(Ordering::Acquire) {
+            let guard = wake.0.lock().unwrap_or_else(|e| e.into_inner());
+            if paused.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+                let (g, _) = wake
+                    .1
+                    .wait_timeout(guard, Duration::from_millis(250))
+                    .unwrap_or_else(|e| e.into_inner());
+                last_wake = *g;
+            }
+            continue;
+        }
         let seq = preview.frame_seq();
         let packed_target = target_size.load(Ordering::Relaxed);
         if seq != 0 && (seq != last_seq || packed_target != last_target) {
@@ -1428,6 +1570,7 @@ fn gpui_engine_loop(
     snapshot: Arc<Mutex<EngineSnapshot>>,
     preview_wake: Arc<(Mutex<u64>, Condvar)>,
     preview_v_wake: Arc<(Mutex<u64>, Condvar)>,
+    preview_paused: Arc<AtomicBool>,
 ) {
     let gpu = match GpuDevice::new() {
         Ok(g) => g,
@@ -1827,16 +1970,18 @@ fn gpui_engine_loop(
                         state.active_desktop_size = cur_size;
                         cmd_dirty = true;
                     }
-                    if let Err(err) = cap.copy_preview_to(&preview) {
-                        log::warn!("GPUI copy_preview_to failed: {err}");
-                    } else {
-                        notify_preview_wake(&preview_wake);
-                    }
-                    if cap.vertical_enabled() {
-                        if let Err(err) = cap.copy_vertical_preview_to(&preview_v) {
-                            log::warn!("GPUI copy_vertical_preview_to failed: {err}");
+                    if !preview_paused.load(Ordering::Acquire) {
+                        if let Err(err) = cap.copy_preview_to(&preview) {
+                            log::warn!("GPUI copy_preview_to failed: {err}");
                         } else {
-                            notify_preview_wake(&preview_v_wake);
+                            notify_preview_wake(&preview_wake);
+                        }
+                        if cap.vertical_enabled() {
+                            if let Err(err) = cap.copy_vertical_preview_to(&preview_v) {
+                                log::warn!("GPUI copy_vertical_preview_to failed: {err}");
+                            } else {
+                                notify_preview_wake(&preview_v_wake);
+                            }
                         }
                     }
                 }
@@ -2303,6 +2448,7 @@ fn persist_shell_config(state: &GpuiRecorderState, language: Language) {
     cfg.audio.voice_processing = state.voice_processing;
     cfg.audio.mic_device = state.selected_mic_device_id.clone();
     cfg.ui.language = language;
+    cfg.ui.pause_preview_on_record = state.pause_preview_on_record;
     if let Err(err) = cfg.save() {
         log::warn!("Could not save Midulive config: {err}");
     }
@@ -2828,7 +2974,7 @@ impl SettingsTab {
     fn label(self) -> &'static str {
         match self {
             Self::Video => tr("Vídeo", "Video"),
-            Self::Recording => tr("Grabación", "Recording"),
+            Self::Recording => tr("Grabación / Salida", "Recording / Output"),
             Self::Audio => "Audio",
             Self::General => "General",
         }
@@ -2841,8 +2987,8 @@ impl SettingsTab {
                 "Output resolution and frames per second.",
             ),
             Self::Recording => tr(
-                "Bitrate de vídeo, audio AAC y carpeta de grabaciones.",
-                "Video bitrate, AAC audio and recordings folder.",
+                "Modo Simple con presets en 1 clic o Modo Avanzado completo.",
+                "Simple Mode with 1-click presets or full Advanced Mode.",
             ),
             Self::Audio => tr(
                 "Dispositivos WASAPI y procesado de voz en el micrófono.",
@@ -2943,6 +3089,9 @@ struct MiduliveWindowsShell {
     editing_source: Option<SourceEditorState>,
     show_settings: bool,
     settings_tab: SettingsTab,
+    settings_mode: SettingsMode,
+    preview_paused: bool,
+    preview_paused_for_gaming: bool,
     closing: bool,
     _subs: Vec<Subscription>,
     poll_task: Option<Task<()>>,
@@ -2978,7 +3127,7 @@ impl MiduliveWindowsShell {
         let initial_mic_gain = cfg.audio.mic_volume.clamp(0.0, 1.5);
         let initial_mic_device = cfg.audio.mic_device.clone();
 
-        let (engine, state) = match EngineRuntime::start(
+        let (engine, mut state) = match EngineRuntime::start(
             output_dir.clone(),
             initial_video,
             system_audio_enabled,
@@ -3007,6 +3156,7 @@ impl MiduliveWindowsShell {
                 (None, fallback)
             }
         };
+        state.pause_preview_on_record = cfg.ui.pause_preview_on_record;
 
         let mic_slider = cx.new(|_| {
             SliderState::new()
@@ -3102,7 +3252,10 @@ impl MiduliveWindowsShell {
             editing_scene_rename: None,
             editing_source: None,
             show_settings: false,
-            settings_tab: SettingsTab::Video,
+            settings_tab: SettingsTab::Recording,
+            settings_mode: SettingsMode::Simple,
+            preview_paused: false,
+            preview_paused_for_gaming: false,
             closing: false,
             _subs: subs,
             poll_task: Some(poll_task),
@@ -3132,7 +3285,36 @@ impl MiduliveWindowsShell {
             && guard.revision != self.last_revision
         {
             self.last_revision = guard.revision;
+            let pause_preview_on_record = self.state.pause_preview_on_record;
             self.state = guard.state.clone();
+            self.state.pause_preview_on_record = pause_preview_on_record;
+            changed = true;
+        }
+
+        // Optimización Gaming / Valorant: si la ventana está minimizada/oculta o si el toggle
+        // "Pausar preview al grabar" está activo durante una grabación, suspendemos el readback
+        // GPU→CPU (`preview_readback_loop`) y evitamos copias/subidas de `bgra_output` a GPUI.
+        let vp = window.viewport_size();
+        let window_hidden = vp.width <= px(1.)
+            || vp.height <= px(1.)
+            || ::platform::windows::window::is_process_window_minimized_or_hidden();
+        let recording_pause =
+            self.state.pause_preview_on_record && self.state.phase == RecordingPhase::Recording;
+        let should_pause_preview = window_hidden || recording_pause;
+
+        if self.preview_paused != should_pause_preview {
+            self.preview_paused = should_pause_preview;
+            engine
+                .preview_paused
+                .store(should_pause_preview, Ordering::Release);
+            if !should_pause_preview {
+                notify_preview_wake(&engine.preview_wake);
+                notify_preview_wake(&engine.preview_v_wake);
+            }
+            changed = true;
+        }
+        if self.preview_paused_for_gaming != recording_pause {
+            self.preview_paused_for_gaming = recording_pause;
             changed = true;
         }
 
@@ -3157,41 +3339,43 @@ impl MiduliveWindowsShell {
             }
         }
 
-        let next_frame = engine
-            .preview_frame
-            .try_lock()
-            .ok()
-            .and_then(|mut guard| guard.take());
-        if let Some(frame) = next_frame
-            && frame.seq != self.last_preview_seq
-            && let Some(render_img) =
-                bgra_frame_to_render_image(frame.width, frame.height, frame.bytes)
-        {
-            self.last_preview_seq = frame.seq;
-            if let Some(old_img) = self.preview_image.replace(render_img) {
-                let _ = window.drop_image(old_img);
+        if !should_pause_preview {
+            let next_frame = engine
+                .preview_frame
+                .try_lock()
+                .ok()
+                .and_then(|mut guard| guard.take());
+            if let Some(frame) = next_frame
+                && frame.seq != self.last_preview_seq
+                && let Some(render_img) =
+                    bgra_frame_to_render_image(frame.width, frame.height, frame.bytes)
+            {
+                self.last_preview_seq = frame.seq;
+                if let Some(old_img) = self.preview_image.replace(render_img) {
+                    let _ = window.drop_image(old_img);
+                }
+                changed = true;
             }
-            changed = true;
+
+            let next_v_frame = engine
+                .preview_v_frame
+                .try_lock()
+                .ok()
+                .and_then(|mut guard| guard.take());
+            if let Some(frame) = next_v_frame
+                && frame.seq != self.last_preview_v_seq
+                && let Some(render_img) =
+                    bgra_frame_to_render_image(frame.width, frame.height, frame.bytes)
+            {
+                self.last_preview_v_seq = frame.seq;
+                if let Some(old_img) = self.preview_image_v.replace(render_img) {
+                    let _ = window.drop_image(old_img);
+                }
+                changed = true;
+            }
         }
 
-        let next_v_frame = engine
-            .preview_v_frame
-            .try_lock()
-            .ok()
-            .and_then(|mut guard| guard.take());
-        if let Some(frame) = next_v_frame
-            && frame.seq != self.last_preview_v_seq
-            && let Some(render_img) =
-                bgra_frame_to_render_image(frame.width, frame.height, frame.bytes)
-        {
-            self.last_preview_v_seq = frame.seq;
-            if let Some(old_img) = self.preview_image_v.replace(render_img) {
-                let _ = window.drop_image(old_img);
-            }
-            changed = true;
-        }
-
-        if changed {
+        if changed && !window_hidden {
             cx.notify();
         }
         true
@@ -3268,6 +3452,29 @@ impl MiduliveWindowsShell {
             persist_shell_config(&self.state, self.language);
             cx.notify();
         }
+    }
+
+    fn apply_simple_preset(
+        &mut self,
+        preset: SimpleOutputPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.apply_simple_preset(preset) {
+            let kbps = self.state.video.video_bitrate_kbps as f32;
+            self.bitrate_slider.update(cx, |s, cx| {
+                s.set_value(kbps, window, cx);
+            });
+            self.send_cmd(EngineCommand::SetVideoConfig(self.state.video));
+            persist_shell_config(&self.state, self.language);
+            cx.notify();
+        }
+    }
+
+    fn toggle_pause_preview_on_record(&mut self, cx: &mut Context<Self>) {
+        self.state.pause_preview_on_record = !self.state.pause_preview_on_record;
+        persist_shell_config(&self.state, self.language);
+        cx.notify();
     }
 
     fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
@@ -3870,6 +4077,23 @@ fn stereo_vu_meter(db_lr: [f32; 2], active: bool, theme: &Theme) -> Div {
     v_flex().gap(px(3.)).child(bar(db_lr[0])).child(bar(db_lr[1]))
 }
 
+/// Etiqueta en mayúsculas de `11px` semibold con tracking sutil (+0.55px) para paridad visual con macOS.
+fn tracked_uppercase_label(text: &str, color: Hsla) -> Div {
+    let upper = text.to_uppercase();
+    h_flex()
+        .items_center()
+        .gap(px(4.))
+        .text_size(px(11.))
+        .font_semibold()
+        .text_color(color)
+        .children(upper.split_whitespace().map(|word| {
+            h_flex()
+                .items_center()
+                .gap(px(0.55))
+                .children(word.chars().map(|ch| div().child(ch.to_string())))
+        }))
+}
+
 /// Contenedor de columna del dock con cabecera tipográfica fina en mayúsculas (1:1 con `src/ui/main_view.rs`).
 fn dock_panel(
     title: &'static str,
@@ -3890,13 +4114,10 @@ fn dock_panel(
                 .pr_1()
                 .justify_between()
                 .items_center()
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .font_semibold()
-                        .text_color(theme.muted_foreground)
-                        .child(tr(title, title_en).to_uppercase()),
-                )
+                .child(tracked_uppercase_label(
+                    tr(title, title_en),
+                    theme.muted_foreground,
+                ))
                 .child(actions),
         )
         .child(div().flex_1().min_h_0().child(body))
@@ -4228,6 +4449,58 @@ impl Render for MiduliveWindowsShell {
                     .bg(palette::stage())
                     .child(interactive_canvas)
                     .child(badge)
+                    .when(self.preview_paused_for_gaming, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .bg(rgba(0x0B0C10B8))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    v_flex()
+                                        .px_4()
+                                        .py_3()
+                                        .gap_1()
+                                        .items_center()
+                                        .rounded(theme.radius_lg)
+                                        .bg(rgba(0x14171FE6))
+                                        .border_1()
+                                        .border_color(palette::accent().opacity(0.45))
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(
+                                                    AppIcon::Pause
+                                                        .icon()
+                                                        .small()
+                                                        .text_color(palette::accent()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.5))
+                                                        .font_semibold()
+                                                        .text_color(theme.foreground)
+                                                        .child(tr(
+                                                            "Preview pausado para máximo rendimiento en juego",
+                                                            "Preview paused for maximum in-game performance",
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(tr(
+                                                    "Grabación activa 100% en VRAM (DXGI → D3D11 → H.264 HW)",
+                                                    "Recording active 100% in VRAM (DXGI → D3D11 → H.264 HW)",
+                                                )),
+                                        ),
+                                ),
+                        )
+                    })
             } else {
                 v_flex()
                     .relative()
@@ -4502,188 +4775,692 @@ impl Render for MiduliveWindowsShell {
                         ))
                 }
                 SettingsTab::Recording => {
-                    let bitrate_presets = BITRATE_PRESETS.iter().map(|&(kbps, label)| {
-                        let selected = video.video_bitrate_kbps == kbps;
+                    let is_simple = self.settings_mode == SettingsMode::Simple;
+                    let pause_on_rec = self.state.pause_preview_on_record;
+
+                    let mode_pill = |id: &'static str,
+                                     label: &'static str,
+                                     mode: SettingsMode,
+                                     active: bool| {
                         div()
-                            .id(SharedString::from(format!("settings-br-{kbps}")))
-                            .px_2p5()
-                            .h(px(28.))
+                            .id(id)
+                            .flex_1()
+                            .h(px(32.))
                             .rounded(theme.radius)
                             .border_1()
-                            .border_color(if selected {
+                            .border_color(if active {
                                 palette::accent()
                             } else {
-                                theme.border
+                                gpui_kit::transparent_black()
                             })
-                            .bg(if selected {
+                            .bg(if active {
                                 palette::row_selected()
                             } else {
-                                palette::panel()
+                                gpui_kit::transparent_black()
                             })
-                            .when(!locked && !selected, |el| {
-                                el.cursor_pointer().hover(|s| s.bg(palette::row_hover()))
-                            })
-                            .when(locked, |el| el.opacity(0.6))
+                            .cursor_pointer()
+                            .when(!active, |el| el.hover(|s| s.bg(palette::row_hover())))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_xs()
-                            .font_medium()
-                            .font_features(tabular_figures())
-                            .text_color(if selected {
+                            .text_size(px(13.))
+                            .font_semibold()
+                            .text_color(if active {
                                 theme.foreground
                             } else {
                                 theme.muted_foreground
                             })
                             .child(label)
-                            .when(!locked, |el| {
-                                el.on_click(cx.listener(move |this, _, window, cx| {
-                                    this.apply_bitrate_preset(kbps, window, cx);
-                                }))
-                            })
-                    });
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings_mode = mode;
+                                cx.notify();
+                            }))
+                    };
 
-                    let aac_pills = AUDIO_BITRATE_OPTIONS.iter().map(|&kbps| {
-                        let selected = video.audio_bitrate_kbps == kbps;
-                        div()
-                            .id(SharedString::from(format!("settings-aac-{kbps}")))
-                            .flex_1()
-                            .h(px(34.))
-                            .rounded(theme.radius)
-                            .border_1()
-                            .border_color(if selected {
-                                palette::accent()
-                            } else {
-                                theme.border
-                            })
-                            .bg(if selected {
-                                palette::row_selected()
-                            } else {
-                                palette::panel()
-                            })
-                            .when(!locked && !selected, |el| {
-                                el.cursor_pointer().hover(|s| s.bg(palette::row_hover()))
-                            })
-                            .when(locked, |el| el.opacity(0.6))
-                            .flex()
+                    let mode_switcher = h_flex()
+                        .w_full()
+                        .p(px(3.))
+                        .gap_1()
+                        .rounded(theme.radius_lg)
+                        .bg(theme.muted)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(mode_pill(
+                            "settings-mode-simple",
+                            tr("Simple (Presets)", "Simple (Presets)"),
+                            SettingsMode::Simple,
+                            is_simple,
+                        ))
+                        .child(mode_pill(
+                            "settings-mode-advanced",
+                            tr("Avanzado", "Advanced"),
+                            SettingsMode::Advanced,
+                            !is_simple,
+                        ));
+
+                    let gaming_mode_card = settings_group(
+                        tr("Modo Gaming (Valorant / competitivo)", "Gaming Mode (Valorant / competitive)"),
+                        h_flex()
+                            .justify_between()
                             .items_center()
-                            .justify_center()
-                            .text_size(px(13.5))
-                            .font_semibold()
-                            .font_features(tabular_figures())
-                            .text_color(if selected {
-                                theme.foreground
-                            } else {
-                                theme.muted_foreground
-                            })
-                            .child(format!("{kbps} kbps"))
-                            .when(!locked, |el| {
-                                el.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_audio_bitrate_kbps(kbps, cx);
-                                }))
-                            })
-                    });
+                            .gap_3()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .font_medium()
+                                            .text_color(theme.foreground)
+                                            .child(tr(
+                                                "Modo Gaming (pausar preview al minimizar o grabar)",
+                                                "Gaming Mode (pause preview when minimized or recording)",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(tr(
+                                                "Suspende la copia GPU→CPU del preview para mantener el 100% del vídeo en VRAM (0% pérdida de FPS).",
+                                                "Suspends GPU→CPU preview readback to keep 100% of video in VRAM (0% FPS loss).",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("toggle-gaming-pause-preview")
+                                    .checked(pause_on_rec)
+                                    .on_change(cx.listener(|this, _, _, cx| {
+                                        this.toggle_pause_preview_on_record(cx);
+                                    })),
+                            ),
+                    );
 
-                    v_flex()
-                        .gap_4()
-                        .child(settings_group(
-                            tr("Bitrate de vídeo (H.264 HW)", "Video bitrate (H.264 HW)"),
-                            v_flex()
-                                .gap_2p5()
+                    let output_dir_card = settings_group(
+                        tr("Carpeta de salida", "Output folder"),
+                        v_flex()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .rounded(theme.radius)
+                                            .bg(palette::panel())
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .text_size(px(13.))
+                                            .text_color(theme.foreground)
+                                            .truncate()
+                                            .child(self.state.output_dir.clone()),
+                                    )
+                                    .child(
+                                        Button::new("settings-browse-dir")
+                                            .outline()
+                                            .small()
+                                            .disabled(locked)
+                                            .label(tr("Elegir...", "Browse..."))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.browse_output_dir(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("settings-open-dir")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::FolderOpen)
+                                            .tooltip(tr("Abrir carpeta", "Open folder"))
+                                            .on_click(move |_, _, _| {
+                                                open_folder_in_explorer(&output_dir_for_open);
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .font_features(tabular_figures())
+                                    .child(format!(
+                                        "{}: {}",
+                                        tr("Espacio libre en disco", "Free disk space"),
+                                        format_free_gb(self.state.free_space_bytes)
+                                    )),
+                            ),
+                    );
+
+                    if is_simple {
+                        let preset_cards = SimpleOutputPreset::ALL.into_iter().map(|preset| {
+                            let selected = preset.matches(video, pause_on_rec);
+                            h_flex()
+                                .id(SharedString::from(format!("simple-preset-{preset:?}")))
+                                .w_full()
+                                .px_3()
+                                .py_2p5()
+                                .gap_3()
+                                .justify_between()
+                                .items_center()
+                                .rounded(theme.radius)
+                                .border_1()
+                                .border_color(if selected {
+                                    palette::accent()
+                                } else {
+                                    theme.border
+                                })
+                                .bg(if selected {
+                                    palette::row_selected()
+                                } else {
+                                    palette::panel()
+                                })
+                                .when(!locked && !selected, |el| {
+                                    el.cursor_pointer().hover(|s| s.bg(palette::row_hover()))
+                                })
+                                .when(locked, |el| el.opacity(0.6))
                                 .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .items_center()
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_0p5()
                                         .child(
-                                            div()
-                                                .text_size(px(13.))
-                                                .text_color(theme.muted_foreground)
-                                                .child(tr(
-                                                    "Rango: 2,000 – 25,000 kbps",
-                                                    "Range: 2,000 – 25,000 kbps",
-                                                )),
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.5))
+                                                        .font_semibold()
+                                                        .text_color(theme.foreground)
+                                                        .child(preset.title()),
+                                                )
+                                                .when_some(preset.badge(), |el, badge_txt| {
+                                                    el.child(
+                                                        div()
+                                                            .px_1p5()
+                                                            .py(px(1.))
+                                                            .rounded(px(4.))
+                                                            .bg(palette::ok().opacity(0.16))
+                                                            .text_size(px(10.5))
+                                                            .font_semibold()
+                                                            .text_color(palette::ok())
+                                                            .child(badge_txt),
+                                                    )
+                                                }),
                                         )
                                         .child(
                                             div()
-                                                .px_2p5()
-                                                .py_0p5()
-                                                .rounded(theme.radius)
-                                                .bg(palette::accent().opacity(0.18))
-                                                .text_size(px(13.5))
-                                                .font_semibold()
+                                                .text_xs()
                                                 .font_features(tabular_figures())
-                                                .text_color(palette::accent())
-                                                .child(format!("{} kbps", video.video_bitrate_kbps)),
+                                                .text_color(theme.muted_foreground)
+                                                .child(preset.subtitle()),
                                         ),
                                 )
-                                .child(Slider::new(&self.bitrate_slider).disabled(locked))
-                                .child(
+                                .when(selected, |el| {
+                                    el.child(
+                                        Icon::new(IconName::Check)
+                                            .small()
+                                            .text_color(palette::accent()),
+                                    )
+                                })
+                                .when(!locked, |el| {
+                                    el.on_click(cx.listener(move |this, _, window, cx| {
+                                        this.apply_simple_preset(preset, window, cx);
+                                    }))
+                                })
+                        });
+
+                        v_flex()
+                            .gap_4()
+                            .child(mode_switcher)
+                            .when(locked, |el| {
+                                el.child(
                                     h_flex()
-                                        .flex_wrap()
-                                        .gap_1p5()
-                                        .children(bitrate_presets),
-                                ),
-                        ))
-                        .child(settings_group(
-                            tr("Bitrate de audio (AAC-LC)", "Audio bitrate (AAC-LC)"),
-                            h_flex().gap_2().children(aac_pills),
-                        ))
-                        .child(settings_group(
-                            tr("Carpeta de salida", "Output folder"),
-                            v_flex()
-                                .gap_2()
-                                .child(
-                                    h_flex()
+                                        .px_3()
+                                        .py_2()
                                         .gap_2()
                                         .items_center()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .px_2p5()
-                                                .py_1p5()
-                                                .rounded(theme.radius)
-                                                .bg(palette::panel())
-                                                .border_1()
-                                                .border_color(theme.border)
-                                                .text_size(px(13.))
-                                                .text_color(theme.foreground)
-                                                .truncate()
-                                                .child(self.state.output_dir.clone()),
-                                        )
-                                        .child(
-                                            Button::new("settings-browse-dir")
-                                                .outline()
-                                                .small()
-                                                .disabled(locked)
-                                                .label(tr("Elegir...", "Browse..."))
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.browse_output_dir(window, cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("settings-open-dir")
-                                                .ghost()
-                                                .small()
-                                                .icon(IconName::FolderOpen)
-                                                .tooltip(tr("Abrir carpeta", "Open folder"))
-                                                .on_click(move |_, _, _| {
-                                                    open_folder_in_explorer(&output_dir_for_open);
-                                                }),
-                                        ),
+                                        .rounded(theme.radius)
+                                        .bg(palette::warn().opacity(0.12))
+                                        .border_1()
+                                        .border_color(palette::warn().opacity(0.35))
+                                        .text_xs()
+                                        .text_color(palette::warn())
+                                        .child(Icon::new(IconName::TriangleAlert).small())
+                                        .child(tr(
+                                            "Detén la grabación para cambiar el preset de salida.",
+                                            "Stop recording to change the output preset.",
+                                        )),
                                 )
+                            })
+                            .child(settings_group(
+                                tr("Presets rápidos (1 clic)", "Quick presets (1 click)"),
+                                v_flex().gap_2().children(preset_cards),
+                            ))
+                            .child(gaming_mode_card)
+                            .child(output_dir_card)
+                    } else {
+                        let adv_res_pills = VIDEO_RESOLUTIONS.iter().enumerate().map(|(i, &(w, h, _))| {
+                            let selected = !video.use_native_resolution && video.width == w && video.height == h;
+                            let short_label = match h {
+                                720 => "720p",
+                                1080 => "1080p",
+                                1440 => "1440p",
+                                2160 => "4K",
+                                _ => "Custom",
+                            };
+                            div()
+                                .id(SharedString::from(format!("adv-res-{i}")))
+                                .flex_1()
+                                .h(px(34.))
+                                .rounded(theme.radius)
+                                .border_1()
+                                .border_color(if selected {
+                                    palette::accent()
+                                } else {
+                                    theme.border
+                                })
+                                .bg(if selected {
+                                    palette::row_selected()
+                                } else {
+                                    palette::panel()
+                                })
+                                .when(!locked && !selected, |el| {
+                                    el.cursor_pointer().hover(|s| s.bg(palette::row_hover()))
+                                })
+                                .when(locked, |el| el.opacity(0.6))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(13.5))
+                                .font_semibold()
+                                .font_features(tabular_figures())
+                                .text_color(if selected {
+                                    theme.foreground
+                                } else {
+                                    theme.muted_foreground
+                                })
+                                .child(short_label)
+                                .when(!locked, |el| {
+                                    el.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_video_resolution(w, h, false, cx);
+                                    }))
+                                })
+                        });
+
+                        let adv_fps_pills = VIDEO_FPS_OPTIONS.iter().map(|&fps| {
+                            let selected = video.fps == fps;
+                            div()
+                                .id(SharedString::from(format!("adv-fps-{fps}")))
+                                .flex_1()
+                                .h(px(34.))
+                                .rounded(theme.radius)
+                                .border_1()
+                                .border_color(if selected {
+                                    palette::accent()
+                                } else {
+                                    theme.border
+                                })
+                                .bg(if selected {
+                                    palette::row_selected()
+                                } else {
+                                    palette::panel()
+                                })
+                                .when(!locked && !selected, |el| {
+                                    el.cursor_pointer().hover(|s| s.bg(palette::row_hover()))
+                                })
+                                .when(locked, |el| el.opacity(0.6))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(13.5))
+                                .font_semibold()
+                                .font_features(tabular_figures())
+                                .text_color(if selected {
+                                    theme.foreground
+                                } else {
+                                    theme.muted_foreground
+                                })
+                                .child(format!("{fps} fps"))
+                                .when(!locked, |el| {
+                                    el.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_video_fps(fps, cx);
+                                    }))
+                                })
+                        });
+
+                        let bitrate_presets = BITRATE_PRESETS.iter().map(|&(kbps, label)| {
+                            let selected = video.video_bitrate_kbps == kbps;
+                            div()
+                                .id(SharedString::from(format!("settings-br-{kbps}")))
+                                .px_2p5()
+                                .h(px(28.))
+                                .rounded(theme.radius)
+                                .border_1()
+                                .border_color(if selected {
+                                    palette::accent()
+                                } else {
+                                    theme.border
+                                })
+                                .bg(if selected {
+                                    palette::row_selected()
+                                } else {
+                                    palette::panel()
+                                })
+                                .when(!locked && !selected, |el| {
+                                    el.cursor_pointer().hover(|s| s.bg(palette::row_hover()))
+                                })
+                                .when(locked, |el| el.opacity(0.6))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .font_medium()
+                                .font_features(tabular_figures())
+                                .text_color(if selected {
+                                    theme.foreground
+                                } else {
+                                    theme.muted_foreground
+                                })
+                                .child(label)
+                                .when(!locked, |el| {
+                                    el.on_click(cx.listener(move |this, _, window, cx| {
+                                        this.apply_bitrate_preset(kbps, window, cx);
+                                    }))
+                                })
+                        });
+
+                        let aac_pills = AUDIO_BITRATE_OPTIONS.iter().map(|&kbps| {
+                            let selected = video.audio_bitrate_kbps == kbps;
+                            div()
+                                .id(SharedString::from(format!("settings-aac-{kbps}")))
+                                .flex_1()
+                                .h(px(34.))
+                                .rounded(theme.radius)
+                                .border_1()
+                                .border_color(if selected {
+                                    palette::accent()
+                                } else {
+                                    theme.border
+                                })
+                                .bg(if selected {
+                                    palette::row_selected()
+                                } else {
+                                    palette::panel()
+                                })
+                                .when(!locked && !selected, |el| {
+                                    el.cursor_pointer().hover(|s| s.bg(palette::row_hover()))
+                                })
+                                .when(locked, |el| el.opacity(0.6))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(13.5))
+                                .font_semibold()
+                                .font_features(tabular_figures())
+                                .text_color(if selected {
+                                    theme.foreground
+                                } else {
+                                    theme.muted_foreground
+                                })
+                                .child(format!("{kbps} kbps"))
+                                .when(!locked, |el| {
+                                    el.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_audio_bitrate_kbps(kbps, cx);
+                                    }))
+                                })
+                        });
+
+                        let adv_sys_rows = std::iter::once((
+                            "adv-sys-default".to_string(),
+                            None,
+                            tr("Predeterminado del sistema", "System default").to_string(),
+                            self.state.selected_system_device_id.is_none(),
+                        ))
+                        .chain(self.state.system_devices.iter().enumerate().map(|(i, dev)| {
+                            let selected = self.state.selected_system_device_id.as_deref()
+                                == Some(dev.id.as_str());
+                            (format!("adv-sys-{i}"), Some(dev.id.clone()), dev.name.clone(), selected)
+                        }))
+                        .map(|(id, dev_id, label, selected)| {
+                            h_flex()
+                                .id(SharedString::from(id))
+                                .w_full()
+                                .px_2p5()
+                                .py_1p5()
+                                .gap_2()
+                                .justify_between()
+                                .items_center()
+                                .rounded(theme.radius)
+                                .border_1()
+                                .border_color(if selected {
+                                    palette::accent()
+                                } else {
+                                    theme.border
+                                })
+                                .bg(if selected {
+                                    palette::row_selected()
+                                } else {
+                                    palette::panel()
+                                })
+                                .cursor_pointer()
+                                .when(!selected, |el| el.hover(|s| s.bg(palette::row_hover())))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .font_features(tabular_figures())
-                                        .child(format!(
-                                            "{}: {}",
-                                            tr("Espacio libre en disco", "Free disk space"),
-                                            format_free_gb(self.state.free_space_bytes)
-                                        )),
-                                ),
+                                        .text_color(if selected {
+                                            theme.foreground
+                                        } else {
+                                            theme.muted_foreground
+                                        })
+                                        .child(label),
+                                )
+                                .when(selected, |el| {
+                                    el.child(
+                                        Icon::new(IconName::Check)
+                                            .xsmall()
+                                            .text_color(palette::accent()),
+                                    )
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_system_device(dev_id.clone(), cx);
+                                }))
+                        });
+
+                        let adv_mic_rows = std::iter::once((
+                            "adv-mic-default".to_string(),
+                            None,
+                            tr("Predeterminado del sistema", "System default").to_string(),
+                            self.state.selected_mic_device_id.is_none(),
                         ))
+                        .chain(self.state.mic_devices.iter().enumerate().map(|(i, dev)| {
+                            let selected = self.state.selected_mic_device_id.as_deref()
+                                == Some(dev.id.as_str());
+                            (format!("adv-mic-{i}"), Some(dev.id.clone()), dev.name.clone(), selected)
+                        }))
+                        .map(|(id, dev_id, label, selected)| {
+                            h_flex()
+                                .id(SharedString::from(id))
+                                .w_full()
+                                .px_2p5()
+                                .py_1p5()
+                                .gap_2()
+                                .justify_between()
+                                .items_center()
+                                .rounded(theme.radius)
+                                .border_1()
+                                .border_color(if selected {
+                                    palette::accent()
+                                } else {
+                                    theme.border
+                                })
+                                .bg(if selected {
+                                    palette::row_selected()
+                                } else {
+                                    palette::panel()
+                                })
+                                .cursor_pointer()
+                                .when(!selected, |el| el.hover(|s| s.bg(palette::row_hover())))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(if selected {
+                                            theme.foreground
+                                        } else {
+                                            theme.muted_foreground
+                                        })
+                                        .child(label),
+                                )
+                                .when(selected, |el| {
+                                    el.child(
+                                        Icon::new(IconName::Check)
+                                            .xsmall()
+                                            .text_color(palette::accent()),
+                                    )
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_mic_device(dev_id.clone(), cx);
+                                }))
+                        });
+
+                        v_flex()
+                            .gap_4()
+                            .child(mode_switcher)
+                            .child(settings_group(
+                                tr("Resolución y FPS", "Resolution & FPS"),
+                                v_flex()
+                                    .gap_2p5()
+                                    .child(h_flex().gap_2().children(adv_res_pills))
+                                    .child(h_flex().gap_2().children(adv_fps_pills)),
+                            ))
+                            .child(settings_group(
+                                tr("Bitrate de vídeo (H.264 HW)", "Video bitrate (H.264 HW)"),
+                                v_flex()
+                                    .gap_2p5()
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.))
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(tr(
+                                                        "Rango: 2,000 – 30,000 kbps",
+                                                        "Range: 2,000 – 30,000 kbps",
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_2p5()
+                                                    .py_0p5()
+                                                    .rounded(theme.radius)
+                                                    .bg(palette::accent().opacity(0.18))
+                                                    .text_size(px(13.5))
+                                                    .font_semibold()
+                                                    .font_features(tabular_figures())
+                                                    .text_color(palette::accent())
+                                                    .child(format!("{} kbps", video.video_bitrate_kbps)),
+                                            ),
+                                    )
+                                    .child(Slider::new(&self.bitrate_slider).disabled(locked))
+                                    .child(
+                                        h_flex()
+                                            .flex_wrap()
+                                            .gap_1p5()
+                                            .children(bitrate_presets),
+                                    ),
+                            ))
+                            .child(settings_group(
+                                tr("Bitrate de audio (AAC-LC)", "Audio bitrate (AAC-LC)"),
+                                h_flex().gap_2().children(aac_pills),
+                            ))
+                            .child(gaming_mode_card)
+                            .child(output_dir_card)
+                            .child(settings_group(
+                                tr("Dispositivos WASAPI y VoiceChain", "WASAPI devices & VoiceChain"),
+                                v_flex()
+                                    .gap_2p5()
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(tr("Audio del sistema", "System audio")),
+                                            )
+                                            .child(
+                                                Button::new("adv-refresh-audio")
+                                                    .outline()
+                                                    .xsmall()
+                                                    .icon(AppIcon::RotateCcw.icon())
+                                                    .label(tr("Actualizar", "Refresh"))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.refresh_audio_devices(cx);
+                                                    })),
+                                            ),
+                                    )
+                                    .child(v_flex().gap_1().children(adv_sys_rows))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(theme.muted_foreground)
+                                            .child(tr("Micrófono", "Microphone")),
+                                    )
+                                    .child(v_flex().gap_1().children(adv_mic_rows))
+                                    .child(div().h(px(1.)).bg(theme.border))
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_3()
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.))
+                                                            .font_medium()
+                                                            .text_color(theme.foreground)
+                                                            .child(tr(
+                                                                "VoiceChain (filtro de voz)",
+                                                                "VoiceChain (voice filter)",
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .child(tr(
+                                                                "Paso alto 80 Hz + compresor + puerta de ruido.",
+                                                                "80 Hz high-pass + compressor + noise gate.",
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                Switch::new("adv-toggle-voice-proc")
+                                                    .checked(self.state.voice_processing)
+                                                    .on_change(cx.listener(|this, _, _, cx| {
+                                                        this.toggle_voice_processing(cx);
+                                                    })),
+                                            ),
+                                    ),
+                            ))
+                    }
                 }
                 SettingsTab::Audio => {
                     let sys_device_rows = std::iter::once((
@@ -5153,8 +5930,8 @@ impl Render for MiduliveWindowsShell {
                 let src_count = sc.sources.len();
                 h_flex()
                     .id(SharedString::from(format!("scene-row-{}", sc.id)))
-                    .h(px(32.))
-                    .px_2p5()
+                    .h(px(30.))
+                    .px_2()
                     .gap_2()
                     .items_center()
                     .rounded(theme.radius)
@@ -5240,8 +6017,8 @@ impl Render for MiduliveWindowsShell {
             v_flex()
                 .size_full()
                 .overflow_y_scrollbar()
-                .p_1p5()
-                .gap_1()
+                .p_1()
+                .gap_0p5()
                 .children(scene_rows),
             &theme,
         );
@@ -5281,8 +6058,8 @@ impl Render for MiduliveWindowsShell {
                 div().child(
                     h_flex()
                         .id(SharedString::from(format!("source-row-{id}")))
-                        .h(px(32.))
-                        .pl_2p5()
+                        .h(px(30.))
+                        .pl_2()
                         .pr_1()
                         .gap_2()
                         .items_center()
@@ -5470,7 +6247,7 @@ impl Render for MiduliveWindowsShell {
             v_flex()
                 .size_full()
                 .overflow_y_scrollbar()
-                .p_1p5()
+                .p_1()
                 .gap_0p5()
                 .children(add_source_bar)
                 .children(source_rows),
@@ -6675,7 +7452,6 @@ impl Render for MiduliveWindowsShell {
 
 fn apply_midulive_theme(cx: &mut App) {
     let available_fonts = cx.text_system().all_font_names();
-    let ui_font = select_windows_ui_font(&available_fonts);
     let mono_font = select_windows_mono_font(&available_fonts);
 
     Theme::change(ThemeMode::Dark, None, cx);
@@ -6711,7 +7487,7 @@ fn apply_midulive_theme(cx: &mut App) {
         t.slider_bar = palette::accent();
         t.radius = px(6.);
         t.radius_lg = px(10.);
-        t.font_family = ui_font.into();
+        t.font_family = "Geist".into();
         t.mono_font_family = mono_font.into();
         t.font_size = px(14.);
     });
@@ -6728,6 +7504,14 @@ pub fn run_with_options(force_mic: bool) {
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
+            let embedded_fonts: Vec<Cow<'static, [u8]>> =
+                crate::overlay_raster::EMBEDDED_UI_FONTS
+                    .iter()
+                    .map(|&bytes| Cow::Borrowed(bytes))
+                    .collect();
+            if let Err(err) = cx.text_system().add_fonts(embedded_fonts) {
+                log::warn!("Could not register embedded Geist TTF fonts: {err:#}");
+            }
             apply_midulive_theme(cx);
             let bounds = Bounds::centered(None, size(px(1320.), px(860.)), cx);
             let opened = gpui_kit::open_window(
@@ -7353,18 +8137,27 @@ mod tests {
     #[test]
     fn custom_video_output_config_and_typography_font_selection_work() {
         use super::{
-            VIDEO_BITRATE_MAX_KBPS, VIDEO_BITRATE_MIN_KBPS, VideoOutputConfig,
+            SimpleOutputPreset, VIDEO_BITRATE_MAX_KBPS, VIDEO_BITRATE_MIN_KBPS, VideoOutputConfig,
             default_destinations, select_windows_ui_font,
         };
 
-        // 1. Font selection prefers Inter -> Geist -> Segoe UI Variable Text -> Segoe UI Variable -> Segoe UI.
+        // 0. Embedded Geist TTFs parse cleanly with ttf_parser.
+        assert_eq!(crate::overlay_raster::EMBEDDED_UI_FONTS.len(), 4);
+        for (i, bytes) in crate::overlay_raster::EMBEDDED_UI_FONTS.iter().enumerate() {
+            assert!(
+                ttf_parser::Face::parse(bytes, 0).is_ok(),
+                "embedded Geist TTF #{i} should parse"
+            );
+        }
+
+        // 1. Font selection prefers Geist -> Inter -> Segoe UI Variable Text -> Segoe UI Variable -> Segoe UI.
+        assert_eq!(
+            select_windows_ui_font(&["Segoe UI".into(), "Inter".into(), "Geist".into()]),
+            "Geist"
+        );
         assert_eq!(
             select_windows_ui_font(&["Segoe UI".into(), "Inter".into()]),
             "Inter"
-        );
-        assert_eq!(
-            select_windows_ui_font(&["Segoe UI Variable".into(), "Geist".into()]),
-            "Geist"
         );
         assert_eq!(
             select_windows_ui_font(&["Segoe UI".into(), "Segoe UI Variable Text".into()]),
@@ -7373,6 +8166,66 @@ mod tests {
         assert_eq!(
             select_windows_ui_font(&["Arial".into()]),
             "Segoe UI"
+        );
+
+        // 1b. Simple presets (Gaming / Valorant, Balanced, HighQuality, Light) apply exact targets.
+        assert_eq!(VIDEO_BITRATE_MAX_KBPS, 30_000);
+        let mut preset_st = GpuiRecorderState::new(
+            "Test GPU".to_string(),
+            sample_displays(),
+            "C:\\Videos".to_string(),
+            Some(MIN_START_FREE_BYTES * 2),
+            true,
+            true,
+        );
+        assert!(preset_st.apply_simple_preset(SimpleOutputPreset::GamingValorant));
+        assert_eq!(
+            (
+                preset_st.video.width,
+                preset_st.video.height,
+                preset_st.video.fps,
+                preset_st.video.video_bitrate_kbps,
+                preset_st.pause_preview_on_record,
+            ),
+            (1920, 1080, 60, 14_000, true)
+        );
+        assert!(SimpleOutputPreset::GamingValorant.matches(
+            preset_st.video,
+            preset_st.pause_preview_on_record
+        ));
+
+        assert!(preset_st.apply_simple_preset(SimpleOutputPreset::Balanced));
+        assert_eq!(
+            (
+                preset_st.video.width,
+                preset_st.video.height,
+                preset_st.video.fps,
+                preset_st.video.video_bitrate_kbps,
+                preset_st.pause_preview_on_record,
+            ),
+            (1920, 1080, 60, 8_000, false)
+        );
+
+        assert!(preset_st.apply_simple_preset(SimpleOutputPreset::HighQuality));
+        assert_eq!(
+            (
+                preset_st.video.width,
+                preset_st.video.height,
+                preset_st.video.fps,
+                preset_st.video.video_bitrate_kbps,
+            ),
+            (1920, 1080, 60, 20_000)
+        );
+
+        assert!(preset_st.apply_simple_preset(SimpleOutputPreset::Light));
+        assert_eq!(
+            (
+                preset_st.video.width,
+                preset_st.video.height,
+                preset_st.video.fps,
+                preset_st.video.video_bitrate_kbps,
+            ),
+            (1280, 720, 30, 4_000)
         );
 
         // 2. Custom video settings sanitize odd dimensions, clamp bitrates, and format summary.

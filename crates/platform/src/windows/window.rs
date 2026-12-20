@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, RPC_E_CHANGED_MODE, WPARAM,
 };
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BACKGROUND_MODE, BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
@@ -45,8 +46,10 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_OWNERDRAW, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBN_SELCHANGE,
     CBS_DROPDOWNLIST, CBS_HASSTRINGS, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-    GetClientRect, GetMessageW, GetWindowLongPtrW, HMENU, IDC_ARROW, IDI_APPLICATION, KillTimer,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GW_OWNER,
+    GWLP_USERDATA, GetClientRect, GetMessageW, GetWindow, GetWindowLongPtrW,
+    GetWindowThreadProcessId, HMENU, IDC_ARROW, IDI_APPLICATION, IsIconic, IsWindowVisible,
+    KillTimer,
     LoadCursorW, LoadIconW, MINMAXINFO, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
     SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetTimer, SetWindowDisplayAffinity,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
@@ -2452,6 +2455,65 @@ fn unpack_vu_peaks(packed: isize) -> (f32, f32) {
     let l = (raw & 0xFFFF) as f32 / 65535.0;
     let r = ((raw >> 16) & 0xFFFF) as f32 / 65535.0;
     (l, r)
+}
+
+/// Devuelve `true` si la(s) ventana(s) principal(es) del proceso actual están
+/// minimizadas o sin área visible (usado para suspender el readback del preview
+/// en GPUI y mantener 100 % del pipeline de grabación en VRAM).
+pub fn is_process_window_minimized_or_hidden() -> bool {
+    struct EnumState {
+        pid: u32,
+        any_visible_normal: bool,
+        any_iconic: bool,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        // SAFETY: `lparam` apunta a `EnumState` vivo en el stack del hilo que invocó `EnumWindows`.
+        let state = unsafe { &mut *(lparam.0 as *mut EnumState) };
+        let mut win_pid = 0u32;
+        // SAFETY: `hwnd` es un handle válido entregado por `EnumWindows` y `win_pid` es memoria escribible.
+        unsafe {
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
+        }
+        if win_pid != state.pid {
+            return true.into();
+        }
+        // Ignoramos ventanas secundarias (popups/tooltips con owner).
+        // SAFETY: `hwnd` es un handle válido de ventana top-level del proceso actual.
+        let owner = unsafe { GetWindow(hwnd, GW_OWNER) };
+        if owner.is_ok_and(|o| !o.0.is_null()) {
+            return true.into();
+        }
+        // SAFETY: `IsIconic` consulta el estado minimizado del `hwnd` válido.
+        if unsafe { IsIconic(hwnd) }.as_bool() {
+            state.any_iconic = true;
+            return true.into();
+        }
+        // SAFETY: `IsWindowVisible` opera sobre el `hwnd` válido.
+        if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            let mut rect = RECT::default();
+            // SAFETY: `hwnd` es un handle válido y `rect` es memoria escribible de salida.
+            if unsafe { GetClientRect(hwnd, &mut rect) }.is_ok()
+                && (rect.right - rect.left) > 1
+                && (rect.bottom - rect.top) > 1
+            {
+                state.any_visible_normal = true;
+            }
+        }
+        true.into()
+    }
+
+    // SAFETY: `GetCurrentProcessId` no tiene precondiciones.
+    let pid = unsafe { GetCurrentProcessId() };
+    let mut state = EnumState {
+        pid,
+        any_visible_normal: false,
+        any_iconic: false,
+    };
+    let lparam = LPARAM((&mut state as *mut EnumState) as isize);
+    // SAFETY: `enum_proc` es un callback `extern "system"` válido y `state` permanece vivo hasta que `EnumWindows` retorna.
+    let _ = unsafe { EnumWindows(Some(enum_proc), lparam) };
+    !state.any_visible_normal && state.any_iconic
 }
 
 #[cfg(test)]

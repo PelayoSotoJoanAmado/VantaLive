@@ -1483,6 +1483,21 @@ fn fill_circle(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, rgba: [u8; 4]) {
 // 4. Motor tipográfico TrueType (ttf-parser + tiny-skia) con fallback 5×7
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Fuentes tipográficas `Geist` oficiales (SIL OFL 1.1) incrustadas en el binario
+/// para paridad visual 1:1 con Midulive en macOS tanto en GPUI como en overlays.
+pub const GEIST_REGULAR_TTF: &[u8] = include_bytes!("../resources/fonts/Geist-Regular.ttf");
+pub const GEIST_MEDIUM_TTF: &[u8] = include_bytes!("../resources/fonts/Geist-Medium.ttf");
+pub const GEIST_SEMIBOLD_TTF: &[u8] = include_bytes!("../resources/fonts/Geist-SemiBold.ttf");
+pub const GEIST_BOLD_TTF: &[u8] = include_bytes!("../resources/fonts/Geist-Bold.ttf");
+
+/// Conjunto completo de pesos `Geist` listos para registrar en `cx.text_system().add_fonts(...)`.
+pub const EMBEDDED_UI_FONTS: &[&[u8]] = &[
+    GEIST_REGULAR_TTF,
+    GEIST_MEDIUM_TTF,
+    GEIST_SEMIBOLD_TTF,
+    GEIST_BOLD_TTF,
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OverlayFontWeight {
     Regular,
@@ -1521,24 +1536,24 @@ fn system_fonts() -> &'static SystemFonts {
         };
 
         let regular = read_first(&[
+            "Geist-Regular.ttf",
             "Inter-Regular.ttf",
             "InterVariable.ttf",
-            "Geist-Regular.ttf",
             "SegUIVar.ttf",
             "segoeui.ttf",
             "arial.ttf",
             "calibri.ttf",
         ]);
         let semibold = read_first(&[
-            "Inter-SemiBold.ttf",
             "Geist-SemiBold.ttf",
+            "Inter-SemiBold.ttf",
             "seguisb.ttf",
             "segoeuib.ttf",
             "arialbd.ttf",
         ]);
         let bold = read_first(&[
-            "Inter-Bold.ttf",
             "Geist-Bold.ttf",
+            "Inter-Bold.ttf",
             "segoeuib.ttf",
             "seguisb.ttf",
             "arialbd.ttf",
@@ -1553,6 +1568,15 @@ fn system_fonts() -> &'static SystemFonts {
 }
 
 fn font_bytes_weighted(weight: OverlayFontWeight) -> Option<&'static [u8]> {
+    let embedded = match weight {
+        OverlayFontWeight::Regular => GEIST_REGULAR_TTF,
+        OverlayFontWeight::SemiBold => GEIST_SEMIBOLD_TTF,
+        OverlayFontWeight::Bold => GEIST_BOLD_TTF,
+    };
+    if Face::parse(embedded, 0).is_ok() {
+        return Some(embedded);
+    }
+
     let fonts = system_fonts();
     match weight {
         OverlayFontWeight::Regular => fonts
