@@ -363,6 +363,48 @@ pub enum SourceKind {
     Chat(ChatConfig),
 }
 
+impl SourceKind {
+    /// Diseño por defecto propio de cada tipo de fuente para un lienzo dado.
+    /// Evita que restablecer `Logo`, `Title`, `Checklist` o `Chat` los expanda a pantalla completa.
+    pub fn default_layout(&self, canvas: CanvasId) -> LayerLayout {
+        match (self, canvas) {
+            (SourceKind::Background(_), _) => {
+                LayerLayout::uniform(1.0, 0.0, 0.0, 0.0, CaptureScaleMode::Fill)
+            }
+            (SourceKind::Display { .. }, CanvasId::Horizontal) => {
+                LayerLayout::uniform(1.0, 0.0, 0.0, 0.0, CaptureScaleMode::Fit)
+            }
+            (SourceKind::Display { .. }, CanvasId::Vertical) => {
+                LayerLayout::uniform(0.94, 0.0, -0.10, 12.0, CaptureScaleMode::Fit)
+            }
+            (SourceKind::Logo(_), CanvasId::Horizontal) => {
+                LayerLayout::uniform(0.11, -0.84, -0.80, 16.0, CaptureScaleMode::Fit)
+            }
+            (SourceKind::Logo(_), CanvasId::Vertical) => {
+                LayerLayout::uniform(0.14, -0.76, -0.84, 16.0, CaptureScaleMode::Fit)
+            }
+            (SourceKind::Title(_), CanvasId::Horizontal) => {
+                LayerLayout::uniform(0.42, -0.46, 0.80, 14.0, CaptureScaleMode::Fit)
+            }
+            (SourceKind::Title(_), CanvasId::Vertical) => {
+                LayerLayout::uniform(0.84, 0.0, 0.82, 14.0, CaptureScaleMode::Fit)
+            }
+            (SourceKind::Checklist(_), CanvasId::Horizontal) => {
+                LayerLayout::uniform(0.28, 0.74, -0.54, 14.0, CaptureScaleMode::Fit)
+            }
+            (SourceKind::Checklist(_), CanvasId::Vertical) => {
+                LayerLayout::uniform(0.46, -0.46, 0.46, 14.0, CaptureScaleMode::Fit)
+            }
+            (SourceKind::Chat(_), CanvasId::Horizontal) => {
+                LayerLayout::uniform(0.28, 0.74, 0.44, 14.0, CaptureScaleMode::Fit)
+            }
+            (SourceKind::Chat(_), CanvasId::Vertical) => {
+                LayerLayout::uniform(0.46, 0.46, 0.46, 14.0, CaptureScaleMode::Fit)
+            }
+        }
+    }
+}
+
 /// Preajuste rápido para crear nuevas fuentes desde la interfaz.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourcePreset {
@@ -2156,5 +2198,20 @@ mod tests {
         assert_eq!((svg_buf.width, svg_buf.height), (120, 80));
         assert!(svg_buf.premultiplied && !svg_buf.is_bgra);
         assert_eq!(has_transparent_and_opaque_pixels(&svg_buf), (true, true));
+    }
+
+    #[test]
+    fn default_layout_keeps_overlays_compact_and_display_full() {
+        let logo_h = SourceKind::Logo(LogoConfig::default()).default_layout(CanvasId::Horizontal);
+        let chat_h = SourceKind::Chat(ChatConfig::default()).default_layout(CanvasId::Horizontal);
+        let check_h = SourceKind::Checklist(ChecklistConfig::default()).default_layout(CanvasId::Horizontal);
+        let title_h = SourceKind::Title(TitleConfig::default()).default_layout(CanvasId::Horizontal);
+        let display_h = SourceKind::Display { display_index: 0 }.default_layout(CanvasId::Horizontal);
+
+        assert!(logo_h.scale_x < 0.2, "Logo should reset compact, not fullscreen");
+        assert!(chat_h.scale_x < 0.5, "Chat should reset compact, not fullscreen");
+        assert!(check_h.scale_x < 0.5, "Checklist should reset compact, not fullscreen");
+        assert!(title_h.scale_x < 0.6, "Title should reset as banner, not fullscreen");
+        assert!((display_h.scale_x - 1.0).abs() < 1e-6);
     }
 }

@@ -3628,7 +3628,7 @@ impl MiduliveWindowsShell {
                 return;
             }
             let canvas = self.active_canvas;
-            src.layout_mut(canvas).reset();
+            *src.layout_mut(canvas) = src.kind.default_layout(canvas);
             if matches!(src.kind, SourceKind::Display { .. }) {
                 self.state.reset_capture_transform();
             }
@@ -3683,7 +3683,13 @@ impl MiduliveWindowsShell {
         Some(((x, y), scale))
     }
 
-    fn preview_mouse_down(&mut self, canvas: CanvasId, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+    fn preview_mouse_down(
+        &mut self,
+        canvas: CanvasId,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some((pos, scale)) = self.window_pos_to_canvas(canvas, ev.position) else {
             return;
         };
@@ -3692,7 +3698,26 @@ impl MiduliveWindowsShell {
         let desktop_size = self.state.active_desktop_size;
 
         if ev.click_count >= 2 {
-            self.reset_selected_source_layout(cx);
+            let target_id = hit_test_scene_source(
+                self.scenes.active_scene(),
+                canvas,
+                pos,
+                desktop_size,
+                canvas_u32,
+            )
+            .or(self.scenes.selected_source_id);
+            if let Some(id) = target_id
+                && let Some(src) = self.scenes.active_scene().source(id)
+            {
+                let is_display = matches!(src.kind, SourceKind::Display { .. });
+                self.scenes.selected_source_id = Some(id);
+                self.source_drag = None;
+                if is_display {
+                    self.reset_selected_source_layout(cx);
+                } else {
+                    self.open_source_editor(id, window, cx);
+                }
+            }
             return;
         }
 
@@ -4420,8 +4445,8 @@ impl Render for MiduliveWindowsShell {
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                            this.preview_mouse_down(canvas_id, ev, cx);
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            this.preview_mouse_down(canvas_id, ev, window, cx);
                         }),
                     )
                     .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
