@@ -81,7 +81,7 @@ fn main() {
 fn main() {
     logging::init();
     log::info!(
-        "Midulive {} · Windows ({})",
+        "Val-Live {} · Windows ({})",
         env!("CARGO_PKG_VERSION"),
         platform::windows::BACKEND_NAME,
     );

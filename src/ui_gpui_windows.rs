@@ -217,6 +217,15 @@ const ICONS: &[(&str, &[u8])] = embedded_icons![
     "star", "twitch",
 ];
 
+const VAL_LIVE_ICON_PATH: &str = "val-live/val-live.svg";
+const ATTRIBUTION_NOTICE: &str =
+    "Based on Midulive by midudev (https://github.com/midudev/midulive)";
+
+const BRAND_ASSETS: &[(&str, &[u8])] = &[(
+    VAL_LIVE_ICON_PATH,
+    include_bytes!("../resources/icons/val-live.svg"),
+)];
+
 const PLATFORM_LOGOS: &[(&str, &[u8])] = &[
     ("midulive/platforms/youtube.svg", include_bytes!("../resources/platforms/youtube.svg")),
     ("midulive/platforms/twitch.svg", include_bytes!("../resources/platforms/twitch.svg")),
@@ -232,8 +241,9 @@ pub struct AppAssets;
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if let Some((_, bytes)) = ICONS
+        if let Some((_, bytes)) = BRAND_ASSETS
             .iter()
+            .chain(ICONS)
             .chain(PLATFORM_LOGOS)
             .find(|(name, _)| *name == path)
         {
@@ -2451,7 +2461,7 @@ fn persist_shell_config(state: &GpuiRecorderState, language: Language) {
     cfg.ui.language = language;
     cfg.ui.pause_preview_on_record = state.pause_preview_on_record;
     if let Err(err) = cfg.save() {
-        log::warn!("Could not save Midulive config: {err}");
+        log::warn!("Could not save Val-Live config: {err}");
     }
 }
 
@@ -3013,10 +3023,17 @@ enum SettingsTab {
     Recording,
     Audio,
     General,
+    About,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 4] = [Self::Video, Self::Recording, Self::Audio, Self::General];
+    const ALL: [Self; 5] = [
+        Self::Video,
+        Self::Recording,
+        Self::Audio,
+        Self::General,
+        Self::About,
+    ];
 
     fn label(self) -> &'static str {
         match self {
@@ -3024,6 +3041,7 @@ impl SettingsTab {
             Self::Recording => tr("Grabación / Salida", "Recording / Output"),
             Self::Audio => "Audio",
             Self::General => "General",
+            Self::About => tr("Acerca de", "About"),
         }
     }
 
@@ -3045,6 +3063,10 @@ impl SettingsTab {
                 "Idioma de la interfaz y restablecimiento de encuadre.",
                 "Interface language and framing reset.",
             ),
+            Self::About => tr(
+                "Información legal, atribución y licencia de Val-Live.",
+                "Legal notices, attribution, and license for Val-Live.",
+            ),
         }
     }
 
@@ -3054,6 +3076,7 @@ impl SettingsTab {
             Self::Recording => AppIcon::Record.icon(),
             Self::Audio => AppIcon::Volume.icon(),
             Self::General => Icon::new(IconName::Settings),
+            Self::About => AppIcon::BadgeCheck.icon(),
         }
     }
 }
@@ -4247,11 +4270,34 @@ impl Render for MiduliveWindowsShell {
                             .gap_2()
                             .items_center()
                             .child(
-                                div()
-                                    .font_semibold()
-                                    .text_sm()
-                                    .text_color(theme.foreground)
-                                    .child("Midulive"),
+                                h_flex()
+                                    .id("titlebar-brand-about")
+                                    .gap_2()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(6.))
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.secondary_hover))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_settings_tab(SettingsTab::About, cx);
+                                    }))
+                                    .child(
+                                        img(VAL_LIVE_ICON_PATH)
+                                            .flex_none()
+                                            .size(px(18.))
+                                            .rounded(px(4.)),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_semibold()
+                                            .text_sm()
+                                            .text_color(theme.foreground)
+                                            .child("Val-Live"),
+                                    ),
                             )
                             .child(div().text_xs().text_color(theme.muted_foreground).child("/"))
                             .child(
@@ -5793,6 +5839,111 @@ impl Render for MiduliveWindowsShell {
                                 ),
                         ))
                 }
+                SettingsTab::About => {
+                    v_flex()
+                        .gap_4()
+                        .child(
+                            h_flex()
+                                .p_4()
+                                .gap_3p5()
+                                .items_center()
+                                .rounded(theme.radius_lg)
+                                .bg(palette::panel())
+                                .border_1()
+                                .border_color(theme.border)
+                                .child(
+                                    img(VAL_LIVE_ICON_PATH)
+                                        .flex_none()
+                                        .size(px(52.))
+                                        .rounded(px(12.)),
+                                )
+                                .child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(17.))
+                                                        .font_semibold()
+                                                        .text_color(theme.foreground)
+                                                        .child("Val-Live"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px_2()
+                                                        .py_0p5()
+                                                        .rounded(px(999.))
+                                                        .bg(palette::row_selected())
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .text_color(palette::accent())
+                                                        .font_features(tabular_figures())
+                                                        .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .text_color(theme.muted_foreground)
+                                                .child(tr(
+                                                    "Port independiente para Windows · Direct3D 11 · Media Foundation · WASAPI · GPUI",
+                                                    "Independent Windows port · Direct3D 11 · Media Foundation · WASAPI · GPUI",
+                                                )),
+                                        ),
+                                ),
+                        )
+                        .child(settings_group(
+                            tr("Atribución (NOTICE.md § 7b)", "Attribution (NOTICE.md § 7b)"),
+                            v_flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded(theme.radius)
+                                        .bg(palette::panel())
+                                        .border_1()
+                                        .border_color(palette::accent().opacity(0.45))
+                                        .text_size(px(13.))
+                                        .font_semibold()
+                                        .text_color(theme.foreground)
+                                        .child(ATTRIBUTION_NOTICE),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(theme.muted_foreground)
+                                        .child(tr(
+                                            "Val-Live es un fork independiente para Windows; no es una versión oficial ni está afiliado o respaldado por midudev.",
+                                            "Val-Live is an independent fork for Windows; it is not official and is not affiliated with or endorsed by midudev.",
+                                        )),
+                                ),
+                        ))
+                        .child(settings_group(
+                            tr("Licencia", "License"),
+                            v_flex()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_semibold()
+                                        .text_color(theme.foreground)
+                                        .child("GNU General Public License v3 (GNU GPL v3)"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(theme.muted_foreground)
+                                        .child(tr(
+                                            "Software libre bajo GNU GPL v3 con términos adicionales de la sección 7. Consulta LICENSE, NOTICE.md, TRADEMARKS.md y THIRD_PARTY_LICENSES.md incluidos en el repositorio.",
+                                            "Free software under GNU GPL v3 with section 7 additional terms. See LICENSE, NOTICE.md, TRADEMARKS.md, and THIRD_PARTY_LICENSES.md included in the repository.",
+                                        )),
+                                ),
+                        ))
+                }
             };
 
             let nav_items = SettingsTab::ALL.into_iter().map(|tab| {
@@ -5875,11 +6026,31 @@ impl Render for MiduliveWindowsShell {
                                 .children(nav_items)
                                 .child(div().flex_1())
                                 .child(
-                                    div()
+                                    h_flex()
+                                        .id("settings-sidebar-version")
                                         .px_2()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(concat!("Midulive ", env!("CARGO_PKG_VERSION"))),
+                                        .py_1()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .rounded(theme.radius)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(palette::row_hover()))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.settings_tab = SettingsTab::About;
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            img(VAL_LIVE_ICON_PATH)
+                                                .flex_none()
+                                                .size(px(14.))
+                                                .rounded(px(3.)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(concat!("Val-Live ", env!("CARGO_PKG_VERSION"))),
+                                        ),
                                 ),
                         )
                         // Cuerpo derecho con cabecera, contenido scrollable y pie
@@ -6710,7 +6881,7 @@ impl Render for MiduliveWindowsShell {
             let name = mp4
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("Midulive.mp4");
+                .unwrap_or("Val-Live.mp4");
             status_item(
                 AppIcon::BadgeCheck.icon(),
                 div()
@@ -6961,7 +7132,7 @@ impl Render for MiduliveWindowsShell {
                         .as_ref()
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| {
-                            tr("Icono Midulive por defecto (SVG)", "Default Midulive icon (SVG)")
+                            tr("Ícono Val-Live por defecto (SVG)", "Default Val-Live icon (SVG)")
                                 .to_string()
                         });
                     v_flex()
@@ -6996,7 +7167,7 @@ impl Render for MiduliveWindowsShell {
                                     Button::new("ed-logo-default")
                                         .outline()
                                         .small()
-                                        .label(tr("Usar icono Midulive", "Use Midulive icon"))
+                                        .label(tr("Usar ícono Val-Live", "Use Val-Live icon"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if let Some(s) =
                                                 this.scenes.active_scene_mut().source_mut(src_id)
@@ -7558,7 +7729,10 @@ pub fn run_with_options(force_mic: bool) {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(1040.), px(640.))),
-                    titlebar: Some(TitleBar::title_bar_options()),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Val-Live".into()),
+                        ..TitleBar::title_bar_options()
+                    }),
                     ..TitleBar::window_options()
                 },
                 cx,
@@ -8322,7 +8496,7 @@ mod tests {
         assert!(!st.set_video_bitrate_kbps(6_000));
         assert!(!st.set_audio_bitrate_kbps(128));
 
-        // 3. Clean destinations list matches original Midulive platforms (3 horizontal + 2 vertical).
+        // 3. Clean destinations list matches original platforms (3 horizontal + 2 vertical).
         let dests = default_destinations();
         assert_eq!(dests.len(), 5);
         assert_eq!(dests.iter().filter(|d| d.vertical).count(), 2);
@@ -8334,5 +8508,17 @@ mod tests {
                 d.name
             );
         }
+
+        // 4. Val-Live rebrand assets, About tab, and mandatory NOTICE.md attribution.
+        assert!(
+            assets.load(super::VAL_LIVE_ICON_PATH).unwrap().is_some(),
+            "Val-Live SVG icon must be embedded in AppAssets"
+        );
+        assert_eq!(
+            super::ATTRIBUTION_NOTICE,
+            "Based on Midulive by midudev (https://github.com/midudev/midulive)"
+        );
+        assert!(super::SettingsTab::ALL.contains(&super::SettingsTab::About));
+        assert_eq!(crate::ui_windows::build_window_labels().title, "Val-Live");
     }
 }

@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160" viewBox="0 0 160 160">
+  <defs>
+    <linearGradient id="vl-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1E2230"/>
+      <stop offset="55%" stop-color="#161922"/>
+      <stop offset="100%" stop-color="#0F1219"/>
+    </linearGradient>
+    <linearGradient id="vl-arm-l" x1="0" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#A79BFF"/>
+      <stop offset="55%" stop-color="#7C6CF5"/>
+      <stop offset="100%" stop-color="#5B4AE0"/>
+    </linearGradient>
+    <linearGradient id="vl-arm-r" x1="1" y1="0" x2="0.2" y2="1">
+      <stop offset="0%" stop-color="#C4BBFF"/>
+      <stop offset="100%" stop-color="#7C6CF5"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="148" height="148" rx="34" fill="url(#vl-bg)" stroke="#7C6CF5" stroke-opacity="0.42" stroke-width="3"/>
+  <rect x="14" y="14" width="132" height="132" rx="26" fill="none" stroke="#FFFFFF" stroke-opacity="0.06" stroke-width="1.5"/>
+  <!-- Geometric "V" monogram -->
+  <path d="M 38 46 L 59 46 L 80 100 L 70 122 L 38 46 Z" fill="url(#vl-arm-l)"/>
+  <path d="M 101 46 L 122 46 L 90 122 L 70 122 L 101 46 Z" fill="url(#vl-arm-r)"/>
+  <!-- Minimalist recording indicator dot -->
+  <circle cx="122" cy="38" r="11" fill="#F03E4D" fill-opacity="0.22"/>
+  <circle cx="122" cy="38" r="6" fill="#F03E4D"/>
+</svg>

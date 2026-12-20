@@ -259,10 +259,10 @@ pub struct TitleConfig {
 impl Default for TitleConfig {
     fn default() -> Self {
         Self {
-            heading: "Building Midulive for Windows".to_string(),
+            heading: "Building Val-Live for Windows".to_string(),
             subtitle: "Direct3D 11 + Rust + GPUI · Live coding".to_string(),
             show_live_badge: true,
-            accent_rgba: [139, 92, 246, 255],
+            accent_rgba: [124, 108, 245, 255],
         }
     }
 }
@@ -845,33 +845,10 @@ impl SceneManager {
 
 const MAX_LOGO_DIM: u32 = 512;
 
-/// SVG embebido por defecto de Midulive (insignia oscura con onda broadcast y M).
-const DEFAULT_LOGO_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160" viewBox="0 0 160 160">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#22194A"/>
-      <stop offset="55%" stop-color="#14112C"/>
-      <stop offset="100%" stop-color="#0B0C1A"/>
-    </linearGradient>
-    <linearGradient id="mark" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#C4B5FD"/>
-      <stop offset="50%" stop-color="#8B5CF6"/>
-      <stop offset="100%" stop-color="#6D28D9"/>
-    </linearGradient>
-    <linearGradient id="wave" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#DDD6FE"/>
-      <stop offset="100%" stop-color="#8B5CF6"/>
-    </linearGradient>
-  </defs>
-  <rect x="6" y="6" width="148" height="148" rx="34" fill="url(#bg)" stroke="#8B5CF6" stroke-opacity="0.48" stroke-width="3"/>
-  <rect x="14" y="14" width="132" height="132" rx="26" fill="none" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="1.5"/>
-  <path d="M 38 116 L 38 52 L 54 52 L 80 86 L 106 52 L 122 52 L 122 116 L 106 116 L 106 77 L 84 105 L 76 105 L 54 77 L 54 116 Z" fill="url(#mark)"/>
-  <path d="M 102 36 A 24 24 0 0 1 126 60" fill="none" stroke="url(#wave)" stroke-width="5.5" stroke-linecap="round"/>
-  <path d="M 102 25 A 35 35 0 0 1 137 60" fill="none" stroke="url(#wave)" stroke-opacity="0.65" stroke-width="4.5" stroke-linecap="round"/>
-  <circle cx="122" cy="38" r="5.5" fill="#F43F5E"/>
-</svg>"##;
+/// SVG embebido por defecto de Val-Live (`resources/icons/val-live.svg`).
+const DEFAULT_LOGO_SVG: &str = include_str!("../resources/icons/val-live.svg");
 
-/// Rasteriza un logotipo desde SVG/PNG/JPEG o el icono embebido de Midulive.
+/// Rasteriza un logotipo desde SVG/PNG/JPEG o el ícono propio embebido de Val-Live.
 pub fn rasterize_logo(cfg: &LogoConfig) -> RasterBuffer {
     if let Some(path) = &cfg.path {
         if let Some(buf) = try_rasterize_logo_path(path) {

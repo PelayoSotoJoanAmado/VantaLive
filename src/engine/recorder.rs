@@ -203,11 +203,16 @@ fn check_free_space(dir: &Path) -> std::io::Result<()> {
 }
 
 fn unique_path(dir: &Path, ext: &str) -> PathBuf {
+    let prefix = if cfg!(target_os = "windows") {
+        "Val-Live"
+    } else {
+        "Midulive"
+    };
     let stamp = local_timestamp();
-    let mut path = dir.join(format!("Midulive {stamp}.{ext}"));
+    let mut path = dir.join(format!("{prefix} {stamp}.{ext}"));
     let mut n = 2;
     while path.exists() {
-        path = dir.join(format!("Midulive {stamp} ({n}).{ext}"));
+        path = dir.join(format!("{prefix} {stamp} ({n}).{ext}"));
         n += 1;
     }
     path
