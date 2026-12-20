@@ -31,3 +31,4 @@ Estado vivo del port de Midulive (macOS → Windows) en la rama `windows-port`.
 ## Fase 4 — Multistream y paridad completa
 - [ ] **Hito 5.1:** Conectar `rtmp.rs`, `output.rs`, `twitch/` y `youtube/` al motor Windows (multistream simultáneo + grabación).
 - [ ] **Hito 5.2:** Fuentes avanzadas (WebView2 para navegador, texto/overlays, segmentación de fondo opcional DirectML/ONNX).
+- [ ] **Hito 5.3:** Preview zero-copy nativo en GPUI (`PaintSurface` con `HANDLE` DXGI compartido en `gpui-pre-windows`, eliminando por completo el readback GPU→CPU para 0 ms de latencia visual al arrastrar).

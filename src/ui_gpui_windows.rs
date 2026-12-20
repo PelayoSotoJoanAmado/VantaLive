@@ -63,7 +63,7 @@ const PREVIEW_HEIGHT: u32 = 1080;
 const VERTICAL_PREVIEW_WIDTH: u32 = 1080;
 const VERTICAL_PREVIEW_HEIGHT: u32 = 1920;
 const PREVIEW_POLL_INTERVAL: Duration = Duration::from_millis(16);
-const UI_POLL_INTERVAL: Duration = Duration::from_millis(16);
+const UI_POLL_INTERVAL: Duration = Duration::from_millis(8);
 const IDLE_CAPTURE_PERIOD: Duration = Duration::from_millis(16);
 const DEFAULT_AUDIO_KBPS: u32 = 160;
 const VIDEO_BITRATE_MIN_KBPS: u32 = 2_000;
@@ -1682,12 +1682,14 @@ fn gpui_engine_loop(
     let mut last_snapshot_push = Instant::now();
     let mut shutdown = false;
 
+    let mut woke_cmd: Option<EngineCommand> = None;
     while !shutdown {
         let mut cmd_dirty = false;
         let mut peak_dirty = false;
         let mut pending_transform: Option<CaptureTransform> = None;
         let mut pending_layers: Option<(Vec<LayerSpec>, bool, Vec<LayerSpec>)> = None;
-        while let Ok(cmd) = cmd_rx.try_recv() {
+        let woke_from_cmd = woke_cmd.is_some();
+        while let Some(cmd) = woke_cmd.take().or_else(|| cmd_rx.try_recv().ok()) {
             match cmd {
                 EngineCommand::SelectDisplay(output_idx) => {
                     if state.can_change_capture_settings()
@@ -1973,7 +1975,13 @@ fn gpui_engine_loop(
 
         let mut capture_lost = false;
         if let Some(cap) = desktop.as_mut() {
-            let timeout_ms = if active.is_some() { 4 } else { 4 };
+            let timeout_ms = if active.is_some() {
+                4
+            } else if woke_from_cmd {
+                0
+            } else {
+                4
+            };
             match cap.capture_nv12(timeout_ms) {
                 Ok(_) => {
                     let cur_size = cap.desktop_size();
@@ -2053,7 +2061,14 @@ fn gpui_engine_loop(
         next_tick += period;
         let now = Instant::now();
         if next_tick > now {
-            std::thread::sleep(next_tick - now);
+            if active.is_none() {
+                if let Ok(cmd) = cmd_rx.recv_timeout(next_tick - now) {
+                    woke_cmd = Some(cmd);
+                    next_tick = Instant::now();
+                }
+            } else {
+                std::thread::sleep(next_tick - now);
+            }
         } else if now.duration_since(next_tick) > period * 4 {
             next_tick = now;
         }
@@ -7164,8 +7179,15 @@ impl Render for MiduliveWindowsShell {
                         .gap_3()
                         .child(
                             div()
-                                .px_2p5()
-                                .py_1p5()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.muted_foreground)
+                                .child(tr("Imagen actual", "Current image")),
+                        )
+                        .child(
+                            div()
+                                .px_3()
+                                .py_2()
                                 .rounded(theme.radius)
                                 .bg(theme.muted)
                                 .border_1()
@@ -7177,13 +7199,14 @@ impl Render for MiduliveWindowsShell {
                         )
                         .child(
                             h_flex()
-                                .gap_2()
+                                .gap_2p5()
+                                .pt_1()
                                 .child(
                                     Button::new("ed-logo-browse")
                                         .primary()
                                         .small()
                                         .icon(AppIcon::Image.icon())
-                                        .label(tr("Elegir PNG / JPG / SVG...", "Choose PNG / JPG / SVG..."))
+                                        .label(tr("Elegir archivo…", "Choose file…"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.browse_logo_file(src_id, window, cx);
                                         })),
