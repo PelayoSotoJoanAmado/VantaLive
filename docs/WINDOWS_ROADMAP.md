@@ -22,7 +22,7 @@ Estado vivo del port de Midulive (macOS → Windows) en la rama `windows-port`.
 - [x] **Hito 4.2:** Ventana funcional v1 en Windows (modo ligero Win32 + preview D3D11 zero-copy, selector de monitor/audio, botón Grabar/Detener). (`7cf51f4`)
 - [x] **Hito 4.3 (UI-1):** Habilitar `gpui-kit` + `gpui-pre-windows` en Windows y ventana base `--gpui` con tema oscuro/morado y selector de calidad. (`windows-port`)
 - [x] **Hito 4.4 (UI-2):** Conectar el motor real de grabación (calidad 1080p60/1080p30/720p60/720p30, audio sistema + mic, vúmetros reales) y preview en vivo dentro de la ventana GPUI (`--gpui`). (`windows-port`)
-- [ ] **Hito 4.5 (UI-3 — Paridad visual Midulive):** Cargar `AppAssets` (iconos SVG Lucide y logos), pulir bordes, tipografía, botones, sliders de volumen, toggles y vúmetros degradados para igualar la elegancia del Midulive original.
+- [x] **Hito 4.5 (UI-3 — Paridad visual Midulive):** Cargar `AppAssets` (iconos SVG Lucide y logos), pulir bordes, tipografía, botones, sliders de volumen, toggles y vúmetros degradados para igualar la elegancia del Midulive original, y establecer GPUI como UI por defecto en Windows (`--lite` para Win32). (`windows-port`)
 
 ## Fase 4 — Multistream y paridad completa
 - [ ] **Hito 5.1:** Conectar `rtmp.rs`, `output.rs`, `twitch/` y `youtube/` al motor Windows (multistream simultáneo + grabación).

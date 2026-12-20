@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Paso UI-2: Interfaz GPUI nativa en Windows conectada al motor real de captura,
-//! encoding hardware H.264/AAC zero-copy, mezclador WASAPI y preview en vivo.
+//! Paso UI-3 (Paridad visual Midulive): Interfaz GPUI nativa en Windows con
+//! `AppAssets` (iconos SVG Lucide + logos), tema oscuro/morado, sliders de volumen
+//! con lectura en dB, vúmetros degradados estilo `meters.rs`, selector de calidad
+//! y motor real de captura/grabación H.264/AAC zero-copy.
 //!
-//! 100% Rust seguro (`#![forbid(unsafe_code)]`). Se lanza con `cargo run -- --gpui`.
+//! 100% Rust seguro (`#![forbid(unsafe_code)]`). Modo por defecto en Windows (`cargo run`).
 
 use crate::config::Config;
 use crate::engine::flv::{self, StreamInfo};
@@ -11,8 +13,15 @@ use crate::engine::recorder::Recorder;
 use crate::engine::voice::{ClipDetector, LIMITER_LOOKAHEAD, Limiter, VoiceChain};
 use crate::i18n::{self, tr};
 use crate::ui_windows::MIN_START_FREE_BYTES;
+use arrayvec::ArrayVec;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Disableable as _, Sizable as _, Theme, ThemeMode, TitleBar};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, Theme,
+    ThemeMode, TitleBar, h_flex, v_flex,
+};
+use gpui_kit::prelude::*;
 use gpui_kit::*;
 use ::platform::windows::aac::{AUDIO_SAMPLE_RATE, WindowsAacEncoder};
 use ::platform::windows::audio_capture::WasapiCapture;
@@ -26,6 +35,7 @@ use ::platform::windows::h264_encoder::{EncodedFrame, H264EncoderConfig, Windows
 use ::platform::windows::mixer::{self, MixerConfig, MixerPeaks, WindowsAudioMixer};
 use ::platform::windows::preview::PreviewFrameSlot;
 use smallvec::smallvec;
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -34,11 +44,286 @@ use std::time::{Duration, Instant};
 
 const PREVIEW_WIDTH: u32 = 800;
 const PREVIEW_HEIGHT: u32 = 450;
-const PREVIEW_POLL_INTERVAL: Duration = Duration::from_millis(50);
-const UI_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const PREVIEW_POLL_INTERVAL: Duration = Duration::from_millis(33);
+const UI_POLL_INTERVAL: Duration = Duration::from_millis(33);
 const IDLE_CAPTURE_PERIOD: Duration = Duration::from_millis(33);
 const CAPTURE_RECOVERY_BACKOFF: Duration = Duration::from_millis(500);
 const DEFAULT_AUDIO_KBPS: u32 = 160;
+const TOP_HEIGHT: f32 = 40.;
+const DOCK_HEIGHT: f32 = 268.;
+const STATUS_HEIGHT: f32 = 28.;
+
+/// Iconos propios (SVG estilo Lucide) que complementan el set incluido en gpui-kit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum AppIcon {
+    Monitor,
+    Window,
+    Camera,
+    Image,
+    Type,
+    Lock,
+    Unlock,
+    Volume,
+    VolumeOff,
+    MicOff,
+    Radio,
+    Record,
+    Pencil,
+    Layers,
+    Timer,
+    Play,
+    Pause,
+    RotateCcw,
+    Film,
+    MessageSquare,
+    MessagesSquare,
+    Send,
+    LogIn,
+    Wrench,
+    BadgeCheck,
+    MonitorUp,
+    Blend,
+    Smartphone,
+    Megaphone,
+    Gift,
+    Users,
+    Flame,
+    Sparkles,
+    Star,
+}
+
+impl AppIcon {
+    pub fn path(self) -> &'static str {
+        match self {
+            AppIcon::Monitor => "midulive/monitor.svg",
+            AppIcon::Window => "midulive/window.svg",
+            AppIcon::Camera => "midulive/camera.svg",
+            AppIcon::Image => "midulive/image.svg",
+            AppIcon::Type => "midulive/type.svg",
+            AppIcon::Lock => "midulive/lock.svg",
+            AppIcon::Unlock => "midulive/unlock.svg",
+            AppIcon::Volume => "midulive/volume.svg",
+            AppIcon::VolumeOff => "midulive/volume-off.svg",
+            AppIcon::MicOff => "midulive/mic-off.svg",
+            AppIcon::Radio => "midulive/radio.svg",
+            AppIcon::Record => "midulive/record.svg",
+            AppIcon::Pencil => "midulive/pencil.svg",
+            AppIcon::Layers => "midulive/layers.svg",
+            AppIcon::Timer => "midulive/timer.svg",
+            AppIcon::Play => "midulive/play.svg",
+            AppIcon::Pause => "midulive/pause.svg",
+            AppIcon::RotateCcw => "midulive/rotate-ccw.svg",
+            AppIcon::Film => "midulive/film.svg",
+            AppIcon::MessageSquare => "midulive/message-square.svg",
+            AppIcon::MessagesSquare => "midulive/messages-square.svg",
+            AppIcon::Send => "midulive/send.svg",
+            AppIcon::LogIn => "midulive/log-in.svg",
+            AppIcon::Wrench => "midulive/wrench.svg",
+            AppIcon::BadgeCheck => "midulive/badge-check.svg",
+            AppIcon::MonitorUp => "midulive/monitor-up.svg",
+            AppIcon::Blend => "midulive/blend.svg",
+            AppIcon::Smartphone => "midulive/smartphone.svg",
+            AppIcon::Megaphone => "midulive/megaphone.svg",
+            AppIcon::Gift => "midulive/gift.svg",
+            AppIcon::Users => "midulive/users.svg",
+            AppIcon::Flame => "midulive/flame.svg",
+            AppIcon::Sparkles => "midulive/sparkles.svg",
+            AppIcon::Star => "midulive/star.svg",
+        }
+    }
+
+    pub fn icon(self) -> Icon {
+        Icon::default().path(self.path())
+    }
+}
+
+macro_rules! embedded_icons {
+    ($($name:literal),* $(,)?) => {
+        &[$((concat!("midulive/", $name, ".svg"),
+            include_bytes!(concat!("../resources/icons/", $name, ".svg")) as &[u8])),*]
+    };
+}
+
+const ICONS: &[(&str, &[u8])] = embedded_icons![
+    "monitor", "window", "camera", "image", "type", "lock", "unlock", "volume", "volume-off",
+    "mic-off", "radio", "record", "pencil", "layers", "timer", "play", "pause", "rotate-ccw",
+    "film", "message-square", "messages-square", "send", "log-in", "wrench", "badge-check",
+    "monitor-up", "blend", "smartphone", "megaphone", "gift", "users", "flame", "sparkles",
+    "star", "twitch",
+];
+
+const PLATFORM_LOGOS: &[(&str, &[u8])] = &[
+    ("midulive/platforms/youtube.svg", include_bytes!("../resources/platforms/youtube.svg")),
+    ("midulive/platforms/twitch.svg", include_bytes!("../resources/platforms/twitch.svg")),
+    ("midulive/platforms/kick.svg", include_bytes!("../resources/platforms/kick.svg")),
+    ("midulive/platforms/instagram.svg", include_bytes!("../resources/platforms/instagram.svg")),
+    ("midulive/platforms/tiktok.svg", include_bytes!("../resources/platforms/tiktok.svg")),
+    ("midulive/platforms/x.svg", include_bytes!("../resources/platforms/x.svg")),
+    ("midulive/platforms/facebook.svg", include_bytes!("../resources/platforms/facebook.svg")),
+];
+
+/// Recursos de `gpui-kit` más los iconos SVG Lucide y logos de plataformas incrustados.
+pub struct AppAssets;
+
+impl AssetSource for AppAssets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Some((_, bytes)) = ICONS
+            .iter()
+            .chain(PLATFORM_LOGOS)
+            .find(|(name, _)| *name == path)
+        {
+            return Ok(Some(Cow::Borrowed(*bytes)));
+        }
+        gpui_kit::assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        gpui_kit::assets::Assets.list(path)
+    }
+}
+
+/// Paleta exacta de Midulive (`src/ui/mod.rs`).
+pub mod palette {
+    use gpui_kit::{Hsla, rgb};
+
+    pub fn live() -> Hsla {
+        rgb(0xFF3B4E).into()
+    }
+    pub fn ok() -> Hsla {
+        rgb(0x34D399).into()
+    }
+    pub fn warn() -> Hsla {
+        rgb(0xFBBF24).into()
+    }
+    pub fn panel() -> Hsla {
+        rgb(0x15171C).into()
+    }
+    pub fn row_hover() -> Hsla {
+        rgb(0x1F232B).into()
+    }
+    pub fn row_selected() -> Hsla {
+        rgb(0x2A2550).into()
+    }
+    pub fn stage() -> Hsla {
+        rgb(0x08090B).into()
+    }
+    pub fn accent() -> Hsla {
+        rgb(0x7C6CFF).into()
+    }
+}
+
+/// Cifras de ancho fijo (OpenType `tnum`) para evitar saltos en contadores.
+pub fn tabular_figures() -> FontFeatures {
+    FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
+}
+
+/// Texto que reserva al menos el ancho de `template` para estabilizar la barra de estado.
+fn steady(text: impl Into<SharedString>, template: &'static str) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .whitespace_nowrap()
+        .child(div().h_0().overflow_hidden().child(template))
+        .child(text.into())
+}
+
+// =====================================================================
+// Vúmetros degradados (idénticos a `src/ui/meters.rs`)
+// =====================================================================
+
+pub const FLOOR_DB: f32 = -60.;
+const RELEASE_DB_PER_SEC: f32 = 22.;
+const SMOOTH_SECS: f32 = 0.03;
+const SNAP_DB: f32 = 0.05;
+
+pub fn to_db(peak: f32) -> f32 {
+    if !peak.is_finite() || peak <= 0.0 {
+        return FLOOR_DB;
+    }
+    (20. * peak.max(1e-6).log10()).max(FLOOR_DB)
+}
+
+pub fn hold_db(held: f32, peak_db: f32, dt: f32) -> f32 {
+    if peak_db >= held {
+        peak_db
+    } else {
+        (held - RELEASE_DB_PER_SEC * dt).max(peak_db)
+    }
+}
+
+pub fn follow_db(shown: f32, held: f32, dt: f32) -> f32 {
+    let k = 1. - (-dt / SMOOTH_SECS).exp();
+    let db = shown + (held - shown) * k;
+    if db - FLOOR_DB < SNAP_DB { FLOOR_DB } else { db }
+}
+
+pub fn meter_fraction(db: f32) -> f32 {
+    ((db - FLOOR_DB) / -FLOOR_DB).clamp(0., 1.)
+}
+
+fn meter_color_stops() -> [(f32, Hsla); 5] {
+    [
+        (FLOOR_DB, palette::ok()),
+        (-18., palette::ok()),
+        (-9., palette::warn()),
+        (-3., palette::live()),
+        (0., palette::live()),
+    ]
+}
+
+fn mix_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    let (a, b) = (a.to_rgb(), b.to_rgb());
+    let l = |x: f32, y: f32| x + (y - x) * t;
+    Rgba {
+        r: l(a.r, b.r),
+        g: l(a.g, b.g),
+        b: l(a.b, b.b),
+        a: l(a.a, b.a),
+    }
+    .into()
+}
+
+pub fn meter_segments(db: f32) -> ArrayVec<(f32, Hsla, Hsla), 4> {
+    let stops = meter_color_stops();
+    let mut out = ArrayVec::new();
+    for pair in stops.windows(2) {
+        let ((a, from), (b, to)) = (pair[0], pair[1]);
+        if db <= a {
+            break;
+        }
+        let end = db.min(b);
+        let to = if end < b {
+            mix_hsla(from, to, (end - a) / (b - a))
+        } else {
+            to
+        };
+        out.push((meter_fraction(end) - meter_fraction(a), from, to));
+    }
+    out
+}
+
+fn meter_segment_fill(from: Hsla, to: Hsla) -> Background {
+    if from == to {
+        from.into()
+    } else {
+        linear_gradient(90., linear_color_stop(from, 0.), linear_color_stop(to, 1.))
+    }
+}
+
+pub fn format_gain_db(gain: f32) -> String {
+    if !gain.is_finite() || gain <= 0.001 {
+        "-∞ dB".to_string()
+    } else {
+        format!("{:+.1} dB", 20.0 * gain.log10())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CanvasPreviewMode {
+    Horizontal,
+    Vertical,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QualityPreset {
@@ -48,6 +333,7 @@ pub enum QualityPreset {
     P720_30,
 }
 
+#[allow(dead_code)]
 impl QualityPreset {
     pub const ALL: [Self; 4] = [Self::P1080_60, Self::P1080_30, Self::P720_60, Self::P720_30];
 
@@ -103,6 +389,15 @@ impl QualityPreset {
         }
     }
 
+    pub const fn short_name(self) -> &'static str {
+        match self {
+            Self::P1080_60 => "1080p60",
+            Self::P1080_30 => "1080p30",
+            Self::P720_60 => "720p60",
+            Self::P720_30 => "720p30",
+        }
+    }
+
     pub const fn short_tag(self) -> &'static str {
         match self {
             Self::P1080_60 => "1080p60 · 16:9",
@@ -138,6 +433,10 @@ pub struct GpuiRecorderState {
     pub phase: RecordingPhase,
     pub system_audio_enabled: bool,
     pub mic_enabled: bool,
+    pub system_gain: f32,
+    pub mic_gain: f32,
+    pub mic_clipping: bool,
+    pub voice_processing: bool,
     pub output_dir: String,
     pub free_space_bytes: Option<u64>,
     pub peaks: MixerPeaks,
@@ -171,6 +470,10 @@ impl GpuiRecorderState {
             phase: RecordingPhase::Idle,
             system_audio_enabled,
             mic_enabled,
+            system_gain: 1.0,
+            mic_gain: 1.0,
+            mic_clipping: false,
+            voice_processing: true,
             output_dir,
             free_space_bytes,
             peaks: MixerPeaks::default(),
@@ -200,11 +503,21 @@ impl GpuiRecorderState {
             .unwrap_or_else(|| "Monitor 1".to_string())
     }
 
+    #[allow(dead_code)]
     pub fn cycle_quality(&mut self) -> Option<QualityPreset> {
         if !self.can_change_capture_settings() {
             return None;
         }
         self.quality = self.quality.next();
+        self.last_error = None;
+        Some(self.quality)
+    }
+
+    pub fn set_quality(&mut self, preset: QualityPreset) -> Option<QualityPreset> {
+        if !self.can_change_capture_settings() || self.quality == preset {
+            return None;
+        }
+        self.quality = preset;
         self.last_error = None;
         Some(self.quality)
     }
@@ -224,6 +537,22 @@ impl GpuiRecorderState {
 
     pub fn set_mic_enabled(&mut self, enabled: bool) {
         self.mic_enabled = enabled;
+    }
+
+    pub fn set_system_gain(&mut self, gain: f32) {
+        self.system_gain = if gain.is_finite() {
+            gain.clamp(0.0, 1.5)
+        } else {
+            1.0
+        };
+    }
+
+    pub fn set_mic_gain(&mut self, gain: f32) {
+        self.mic_gain = if gain.is_finite() {
+            gain.clamp(0.0, 1.5)
+        } else {
+            1.0
+        };
     }
 
     pub fn begin_recording(&mut self) -> Result<(), String> {
@@ -300,6 +629,7 @@ pub fn format_megabytes(bytes: u64) -> String {
     format!("{mb:.1} MB")
 }
 
+#[allow(dead_code)]
 pub fn peak_ratio(peak: f32) -> f32 {
     if peak.is_finite() {
         peak.clamp(0.0, 1.0)
@@ -319,6 +649,9 @@ enum EngineCommand {
     SetQuality(QualityPreset),
     SetSystemAudioEnabled(bool),
     SetMicEnabled(bool),
+    SetSystemGain(f32),
+    SetMicGain(f32),
+    SetVoiceProcessing(bool),
     StartRecording,
     StopRecording,
     Shutdown,
@@ -519,9 +852,9 @@ fn gpui_engine_loop(
     output_dir: String,
     system_audio_enabled: bool,
     mic_enabled: bool,
-    system_gain: f32,
-    mic_gain: f32,
-    voice_processing: bool,
+    mut system_gain: f32,
+    mut mic_gain: f32,
+    mut voice_processing: bool,
     cmd_rx: Receiver<EngineCommand>,
     init_tx: mpsc::SyncSender<Result<(GpuiRecorderState, PreviewFrameSlot), String>>,
     snapshot: Arc<Mutex<EngineSnapshot>>,
@@ -552,6 +885,9 @@ fn gpui_engine_loop(
         system_audio_enabled,
         mic_enabled,
     );
+    state.set_system_gain(system_gain);
+    state.set_mic_gain(mic_gain);
+    state.voice_processing = voice_processing;
 
     let mut desktop = open_desktop_capture(&gpu, &preview, state.selected_display_index(), state.quality);
     publish_snapshot(&snapshot, &state);
@@ -617,6 +953,30 @@ fn gpui_engine_loop(
                     state.set_mic_enabled(enabled);
                     if let Some(rec) = active.as_mut() {
                         rec.mixer.set_mic_muted(!enabled);
+                    }
+                    dirty = true;
+                }
+                EngineCommand::SetSystemGain(gain) => {
+                    state.set_system_gain(gain);
+                    system_gain = state.system_gain;
+                    if let Some(rec) = active.as_mut() {
+                        rec.mixer.set_system_gain(system_gain);
+                    }
+                    dirty = true;
+                }
+                EngineCommand::SetMicGain(gain) => {
+                    state.set_mic_gain(gain);
+                    mic_gain = state.mic_gain;
+                    if let Some(rec) = active.as_mut() {
+                        rec.mixer.set_mic_gain(mic_gain);
+                    }
+                    dirty = true;
+                }
+                EngineCommand::SetVoiceProcessing(enabled) => {
+                    voice_processing = enabled;
+                    state.voice_processing = enabled;
+                    if let Some(rec) = active.as_mut() {
+                        rec.voice_processing = enabled;
                     }
                     dirty = true;
                 }
@@ -979,7 +1339,9 @@ fn step_recording_frame(
         match mic.drain_f32_into(&mut rec.mic_f32) {
             Ok(_) => {
                 if !rec.mic_f32.is_empty() {
-                    if rec.clip_detector.scan(&rec.mic_f32) > 0 && !rec.clip_warned {
+                    let clipped = rec.clip_detector.scan(&rec.mic_f32) > 0;
+                    state.mic_clipping = clipped;
+                    if clipped && !rec.clip_warned {
                         log::warn!("Microphone input clipping detected");
                         rec.clip_warned = true;
                     }
@@ -1137,6 +1499,14 @@ struct MiduliveWindowsShell {
     last_revision: u64,
     last_preview_seq: u64,
     preview_image: Option<Arc<RenderImage>>,
+    mic_slider: Entity<SliderState>,
+    system_slider: Entity<SliderState>,
+    meter_db: [f32; 6],
+    meter_held: [f32; 6],
+    last_meter_tick: Instant,
+    canvas_mode: CanvasPreviewMode,
+    show_settings: bool,
+    _subs: Vec<Subscription>,
     _poll_task: Task<()>,
 }
 
@@ -1150,13 +1520,15 @@ impl MiduliveWindowsShell {
         }
         let system_audio_enabled = !cfg.audio.system_muted;
         let mic_enabled = force_mic || !cfg.audio.mic_muted;
+        let initial_sys_gain = cfg.audio.system_volume.clamp(0.0, 1.5);
+        let initial_mic_gain = cfg.audio.mic_volume.clamp(0.0, 1.5);
 
         let (engine, state) = match EngineRuntime::start(
             output_dir.clone(),
             system_audio_enabled,
             mic_enabled,
-            cfg.audio.system_volume,
-            cfg.audio.mic_volume,
+            initial_sys_gain,
+            initial_mic_gain,
             cfg.audio.voice_processing,
         ) {
             Ok((rt, st)) => (Some(rt), st),
@@ -1170,10 +1542,43 @@ impl MiduliveWindowsShell {
                     system_audio_enabled,
                     mic_enabled,
                 );
+                fallback.set_system_gain(initial_sys_gain);
+                fallback.set_mic_gain(initial_mic_gain);
+                fallback.voice_processing = cfg.audio.voice_processing;
                 fallback.last_error = Some(err);
                 (None, fallback)
             }
         };
+
+        let mic_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(1.5)
+                .step(0.01)
+                .default_value(state.mic_gain)
+        });
+        let system_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(1.5)
+                .step(0.01)
+                .default_value(state.system_gain)
+        });
+
+        let subs = vec![
+            cx.subscribe(&mic_slider, |this: &mut Self, _, ev: &SliderEvent, cx| {
+                let gain = match ev {
+                    SliderEvent::Change(v) | SliderEvent::Release(v) => v.start(),
+                };
+                this.set_mic_gain(gain, cx);
+            }),
+            cx.subscribe(&system_slider, |this: &mut Self, _, ev: &SliderEvent, cx| {
+                let gain = match ev {
+                    SliderEvent::Change(v) | SliderEvent::Release(v) => v.start(),
+                };
+                this.set_system_gain(gain, cx);
+            }),
+        ];
 
         let poll_task = cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -1193,6 +1598,14 @@ impl MiduliveWindowsShell {
             last_revision: 0,
             last_preview_seq: 0,
             preview_image: None,
+            mic_slider,
+            system_slider,
+            meter_db: [FLOOR_DB; 6],
+            meter_held: [FLOOR_DB; 6],
+            last_meter_tick: Instant::now(),
+            canvas_mode: CanvasPreviewMode::Horizontal,
+            show_settings: false,
+            _subs: subs,
             _poll_task: poll_task,
         }
     }
@@ -1210,6 +1623,38 @@ impl MiduliveWindowsShell {
             self.last_revision = guard.revision;
             self.state = guard.state.clone();
             changed = true;
+        }
+
+        let now = Instant::now();
+        let dt = now
+            .saturating_duration_since(self.last_meter_tick)
+            .as_secs_f32()
+            .min(0.1);
+        self.last_meter_tick = now;
+
+        let raw_peaks = if self.state.phase == RecordingPhase::Recording {
+            [
+                if self.state.mic_enabled { self.state.peaks.mic[0] } else { 0.0 },
+                if self.state.mic_enabled { self.state.peaks.mic[1] } else { 0.0 },
+                if self.state.system_audio_enabled { self.state.peaks.system[0] } else { 0.0 },
+                if self.state.system_audio_enabled { self.state.peaks.system[1] } else { 0.0 },
+                self.state.peaks.master[0],
+                self.state.peaks.master[1],
+            ]
+        } else {
+            [0.0; 6]
+        };
+
+        for i in 0..6 {
+            let prev = self.meter_db[i];
+            let peak_db = to_db(raw_peaks[i]);
+            self.meter_held[i] = hold_db(self.meter_held[i], peak_db, dt);
+            self.meter_db[i] = follow_db(self.meter_db[i], self.meter_held[i], dt);
+            if (self.meter_db[i] - prev).abs() >= 0.12
+                || (self.meter_db[i] == FLOOR_DB) != (prev == FLOOR_DB)
+            {
+                changed = true;
+            }
         }
 
         let next_frame = engine
@@ -1240,8 +1685,8 @@ impl MiduliveWindowsShell {
         }
     }
 
-    fn cycle_quality(&mut self, cx: &mut Context<Self>) {
-        if let Some(next_q) = self.state.cycle_quality() {
+    fn select_quality(&mut self, preset: QualityPreset, cx: &mut Context<Self>) {
+        if let Some(next_q) = self.state.set_quality(preset) {
             self.send_cmd(EngineCommand::SetQuality(next_q));
             cx.notify();
         }
@@ -1268,6 +1713,37 @@ impl MiduliveWindowsShell {
         cx.notify();
     }
 
+    fn set_system_gain(&mut self, gain: f32, cx: &mut Context<Self>) {
+        self.state.set_system_gain(gain);
+        self.send_cmd(EngineCommand::SetSystemGain(self.state.system_gain));
+        cx.notify();
+    }
+
+    fn set_mic_gain(&mut self, gain: f32, cx: &mut Context<Self>) {
+        self.state.set_mic_gain(gain);
+        self.send_cmd(EngineCommand::SetMicGain(self.state.mic_gain));
+        cx.notify();
+    }
+
+    fn toggle_voice_processing(&mut self, cx: &mut Context<Self>) {
+        let next = !self.state.voice_processing;
+        self.state.voice_processing = next;
+        self.send_cmd(EngineCommand::SetVoiceProcessing(next));
+        cx.notify();
+    }
+
+    fn set_canvas_mode(&mut self, mode: CanvasPreviewMode, cx: &mut Context<Self>) {
+        if self.canvas_mode != mode {
+            self.canvas_mode = mode;
+            cx.notify();
+        }
+    }
+
+    fn toggle_settings(&mut self, cx: &mut Context<Self>) {
+        self.show_settings = !self.show_settings;
+        cx.notify();
+    }
+
     fn toggle_recording(&mut self, cx: &mut Context<Self>) {
         match self.state.phase {
             RecordingPhase::Idle => {
@@ -1283,64 +1759,103 @@ impl MiduliveWindowsShell {
     }
 }
 
-fn vu_meter_bar(label: &str, peaks: [f32; 2], muted: bool) -> Div {
-    let level = if muted {
-        0.0
-    } else {
-        peak_ratio(peaks[0].max(peaks[1]))
-    };
-    let bar_color = if level > 0.85 {
-        rgb(0xF03E4D)
-    } else if level > 0.65 {
-        rgb(0xF5B942)
-    } else {
-        rgb(0x34D399)
-    };
-    let pct = (level * 100.0).round() as u32;
+/// Tramos de la escala de color de `meter_segments` hasta `db`, con opacidad `alpha`.
+fn meter_scale(db: f32, alpha: f32) -> Div {
+    let segs = meter_segments(db);
+    let last = segs.len().saturating_sub(1);
+    h_flex()
+        .size_full()
+        .children(segs.into_iter().enumerate().map(|(i, (width, from, to))| {
+            div()
+                .h_full()
+                .w(relative(width))
+                .flex_none()
+                .when(i == 0, |d| d.rounded_l_full())
+                .when(i == last, |d| d.rounded_r_full())
+                .bg(meter_segment_fill(from.opacity(alpha), to.opacity(alpha)))
+        }))
+}
 
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
+/// Par de barras estéreo L/R degradadas (verde → amarillo → rojo), estilo `src/ui/meters.rs`.
+fn stereo_vu_meter(db_lr: [f32; 2], active: bool, theme: &Theme) -> Div {
+    let bar = |db: f32| {
+        let frac = meter_fraction(db);
+        div()
+            .relative()
+            .h(px(4.))
+            .w_full()
+            .rounded_full()
+            .bg(theme.muted)
+            .overflow_hidden()
+            .when(active, |track| track.child(meter_scale(0., 0.20)))
+            .when(active && frac > 0., |track| {
+                track.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .child(meter_scale(db, 1.0)),
+                )
+            })
+            .when(!active && frac > 0., |track| {
+                track.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .h_full()
+                        .w(relative(frac))
+                        .rounded_full()
+                        .bg(theme.muted_foreground.opacity(0.45)),
+                )
+            })
+    };
+    v_flex().gap(px(3.)).child(bar(db_lr[0])).child(bar(db_lr[1]))
+}
+
+/// Contenedor de columna del dock con cabecera tipográfica fina en mayúsculas.
+fn dock_panel(
+    title: &'static str,
+    title_en: &'static str,
+    actions: impl IntoElement,
+    body: impl IntoElement,
+    theme: &Theme,
+) -> Div {
+    v_flex()
+        .h_full()
+        .min_w_0()
+        .overflow_hidden()
         .child(
-            div()
-                .flex()
-                .items_center()
+            h_flex()
+                .flex_none()
+                .h(px(28.))
+                .pl_3()
+                .pr_2()
                 .justify_between()
-                .text_xs()
-                .text_color(rgb(0x8B93A7))
-                .child(label.to_string())
-                .child(format!("{pct}%")),
-        )
-        .child(
-            div()
-                .h(px(6.))
-                .w_full()
-                .rounded(px(3.))
-                .bg(rgb(0x1C1F26))
-                .overflow_hidden()
+                .items_center()
                 .child(
                     div()
-                        .h_full()
-                        .w(relative(level))
-                        .rounded(px(3.))
-                        .bg(bar_color),
-                ),
+                        .text_size(px(11.))
+                        .font_semibold()
+                        .text_color(theme.muted_foreground)
+                        .child(tr(title, title_en).to_uppercase()),
+                )
+                .child(actions),
         )
+        .child(div().flex_1().min_h_0().child(body))
+}
+
+fn format_free_gb(bytes: Option<u64>) -> String {
+    match bytes {
+        Some(b) => format!("{:.1} GB", b as f64 / (1024.0 * 1024.0 * 1024.0)),
+        None => "—".to_string(),
+    }
 }
 
 impl Render for MiduliveWindowsShell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let bg_canvas = rgb(0x0D0F14);
-        let bg_panel = rgb(0x111318);
-        let bg_card = rgb(0x161922);
-        let border = rgb(0x24272F);
-        let fg = rgb(0xE6E8EE);
-        let muted = rgb(0x8B93A7);
-        let accent = rgb(0x7C6CF5);
-        let live_red = rgb(0xF03E4D);
-        let ok_green = rgb(0x34D399);
-
+        let theme = cx.theme().clone();
         let is_recording = self.state.phase == RecordingPhase::Recording;
         let is_stopping = self.state.phase == RecordingPhase::Stopping;
         let locked = !self.state.can_change_capture_settings();
@@ -1348,103 +1863,193 @@ impl Render for MiduliveWindowsShell {
         let duration_text = format_duration_hms(self.state.elapsed_secs);
         let size_text = format_megabytes(self.state.bytes_written);
         let fps_text = format!("{:.1} fps", self.state.fps);
+        let scene_name = tr("Escritorio", "Desktop");
 
-        let record_btn = if is_recording {
-            Button::new("toggle-record")
-                .danger()
-                .label(tr("Detener grabación", "Stop recording"))
-        } else if is_stopping {
-            Button::new("toggle-record")
-                .outline()
-                .disabled(true)
-                .label(tr("Deteniendo...", "Stopping..."))
-        } else {
-            Button::new("toggle-record")
-                .primary()
-                .label(tr("Iniciar grabación", "Start recording"))
-        }
-        .on_click(cx.listener(|this, _, _, cx| this.toggle_recording(cx)));
-
-        let status_left = if let Some(err) = self.state.last_error.as_ref() {
-            div()
-                .text_color(live_red)
-                .child(format!("Error: {err}"))
-        } else if is_recording {
-            div()
-                .text_color(live_red)
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(format!(
-                    "{} · {duration_text} · {size_text} · {fps_text}",
-                    tr("● Grabando", "● Recording")
-                ))
-        } else if is_stopping {
-            div()
-                .text_color(accent)
-                .child(tr("Finalizando archivo MP4...", "Finalizing MP4 file..."))
-        } else if let Some(mp4) = self.state.last_mp4_path.as_ref() {
-            div()
-                .text_color(ok_green)
-                .child(format!(
-                    "{}: {}",
-                    tr("Guardado", "Saved"),
-                    mp4.display()
-                ))
-        } else {
-            div()
-                .text_color(muted)
-                .child(tr("Listo", "Ready"))
+        // --- Barra superior ---
+        let canvas_pill = |mode: CanvasPreviewMode, id: &'static str, icon: AppIcon, label: &'static str| {
+            let active = self.canvas_mode == mode;
+            h_flex()
+                .id(id)
+                .h(px(22.))
+                .px_2p5()
+                .gap_1p5()
+                .rounded(px(5.))
+                .text_xs()
+                .font_medium()
+                .cursor_pointer()
+                .map(|el| {
+                    if active {
+                        el.bg(theme.secondary_active)
+                            .text_color(theme.foreground)
+                            .shadow(vec![BoxShadow {
+                                color: hsla(0., 0., 0., 0.35),
+                                offset: point(px(0.), px(1.)),
+                                blur_radius: px(2.),
+                                spread_radius: px(0.),
+                                inset: false,
+                            }])
+                    } else {
+                        el.text_color(theme.muted_foreground)
+                            .hover(|s| s.bg(theme.secondary_hover).text_color(theme.foreground))
+                    }
+                })
+                .child(icon.icon().small())
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_canvas_mode(mode, cx)))
         };
 
+        let top_bar = TitleBar::new()
+            .h(px(TOP_HEIGHT))
+            .bg(theme.title_bar)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .size(px(20.))
+                                    .rounded(px(5.))
+                                    .bg(palette::accent().opacity(0.18))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(AppIcon::Radio.icon().xsmall().text_color(palette::accent())),
+                            )
+                            .child(div().font_bold().text_sm().text_color(theme.foreground).child("Midulive"))
+                            .child(div().text_xs().text_color(theme.muted_foreground).child("/"))
+                            .child(div().text_sm().text_color(theme.muted_foreground).child(scene_name)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .when(is_recording, |el| {
+                                el.child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .px_2()
+                                        .h(px(22.))
+                                        .rounded(px(11.))
+                                        .bg(palette::live().opacity(0.16))
+                                        .text_color(palette::live())
+                                        .text_xs()
+                                        .font_semibold()
+                                        .font_features(tabular_figures())
+                                        .child(div().size(px(7.)).rounded_full().bg(palette::live()))
+                                        .child(format!("REC  {duration_text}")),
+                                )
+                            })
+                            .child(
+                                h_flex()
+                                    .flex_none()
+                                    .p(px(2.))
+                                    .gap(px(2.))
+                                    .rounded(px(7.))
+                                    .bg(theme.muted)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .child(canvas_pill(
+                                        CanvasPreviewMode::Horizontal,
+                                        "canvas-horizontal",
+                                        AppIcon::Monitor,
+                                        tr("Horizontal", "Horizontal"),
+                                    ))
+                                    .child(canvas_pill(
+                                        CanvasPreviewMode::Vertical,
+                                        "canvas-vertical",
+                                        AppIcon::Smartphone,
+                                        tr("Vertical", "Vertical"),
+                                    )),
+                            )
+                            .child(
+                                Button::new("top-settings")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Settings)
+                                    .tooltip(tr("Ajustes", "Settings"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx))),
+                            ),
+                    ),
+            );
+
+        // --- Preview / Stage ---
+        let preview_badge = h_flex()
+            .absolute()
+            .top(px(12.))
+            .left(px(12.))
+            .gap_1p5()
+            .px_2p5()
+            .py_1()
+            .rounded(px(6.))
+            .bg(rgba(0x0E0F13CC))
+            .border_1()
+            .border_color(if is_recording { palette::live() } else { theme.border })
+            .text_xs()
+            .font_features(tabular_figures())
+            .text_color(if is_recording { palette::live() } else { theme.foreground })
+            .child(
+                if is_recording {
+                    AppIcon::Record.icon().xsmall().text_color(palette::live())
+                } else {
+                    AppIcon::Monitor.icon().xsmall().text_color(theme.muted_foreground)
+                },
+            )
+            .child(if is_recording {
+                format!("REC {duration_text} · {size_text} · {fps_text}")
+            } else {
+                format!("{active_display} · {}", self.state.quality.short_name())
+            });
+
         let preview_content = if let Some(preview_img) = self.preview_image.as_ref() {
+            let img_el = img(preview_img.clone()).size_full().object_fit(ObjectFit::Contain);
             div()
                 .relative()
                 .size_full()
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(rgb(0x090B0F))
-                .child(
-                    img(preview_img.clone())
-                        .size_full()
-                        .object_fit(ObjectFit::Contain),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(12.))
-                        .left(px(12.))
-                        .px_2()
-                        .py_1()
-                        .rounded(px(6.))
-                        .bg(rgba(0x0D0F14CC))
+                .bg(palette::stage())
+                .child(match self.canvas_mode {
+                    CanvasPreviewMode::Horizontal => div().size_full().child(img_el),
+                    CanvasPreviewMode::Vertical => div()
+                        .h_full()
+                        .w(px(300.))
+                        .my_2()
+                        .rounded(px(8.))
                         .border_1()
-                        .border_color(if is_recording { live_red } else { border })
-                        .text_xs()
-                        .text_color(if is_recording { live_red } else { fg })
-                        .child(if is_recording {
-                            format!("● REC {duration_text} · {size_text} · {fps_text}")
-                        } else {
-                            format!("Preview · {active_display}")
-                        }),
-                )
+                        .border_color(palette::accent().opacity(0.65))
+                        .bg(rgb(0x050608))
+                        .overflow_hidden()
+                        .child(img_el),
+                })
+                .child(preview_badge)
         } else {
-            div()
+            v_flex()
                 .size_full()
-                .flex()
-                .flex_col()
                 .items_center()
                 .justify_center()
                 .gap_2()
+                .bg(palette::stage())
+                .child(AppIcon::Monitor.icon().size(px(28.)).text_color(theme.muted_foreground))
                 .child(
                     div()
-                        .text_lg()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(fg)
+                        .text_sm()
+                        .font_semibold()
+                        .text_color(theme.foreground)
                         .child(format!("Preview GPU · {active_display}")),
                 )
                 .child(
                     div()
-                        .text_color(muted)
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
                         .child(tr(
                             "Esperando primer frame DXGI del escritorio...",
                             "Waiting for first DXGI desktop frame...",
@@ -1452,60 +2057,631 @@ impl Render for MiduliveWindowsShell {
                 )
         };
 
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(bg_canvas)
-            .text_color(fg)
-            .text_size(px(13.))
-            // Barra superior estilo Midulive
-            .child(
-                TitleBar::new().child(
-                    div()
-                        .w_full()
-                        .px_4()
-                        .flex()
-                        .items_center()
+        let settings_overlay = self.show_settings.then(|| {
+            v_flex()
+                .absolute()
+                .top(px(14.))
+                .right(px(14.))
+                .w(px(320.))
+                .p_3()
+                .gap_2p5()
+                .rounded(theme.radius_lg)
+                .bg(theme.popover)
+                .border_1()
+                .border_color(theme.border)
+                .shadow_lg()
+                .child(
+                    h_flex()
                         .justify_between()
+                        .items_center()
                         .child(
-                            div()
-                                .flex()
+                            h_flex()
+                                .gap_1p5()
                                 .items_center()
-                                .gap_2()
+                                .child(Icon::new(IconName::Settings).small().text_color(palette::accent()))
                                 .child(
                                     div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(fg)
-                                        .child("Midulive"),
-                                )
-                                .child(div().text_color(muted).child("/"))
-                                .child(div().text_color(muted).child("Windows GPUI")),
+                                        .text_sm()
+                                        .font_semibold()
+                                        .text_color(theme.foreground)
+                                        .child(tr("Ajustes rápidos", "Quick settings")),
+                                ),
+                        )
+                        .child(
+                            Button::new("close-settings")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx))),
+                        ),
+                )
+                .child(div().h(px(1.)).bg(theme.border))
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(tr("Carpeta de grabaciones", "Recording folder")),
                         )
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
+                                .px_2()
+                                .py_1()
+                                .rounded(theme.radius)
+                                .bg(theme.muted)
+                                .border_1()
+                                .border_color(theme.border)
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .truncate()
+                                .child(self.state.output_dir.clone()),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            v_flex()
                                 .child(
                                     div()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded(px(6.))
-                                        .bg(bg_card)
-                                        .border_1()
-                                        .border_color(border)
                                         .text_xs()
-                                        .text_color(muted)
-                                        .child(self.state.quality.short_tag()),
+                                        .text_color(theme.foreground)
+                                        .child(tr("Procesado de voz (mic)", "Voice processing (mic)")),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(tr("Filtro paso alto + compresor", "High-pass + compressor")),
                                 ),
+                        )
+                        .child(
+                            Button::new("toggle-voice-proc")
+                                .xsmall()
+                                .map(|b| if self.state.voice_processing { b.primary() } else { b.outline() })
+                                .label(if self.state.voice_processing {
+                                    tr("Activo", "On")
+                                } else {
+                                    tr("Desactivado", "Off")
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_voice_processing(cx))),
                         ),
+                )
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .font_features(tabular_figures())
+                        .child(tr("Espacio libre", "Free space"))
+                        .child(format_free_gb(self.state.free_space_bytes)),
+                )
+        });
+
+        // --- Columna 1: ESCENAS ---
+        let scenes_panel = dock_panel(
+            "Escenas",
+            "Scenes",
+            h_flex()
+                .gap_0p5()
+                .child(
+                    Button::new("scene-add")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Plus)
+                        .disabled(true)
+                        .tooltip(tr("Escena principal activa", "Primary scene active")),
                 ),
+            v_flex()
+                .size_full()
+                .p_1p5()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .h(px(30.))
+                        .px_2()
+                        .gap_2()
+                        .items_center()
+                        .rounded(theme.radius)
+                        .bg(palette::row_selected())
+                        .child(div().size(px(6.)).rounded_full().bg(palette::accent()))
+                        .child(div().flex_1().min_w_0().truncate().text_sm().text_color(theme.foreground).child(scene_name))
+                        .child(AppIcon::Layers.icon().xsmall().text_color(theme.muted_foreground)),
+                ),
+            &theme,
+        );
+
+        // --- Columna 2: FUENTES ---
+        let sources_panel = dock_panel(
+            "Fuentes",
+            "Sources",
+            h_flex().gap_0p5().child(
+                Button::new("cycle-display-top")
+                    .ghost()
+                    .xsmall()
+                    .icon(AppIcon::Monitor.icon())
+                    .disabled(locked || self.state.displays.len() <= 1)
+                    .tooltip(tr("Cambiar monitor", "Switch display"))
+                    .on_click(cx.listener(|this, _, _, cx| this.cycle_display(cx))),
+            ),
+            v_flex()
+                .size_full()
+                .p_1p5()
+                .gap_1p5()
+                .child(
+                    h_flex()
+                        .h(px(30.))
+                        .px_2()
+                        .gap_2()
+                        .items_center()
+                        .rounded(theme.radius)
+                        .bg(palette::row_selected())
+                        .child(AppIcon::Monitor.icon().small().text_color(palette::accent()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .text_color(theme.foreground)
+                                .child(active_display.clone()),
+                        )
+                        .child(Icon::new(IconName::Eye).xsmall().text_color(theme.muted_foreground)),
+                )
+                .when(self.state.displays.len() > 1, |el| {
+                    el.child(
+                        Button::new("cycle-display")
+                            .outline()
+                            .xsmall()
+                            .w_full()
+                            .icon(AppIcon::MonitorUp.icon())
+                            .disabled(locked)
+                            .label(tr("Cambiar monitor", "Switch display"))
+                            .on_click(cx.listener(|this, _, _, cx| this.cycle_display(cx))),
+                    )
+                })
+                .child(
+                    h_flex()
+                        .px_2()
+                        .gap_1p5()
+                        .items_center()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(div().size(px(5.)).rounded_full().bg(palette::ok()))
+                        .child(format!(
+                            "{}: {} (DXGI)",
+                            tr("Monitores", "Displays"),
+                            self.state.displays.len().max(1)
+                        )),
+                ),
+            &theme,
+        );
+
+        // --- Columna 3: MEZCLADOR DE AUDIO ---
+        let mic_muted = !self.state.mic_enabled;
+        let sys_muted = !self.state.system_audio_enabled;
+        let mic_db_text = format_gain_db(self.state.mic_gain);
+        let sys_db_text = format_gain_db(self.state.system_gain);
+
+        let mixer_body = v_flex()
+            .size_full()
+            .overflow_y_scrollbar()
+            // Micrófono
+            .child(
+                v_flex()
+                    .gap_1p5()
+                    .px_3()
+                    .py_2()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(div().text_sm().text_color(theme.foreground).child(tr("Micrófono", "Microphone")))
+                                    .when(mic_muted, |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(tr("silenciado", "muted")),
+                                        )
+                                    })
+                                    .when(!mic_muted && self.state.mic_clipping, |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette::live())
+                                                .child(tr("satura", "clipping")),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .font_features(tabular_figures())
+                                    .child(mic_db_text),
+                            ),
+                    )
+                    .child(stereo_vu_meter([self.meter_db[0], self.meter_db[1]], !mic_muted, &theme))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Button::new("mute-mic")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(if mic_muted {
+                                        AppIcon::MicOff.icon()
+                                    } else {
+                                        Icon::new(IconName::Mic)
+                                    })
+                                    .when(mic_muted, |b| b.text_color(palette::live()))
+                                    .tooltip(if mic_muted {
+                                        tr("Activar micrófono", "Unmute microphone")
+                                    } else {
+                                        tr("Silenciar micrófono", "Mute microphone")
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_mic(cx))),
+                            )
+                            .child(div().flex_1().child(Slider::new(&self.mic_slider))),
+                    ),
             )
-            // Área de canvas / preview en vivo
+            .child(div().h(px(1.)).mx_3().bg(theme.border))
+            // Audio del sistema
+            .child(
+                v_flex()
+                    .gap_1p5()
+                    .px_3()
+                    .py_2()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(theme.foreground)
+                                            .child(tr("Audio del sistema", "System audio")),
+                                    )
+                                    .when(sys_muted, |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(tr("silenciado", "muted")),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .font_features(tabular_figures())
+                                    .child(sys_db_text),
+                            ),
+                    )
+                    .child(stereo_vu_meter([self.meter_db[2], self.meter_db[3]], !sys_muted, &theme))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Button::new("mute-system")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(if sys_muted {
+                                        AppIcon::VolumeOff.icon()
+                                    } else {
+                                        AppIcon::Volume.icon()
+                                    })
+                                    .when(sys_muted, |b| b.text_color(palette::live()))
+                                    .tooltip(if sys_muted {
+                                        tr("Activar audio del sistema", "Unmute system audio")
+                                    } else {
+                                        tr("Silenciar audio del sistema", "Mute system audio")
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_system_audio(cx))),
+                            )
+                            .child(div().flex_1().child(Slider::new(&self.system_slider))),
+                    ),
+            )
+            .child(div().h(px(1.)).mx_3().bg(theme.border))
+            // Salida (máster)
+            .child(
+                v_flex()
+                    .gap_1p5()
+                    .px_3()
+                    .py_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(tr("Salida (máster)", "Output (master)")),
+                    )
+                    .child(stereo_vu_meter([self.meter_db[4], self.meter_db[5]], true, &theme)),
+            );
+
+        let mixer_panel = dock_panel("Mezclador de audio", "Audio mixer", div(), mixer_body, &theme);
+
+        // --- Columna 4: DESTINOS / CALIDAD ---
+        let quality_pill = |preset: QualityPreset, id: &'static str| {
+            let selected = self.state.quality == preset;
+            div()
+                .id(id)
+                .flex_1()
+                .h(px(26.))
+                .px_2()
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(if selected { palette::accent() } else { theme.border })
+                .bg(if selected { palette::row_selected() } else { theme.muted })
+                .when(!locked && !selected, |el| {
+                    el.cursor_pointer().hover(|s| s.bg(palette::row_hover()))
+                })
+                .when(locked, |el| el.opacity(0.6))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .font_medium()
+                .font_features(tabular_figures())
+                .text_color(if selected { theme.foreground } else { theme.muted_foreground })
+                .child(preset.short_name())
+                .when(!locked, |el| {
+                    el.on_click(cx.listener(move |this, _, _, cx| this.select_quality(preset, cx)))
+                })
+        };
+
+        let dest_quality_body = v_flex()
+            .size_full()
+            .px_3()
+            .py_1p5()
+            .gap_2()
+            .overflow_y_scrollbar()
+            .child(
+                v_flex()
+                    .gap_1p5()
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(quality_pill(QualityPreset::P1080_60, "q-1080-60"))
+                            .child(quality_pill(QualityPreset::P1080_30, "q-1080-30")),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(quality_pill(QualityPreset::P720_60, "q-720-60"))
+                            .child(quality_pill(QualityPreset::P720_30, "q-720-30")),
+                    ),
+            )
             .child(
                 div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .font_features(tabular_figures())
+                    .child(self.state.quality.summary()),
+            )
+            .child(div().h(px(1.)).bg(theme.border))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .px_2()
+                    .py_1p5()
+                    .rounded(theme.radius)
+                    .bg(theme.muted)
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(AppIcon::Film.icon().small().text_color(palette::accent()))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(theme.foreground)
+                                    .child(tr("Grabación local MP4", "Local MP4 recording")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .truncate()
+                                    .child(self.state.output_dir.clone()),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .opacity(0.65)
+                    .child(img("midulive/platforms/youtube.svg").size(px(14.)))
+                    .child(img("midulive/platforms/twitch.svg").size(px(14.)))
+                    .child(img("midulive/platforms/kick.svg").size(px(14.)))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(tr("Multistream (próximamente)", "Multistream (coming soon)")),
+                    ),
+            );
+
+        let dest_quality_panel =
+            dock_panel("Destinos / Calidad", "Destinations / Quality", div(), dest_quality_body, &theme);
+
+        // --- Columna 5: CONTROLES ---
+        let stream_btn = Button::new("toggle-stream")
+            .w_full()
+            .outline()
+            .disabled(true)
+            .icon(AppIcon::Radio.icon())
+            .label(tr("Iniciar transmisión", "Start streaming"))
+            .tooltip(tr(
+                "Multistream RTMP disponible en el Hito 5.1",
+                "RTMP multistream coming in Milestone 5.1",
+            ));
+
+        let record_btn = if is_recording {
+            Button::new("toggle-record")
+                .w_full()
+                .danger()
+                .icon(Icon::new(IconName::Square))
+                .label(tr("Detener grabación", "Stop recording"))
+        } else if is_stopping {
+            Button::new("toggle-record")
+                .w_full()
+                .outline()
+                .disabled(true)
+                .icon(AppIcon::Record.icon())
+                .label(tr("Deteniendo...", "Stopping..."))
+        } else {
+            Button::new("toggle-record")
+                .w_full()
+                .primary()
+                .icon(AppIcon::Record.icon())
+                .label(tr("Iniciar grabación", "Start recording"))
+        }
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_recording(cx)));
+
+        let controls_body = v_flex()
+            .size_full()
+            .p_3()
+            .gap_2()
+            .child(record_btn)
+            .child(stream_btn)
+            .child(div().flex_1())
+            .child(
+                div()
+                    .w_full()
+                    .text_center()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .font_features(tabular_figures())
+                    .child(self.state.quality.summary()),
+            )
+            .child(
+                Button::new("controls-settings")
+                    .ghost()
+                    .small()
+                    .w_full()
+                    .icon(IconName::Settings)
+                    .label(tr("Ajustes", "Settings"))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx))),
+            );
+
+        let controls_panel = dock_panel("Controles", "Controls", div(), controls_body, &theme);
+
+        // --- Barra de estado inferior ---
+        let status_item = |icon: Icon, text: AnyElement, color: Hsla| {
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .text_color(color)
+                .child(icon.xsmall())
+                .child(text)
+        };
+
+        let status_left = if let Some(err) = self.state.last_error.as_ref() {
+            status_item(
+                Icon::new(IconName::TriangleAlert),
+                div().child(format!("Error: {err}")).into_any_element(),
+                palette::live(),
+            )
+        } else if is_recording {
+            status_item(
+                AppIcon::Record.icon(),
+                steady(
+                    format!("REC {duration_text} · {size_text}"),
+                    "REC 00:00:00 · 000.0 MB",
+                )
+                .into_any_element(),
+                palette::live(),
+            )
+        } else if is_stopping {
+            status_item(
+                AppIcon::Film.icon(),
+                div()
+                    .child(tr("Finalizando archivo MP4...", "Finalizing MP4 file..."))
+                    .into_any_element(),
+                palette::accent(),
+            )
+        } else if let Some(mp4) = self.state.last_mp4_path.as_ref() {
+            let name = mp4
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Midulive.mp4");
+            status_item(
+                AppIcon::BadgeCheck.icon(),
+                div()
+                    .child(format!("{}: {name}", tr("Guardado", "Saved")))
+                    .into_any_element(),
+                palette::ok(),
+            )
+        } else {
+            status_item(
+                AppIcon::Radio.icon(),
+                div().child(tr("Listo", "Ready")).into_any_element(),
+                theme.muted_foreground,
+            )
+        };
+
+        let status_bar = h_flex()
+            .flex_none()
+            .h(px(STATUS_HEIGHT))
+            .w_full()
+            .px_3()
+            .gap_4()
+            .items_center()
+            .bg(theme.title_bar)
+            .border_t_1()
+            .border_color(theme.border)
+            .text_xs()
+            .font_features(tabular_figures())
+            .child(status_left)
+            .child(div().flex_1())
+            .child(status_item(
+                AppIcon::Film.icon(),
+                steady(fps_text, "00.0 fps").into_any_element(),
+                theme.muted_foreground,
+            ))
+            .child(status_item(
+                Icon::new(IconName::Cpu),
+                div().child(self.state.gpu_name.clone()).into_any_element(),
+                theme.muted_foreground,
+            ))
+            .child(status_item(
+                Icon::new(IconName::MemoryStick),
+                steady(format_free_gb(self.state.free_space_bytes), "000.0 GB").into_any_element(),
+                theme.muted_foreground,
+            ));
+
+        // --- Composición raíz ---
+        v_flex()
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .text_size(px(13.))
+            .child(top_bar)
+            .child(
+                div()
+                    .relative()
                     .flex_1()
+                    .min_h_0()
                     .p_4()
                     .flex()
                     .items_center()
@@ -1514,284 +2690,94 @@ impl Render for MiduliveWindowsShell {
                     .child(
                         div()
                             .size_full()
-                            .rounded(px(10.))
-                            .bg(bg_card)
+                            .rounded(theme.radius_lg)
+                            .bg(palette::stage())
                             .border_1()
-                            .border_color(if is_recording { live_red } else { border })
+                            .border_color(if is_recording { palette::live() } else { theme.border })
                             .overflow_hidden()
                             .child(preview_content),
-                    ),
+                    )
+                    .children(settings_overlay),
             )
-            // Dock inferior estilo Midulive
             .child(
-                div()
-                    .h(px(240.))
+                h_flex()
+                    .flex_none()
+                    .h(px(DOCK_HEIGHT))
                     .w_full()
-                    .bg(bg_panel)
+                    .bg(palette::panel())
                     .border_t_1()
-                    .border_color(border)
-                    .flex()
-                    // Columna 1: SCENES
+                    .border_color(theme.border)
                     .child(
                         div()
-                            .w(px(170.))
+                            .w(px(176.))
                             .h_full()
-                            .p_3()
                             .border_r_1()
-                            .border_color(border)
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(muted)
-                                    .child(tr("ESCENAS", "SCENES")),
-                            )
-                            .child(
-                                div()
-                                    .px_3()
-                                    .py_2()
-                                    .rounded(px(6.))
-                                    .bg(rgba(0x7C6CF533))
-                                    .border_1()
-                                    .border_color(accent)
-                                    .text_color(fg)
-                                    .child("• Desktop"),
-                            ),
+                            .border_color(theme.border)
+                            .child(scenes_panel),
                     )
-                    // Columna 2: SOURCES
                     .child(
                         div()
-                            .w(px(230.))
+                            .w(px(236.))
                             .h_full()
-                            .p_3()
                             .border_r_1()
-                            .border_color(border)
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(muted)
-                                    .child(tr("FUENTES", "SOURCES")),
-                            )
-                            .child(
-                                Button::new("cycle-display")
-                                    .outline()
-                                    .small()
-                                    .disabled(locked || self.state.displays.len() <= 1)
-                                    .label(active_display)
-                                    .on_click(cx.listener(|this, _, _, cx| this.cycle_display(cx))),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(format!(
-                                        "{}: {}",
-                                        tr("Monitores detectados", "Detected displays"),
-                                        self.state.displays.len().max(1)
-                                    )),
-                            ),
+                            .border_color(theme.border)
+                            .child(sources_panel),
                     )
-                    // Columna 3: AUDIO MIXER + VÚMETROS REALES
                     .child(
                         div()
                             .flex_1()
+                            .min_w(px(240.))
                             .h_full()
-                            .p_3()
                             .border_r_1()
-                            .border_color(border)
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(muted)
-                                    .child(tr("MEZCLADOR DE AUDIO", "AUDIO MIXER")),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .child(
-                                        Button::new("toggle-sys-audio")
-                                            .outline()
-                                            .small()
-                                            .label(if self.state.system_audio_enabled {
-                                                tr("Sistema: Activo", "System: On")
-                                            } else {
-                                                tr("Sistema: Silenciado", "System: Muted")
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_system_audio(cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("toggle-mic")
-                                            .outline()
-                                            .small()
-                                            .label(if self.state.mic_enabled {
-                                                tr("Mic: Activo", "Mic: On")
-                                            } else {
-                                                tr("Mic: Silenciado", "Mic: Muted")
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_mic(cx);
-                                            })),
-                                    ),
-                            )
-                            .child(vu_meter_bar(
-                                tr("Sistema", "System"),
-                                self.state.peaks.system,
-                                !self.state.system_audio_enabled,
-                            ))
-                            .child(vu_meter_bar(
-                                tr("Micrófono", "Microphone"),
-                                self.state.peaks.mic,
-                                !self.state.mic_enabled,
-                            ))
-                            .child(vu_meter_bar(
-                                tr("Mezcla máster", "Master Mix"),
-                                self.state.peaks.master,
-                                false,
-                            )),
+                            .border_color(theme.border)
+                            .child(mixer_panel),
                     )
-                    // Columna 4: QUALITY / OUTPUT
                     .child(
                         div()
-                            .w(px(260.))
+                            .w(px(252.))
                             .h_full()
-                            .p_3()
                             .border_r_1()
-                            .border_color(border)
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(muted)
-                                    .child(tr("CALIDAD DE GRABACIÓN", "RECORDING QUALITY")),
-                            )
-                            .child(
-                                Button::new("cycle-quality")
-                                    .outline()
-                                    .small()
-                                    .disabled(locked)
-                                    .label(self.state.quality.label())
-                                    .on_click(cx.listener(|this, _, _, cx| this.cycle_quality(cx))),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(self.state.quality.summary()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(format!(
-                                        "{}: {}",
-                                        tr("Carpeta", "Folder"),
-                                        self.state.output_dir
-                                    )),
-                            ),
+                            .border_color(theme.border)
+                            .child(dest_quality_panel),
                     )
-                    // Columna 5: CONTROLS
-                    .child(
-                        div()
-                            .w(px(240.))
-                            .h_full()
-                            .p_3()
-                            .flex()
-                            .flex_col()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(muted)
-                                            .child(tr("CONTROLES", "CONTROLS")),
-                                    )
-                                    .child(record_btn),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .text_xs()
-                                    .text_color(if is_recording { fg } else { muted })
-                                    .child(format!(
-                                        "{}: {duration_text}",
-                                        tr("Tiempo", "Time")
-                                    ))
-                                    .child(format!(
-                                        "{}: {size_text} · {fps_text}",
-                                        tr("Escrito", "Written")
-                                    )),
-                            ),
-                    ),
+                    .child(div().w(px(232.)).h_full().child(controls_panel)),
             )
-            // Barra de estado inferior
-            .child(
-                div()
-                    .h(px(30.))
-                    .w_full()
-                    .px_4()
-                    .bg(rgb(0x0B0D11))
-                    .border_t_1()
-                    .border_color(border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_xs()
-                    .child(status_left)
-                    .child(div().text_color(muted).child(format!("GPU: {}", self.state.gpu_name))),
-            )
+            .child(status_bar)
     }
 }
 
 fn apply_midulive_theme(cx: &mut App) {
     Theme::change(ThemeMode::Dark, None, cx);
-    let accent = hsla(247. / 360., 0.87, 0.69, 1.);
-    let live = hsla(355. / 360., 0.85, 0.59, 1.);
-    cx.update_global::<Theme, _>(|t, _| {
-        t.background = rgb(0x111318).into();
+    Theme::update(cx, |t| {
+        t.background = rgb(0x0E0F13).into();
         t.foreground = rgb(0xE6E8EE).into();
         t.border = rgb(0x24272F).into();
         t.input = rgb(0x2C303A).into();
         t.muted = rgb(0x1C1F26).into();
         t.muted_foreground = rgb(0x8B93A7).into();
-        t.primary = accent;
+        t.primary = palette::accent();
         t.primary_hover = rgb(0x8F81FF).into();
         t.primary_active = rgb(0x6A5AF0).into();
         t.primary_foreground = rgb(0xFFFFFF).into();
-        t.ring = accent;
-        t.button_primary = accent;
+        t.ring = palette::accent();
+        t.button_primary = palette::accent();
         t.button_primary_hover = rgb(0x8F81FF).into();
         t.button_primary_active = rgb(0x6A5AF0).into();
         t.button_primary_foreground = rgb(0xFFFFFF).into();
-        t.button_danger = live;
+        t.button_danger = palette::live();
+        t.button_danger_hover = rgb(0xFF5A6A).into();
+        t.button_danger_active = rgb(0xE5303F).into();
+        t.button_danger_foreground = rgb(0xFFFFFF).into();
         t.secondary = rgb(0x1F232B).into();
         t.secondary_hover = rgb(0x272C36).into();
+        t.secondary_active = rgb(0x2E3440).into();
         t.popover = rgb(0x181B21).into();
         t.title_bar = rgb(0x111318).into();
         t.title_bar_border = rgb(0x24272F).into();
+        t.danger = palette::live();
+        t.danger_hover = rgb(0xFF5A6A).into();
+        t.danger_active = rgb(0xE5303F).into();
+        t.slider_bar = palette::accent();
         t.radius = px(6.);
         t.radius_lg = px(10.);
         t.font_size = px(13.);
@@ -1805,15 +2791,16 @@ pub fn run() {
 
 pub fn run_with_options(force_mic: bool) {
     gpui_kit::application()
+        .with_assets(AppAssets)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             apply_midulive_theme(cx);
-            let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
+            let bounds = Bounds::centered(None, size(px(1320.), px(860.)), cx);
             let opened = gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(960.), px(600.))),
+                    window_min_size: Some(size(px(1040.), px(640.))),
                     titlebar: Some(TitleBar::title_bar_options()),
                     ..TitleBar::window_options()
                 },
@@ -1832,8 +2819,10 @@ pub fn run_with_options(force_mic: bool) {
 #[cfg(test)]
 mod tests {
     use super::{
-        DisplayInfo, GpuiRecorderState, MIN_START_FREE_BYTES, PathBuf, QualityPreset,
-        RecordingPhase, format_duration_hms, format_megabytes, peak_ratio,
+        AppAssets, AppIcon, AssetSource, DisplayInfo, FLOOR_DB, GpuiRecorderState,
+        MIN_START_FREE_BYTES, PathBuf, QualityPreset, RecordingPhase, follow_db,
+        format_duration_hms, format_gain_db, format_megabytes, hold_db, meter_fraction,
+        meter_segments, palette, peak_ratio, to_db,
     };
 
     fn sample_displays() -> Vec<DisplayInfo> {
@@ -2010,5 +2999,100 @@ mod tests {
         assert_eq!(peak_ratio(1.8), 1.0);
         assert_eq!(peak_ratio(f32::NAN), 0.0);
         assert_eq!(peak_ratio(f32::INFINITY), 0.0);
+    }
+
+    #[test]
+    fn app_assets_loads_embedded_midulive_svg_icons_and_platform_logos() {
+        let assets = AppAssets;
+        for icon in [
+            AppIcon::Monitor,
+            AppIcon::Smartphone,
+            AppIcon::Volume,
+            AppIcon::VolumeOff,
+            AppIcon::MicOff,
+            AppIcon::Record,
+            AppIcon::Radio,
+            AppIcon::Layers,
+            AppIcon::Film,
+            AppIcon::BadgeCheck,
+        ] {
+            let bytes = assets
+                .load(icon.path())
+                .expect("asset load should not error")
+                .expect("embedded icon should exist");
+            let svg = std::str::from_utf8(&bytes).expect("icon should be valid utf-8 svg");
+            assert!(svg.contains("<svg"), "{} must contain <svg", icon.path());
+        }
+
+        for logo in [
+            "midulive/platforms/youtube.svg",
+            "midulive/platforms/twitch.svg",
+            "midulive/platforms/kick.svg",
+        ] {
+            let bytes = assets
+                .load(logo)
+                .expect("logo load should not error")
+                .expect("embedded platform logo should exist");
+            let svg = std::str::from_utf8(&bytes).expect("logo should be valid utf-8 svg");
+            assert!(svg.contains("<svg"), "{logo} must contain <svg");
+        }
+    }
+
+    #[test]
+    fn gain_db_formatting_and_state_clamping_work() {
+        assert_eq!(format_gain_db(0.0), "-∞ dB");
+        assert_eq!(format_gain_db(0.0005), "-∞ dB");
+        assert_eq!(format_gain_db(f32::NAN), "-∞ dB");
+        assert_eq!(format_gain_db(1.0), "+0.0 dB");
+        assert_eq!(format_gain_db(0.5), "-6.0 dB");
+        assert_eq!(format_gain_db(1.5), "+3.5 dB");
+
+        let mut st = GpuiRecorderState::new(
+            "Test GPU".to_string(),
+            sample_displays(),
+            "C:\\Videos".to_string(),
+            Some(MIN_START_FREE_BYTES * 2),
+            true,
+            true,
+        );
+        st.set_system_gain(2.5);
+        st.set_mic_gain(-0.2);
+        assert_eq!(st.system_gain, 1.5);
+        assert_eq!(st.mic_gain, 0.0);
+        st.set_mic_gain(f32::NAN);
+        assert_eq!(st.mic_gain, 1.0);
+
+        assert_eq!(st.set_quality(QualityPreset::P720_60), Some(QualityPreset::P720_60));
+        assert_eq!(st.set_quality(QualityPreset::P720_60), None);
+        assert_eq!(st.quality.short_name(), "720p60");
+    }
+
+    #[test]
+    fn gradient_vu_meter_segments_and_smoothing_match_midulive_scale() {
+        assert_eq!(to_db(0.0), FLOOR_DB);
+        assert!((to_db(1.0) - 0.0).abs() < 1e-4);
+        assert_eq!(meter_fraction(FLOOR_DB), 0.0);
+        assert_eq!(meter_fraction(0.0), 1.0);
+        assert!((meter_fraction(-30.0) - 0.5).abs() < 1e-6);
+
+        assert!(meter_segments(FLOOR_DB).is_empty());
+        let low = meter_segments(-30.0);
+        assert_eq!(low.len(), 1);
+        assert_eq!((low[0].1, low[0].2), (palette::ok(), palette::ok()));
+
+        let full = meter_segments(0.0);
+        assert_eq!(full.len(), 4);
+        assert_eq!(full[3].2, palette::live());
+        let total_w: f32 = full.iter().map(|s| s.0).sum();
+        assert!((total_w - 1.0).abs() < 1e-5);
+
+        // Hold rises immediately and decays smoothly.
+        let dt = 1.0 / 60.0;
+        let held = hold_db(FLOOR_DB, -3.0, dt);
+        assert_eq!(held, -3.0);
+        let decayed = hold_db(held, FLOOR_DB, dt);
+        assert!(decayed < held && decayed > -4.0);
+        let shown = follow_db(FLOOR_DB, held, dt);
+        assert!(shown > FLOOR_DB && shown < held);
     }
 }

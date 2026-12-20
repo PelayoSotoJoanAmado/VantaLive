@@ -133,12 +133,6 @@ fn main() {
         logging::flush();
         std::process::exit(code);
     }
-    if flag(&args, "--gpui") {
-        let force_mic = flag(&args, "--mic");
-        ui_gpui_windows::run_with_options(force_mic);
-        logging::flush();
-        return;
-    }
     if flag(&args, "--smoke-ui") {
         let secs = arg_value(&args, "--secs")
             .and_then(|v| v.parse::<u32>().ok())
@@ -155,15 +149,21 @@ fn main() {
         logging::flush();
         std::process::exit(code);
     }
-    let code = match ui_windows::run() {
-        Ok(()) => 0,
-        Err(err) => {
-            eprintln!("[ERROR] Windows UI failed: {err}");
-            1
-        }
-    };
+    if flag(&args, "--lite") {
+        let code = match ui_windows::run() {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("[ERROR] Windows UI failed: {err}");
+                1
+            }
+        };
+        logging::flush();
+        std::process::exit(code);
+    }
+    // Por defecto (y también con `--gpui`), abrimos la interfaz GPUI nativa de Midulive.
+    let force_mic = flag(&args, "--mic");
+    ui_gpui_windows::run_with_options(force_mic);
     logging::flush();
-    std::process::exit(code);
 }
 
 #[cfg(target_os = "windows")]
