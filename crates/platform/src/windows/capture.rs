@@ -2,8 +2,12 @@
 //! Captura de pantalla zero-copy en Windows con DXGI Desktop Duplication
 //! y conversión BGRA → NV12 + escalado en GPU mediante `ID3D11VideoProcessor`.
 
-use super::compositor::{CanvasCompositor, LayerSpec};
+use super::camera::{CameraCapture, CameraGpuTexture};
+use super::compositor::{CanvasCompositor, LayerKind, LayerSpec, LiveTextureMap};
 use super::gpu::GpuDevice;
+use super::window_capture::WindowCapture;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
@@ -31,6 +35,18 @@ use windows::core::Interface;
 
 const VERTICAL_WIDTH: u32 = 1080;
 const VERTICAL_HEIGHT: u32 = 1920;
+const LIVE_SOURCE_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
+struct CameraSlot {
+    capture: Option<CameraCapture>,
+    gpu_tex: Option<CameraGpuTexture>,
+    next_retry: Instant,
+}
+
+struct WindowSlot {
+    capture: Option<WindowCapture>,
+    next_retry: Instant,
+}
 
 /// Rotación reportada por `DXGI_OUTDUPL_DESC.Rotation` para un monitor físico.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -334,6 +350,9 @@ pub struct DesktopCapture {
     vertical_layers: Vec<LayerSpec>,
     vertical_bgra_output: Option<ID3D11Texture2D>,
     vertical_bgra_rtv: Option<ID3D11RenderTargetView>,
+    camera_slots: HashMap<String, CameraSlot>,
+    window_slots: HashMap<u64, WindowSlot>,
+    live_textures: LiveTextureMap,
     logged_desktop_desc: bool,
     has_frame: bool,
 }
@@ -584,6 +603,9 @@ impl DesktopCapture {
             vertical_layers: Vec::new(),
             vertical_bgra_output: None,
             vertical_bgra_rtv: None,
+            camera_slots: HashMap::new(),
+            window_slots: HashMap::new(),
+            live_textures: HashMap::new(),
             logged_desktop_desc: false,
             has_frame: false,
         })
@@ -628,6 +650,7 @@ impl DesktopCapture {
     pub fn set_layers(&mut self, layers: Vec<LayerSpec>) {
         self.custom_layers = Some(layers);
         self.layers_dirty = true;
+        self.sync_live_sources();
     }
 
     /// Configura el lienzo vertical secundario (1080×1920), reservando perezosamente su
@@ -642,6 +665,179 @@ impl DesktopCapture {
         {
             log::error!("DesktopCapture::set_vertical_layers target alloc failed: {err}");
         }
+        self.sync_live_sources();
+    }
+
+    /// Sincroniza las sesiones activas de `CameraCapture` y `WindowCapture` con las capas
+    /// actualmente presentes en los lienzos horizontal y vertical.
+    fn sync_live_sources(&mut self) {
+        let mut wanted_cameras: HashSet<String> = HashSet::new();
+        let mut wanted_windows: HashSet<u64> = HashSet::new();
+
+        let horiz = self.custom_layers.as_deref().unwrap_or(&[]);
+        let vert = if self.vertical_enabled {
+            self.vertical_layers.as_slice()
+        } else {
+            &[]
+        };
+
+        for layer in horiz.iter().chain(vert.iter()) {
+            if !layer.visible {
+                continue;
+            }
+            match &layer.kind {
+                LayerKind::Camera { device_id } => {
+                    wanted_cameras.insert(device_id.clone());
+                }
+                LayerKind::Window { hwnd_id } if *hwnd_id != 0 => {
+                    wanted_windows.insert(*hwnd_id);
+                }
+                _ => {}
+            }
+        }
+
+        self.camera_slots.retain(|id, _| wanted_cameras.contains(id));
+        self.window_slots
+            .retain(|hwnd, _| wanted_windows.contains(hwnd));
+
+        let now = Instant::now();
+        for device_id in wanted_cameras {
+            self.camera_slots
+                .entry(device_id)
+                .or_insert_with(|| CameraSlot {
+                    capture: None,
+                    gpu_tex: None,
+                    next_retry: now,
+                });
+        }
+        for hwnd_id in wanted_windows {
+            self.window_slots
+                .entry(hwnd_id)
+                .or_insert_with(|| WindowSlot {
+                    capture: None,
+                    next_retry: now,
+                });
+        }
+    }
+
+    /// Sondea todas las cámaras y ventanas activas, sube frames nuevos a GPU y reconstruye
+    /// `self.live_textures` indexado por `LayerSpec::id`. Devuelve `true` si algún origen
+    /// entregó un frame nuevo.
+    fn poll_live_sources(&mut self) -> bool {
+        if self.camera_slots.is_empty() && self.window_slots.is_empty() {
+            if !self.live_textures.is_empty() {
+                self.live_textures.clear();
+            }
+            return false;
+        }
+
+        let now = Instant::now();
+        let mut any_updated = false;
+
+        for (device_id, slot) in &mut self.camera_slots {
+            if let Some(cap) = slot.capture.as_ref()
+                && !cap.is_alive()
+            {
+                if let Some(err) = cap.last_error() {
+                    log::warn!("Camera '{}' disconnected ({err}); will retry", cap.device_name());
+                }
+                slot.capture = None;
+                slot.next_retry = now + LIVE_SOURCE_RETRY_INTERVAL;
+            }
+            if slot.capture.is_none() && now >= slot.next_retry {
+                let query = if device_id.is_empty() {
+                    None
+                } else {
+                    Some(device_id.as_str())
+                };
+                match CameraCapture::open(query) {
+                    Ok(cap) => {
+                        slot.capture = Some(cap);
+                    }
+                    Err(err) => {
+                        log::debug!("CameraCapture::open({device_id}) deferred: {err}");
+                        slot.next_retry = now + LIVE_SOURCE_RETRY_INTERVAL;
+                    }
+                }
+            }
+            if let Some(cap) = slot.capture.as_ref() {
+                match cap.upload_latest_to_gpu(&self.device, &self.context, &mut slot.gpu_tex) {
+                    Ok(true) => any_updated = true,
+                    Ok(false) => {}
+                    Err(err) => {
+                        log::warn!("Camera GPU upload failed: {err}");
+                    }
+                }
+            }
+        }
+
+        for (&hwnd_id, slot) in &mut self.window_slots {
+            if slot.capture.is_none() && now >= slot.next_retry {
+                match WindowCapture::open_from_device(&self.device, &self.context, hwnd_id) {
+                    Ok(cap) => {
+                        slot.capture = Some(cap);
+                    }
+                    Err(err) => {
+                        log::debug!("WindowCapture::open(0x{hwnd_id:x}) deferred: {err}");
+                        slot.next_retry = now + LIVE_SOURCE_RETRY_INTERVAL;
+                    }
+                }
+            }
+            if let Some(cap) = slot.capture.as_mut() {
+                match cap.poll_frame() {
+                    Ok(true) => any_updated = true,
+                    Ok(false) => {}
+                    Err(err) => {
+                        log::warn!("WindowCapture(0x{hwnd_id:x}) stopped: {err}");
+                        slot.capture = None;
+                        slot.next_retry = now + LIVE_SOURCE_RETRY_INTERVAL;
+                    }
+                }
+            }
+        }
+
+        self.live_textures.clear();
+        let horiz = self.custom_layers.as_deref().unwrap_or(&[]);
+        let vert = if self.vertical_enabled {
+            self.vertical_layers.as_slice()
+        } else {
+            &[]
+        };
+        for layer in horiz.iter().chain(vert.iter()) {
+            if !layer.visible || self.live_textures.contains_key(&layer.id) {
+                continue;
+            }
+            match &layer.kind {
+                LayerKind::Camera { device_id } => {
+                    if let Some(slot) = self.camera_slots.get(device_id)
+                        && let Some(gpu_tex) = slot.gpu_tex.as_ref()
+                    {
+                        let (w, h) = gpu_tex.size();
+                        self.live_textures
+                            .insert(layer.id, (gpu_tex.texture().clone(), w, h));
+                    }
+                }
+                LayerKind::Window { hwnd_id } => {
+                    if let Some(slot) = self.window_slots.get(hwnd_id)
+                        && let Some(cap) = slot.capture.as_ref()
+                        && let Some((tex, w, h)) = cap.latest_texture()
+                    {
+                        self.live_textures.insert(layer.id, (tex.clone(), w, h));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        any_updated
+    }
+
+    /// Devuelve el mapa `(layer_id -> (width, height))` de las texturas de cámara/ventana activas.
+    pub fn live_source_sizes(&self) -> HashMap<u64, (u32, u32)> {
+        self.live_textures
+            .iter()
+            .map(|(&id, (_, w, h))| (id, (*w, *h)))
+            .collect()
     }
 
     pub fn vertical_enabled(&self) -> bool {
@@ -713,7 +909,8 @@ impl DesktopCapture {
     /// Re-compone inmediatamente el último frame en VRAM con las capas/transformación actuales sin
     /// esperar a `AcquireNextFrame` (latencia mínima al arrastrar/redimensionar en la UI).
     pub fn recomposite_now(&mut self) -> Result<bool, String> {
-        if !self.transform_dirty && !self.layers_dirty {
+        let live_updated = self.poll_live_sources();
+        if !self.transform_dirty && !self.layers_dirty && !live_updated {
             return Ok(false);
         }
         let cached = self.last_desktop_tex.clone();
@@ -767,6 +964,7 @@ impl DesktopCapture {
                 &self.device,
                 &self.context,
                 desktop,
+                Some(&self.live_textures),
                 &self.bgra_rtv,
                 self.out_width,
                 self.out_height,
@@ -777,6 +975,7 @@ impl DesktopCapture {
                     &self.device,
                     &self.context,
                     desktop,
+                    Some(&self.live_textures),
                     vert_rtv,
                     VERTICAL_WIDTH,
                     VERTICAL_HEIGHT,
@@ -786,10 +985,11 @@ impl DesktopCapture {
             self.compositor
                 .prune_unused_images(&[horiz_layers, &self.vertical_layers]);
         } else {
-            self.compositor.composite_layers(
+            self.compositor.composite_layers_with_live(
                 &self.device,
                 &self.context,
                 desktop,
+                &self.live_textures,
                 &self.bgra_rtv,
                 self.out_width,
                 self.out_height,
@@ -940,6 +1140,8 @@ impl DesktopCapture {
     /// Si el escritorio no cambió dentro de `timeout_ms` (`DXGI_ERROR_WAIT_TIMEOUT`) y ya
     /// existe un frame previo, reutiliza el frame en VRAM (o re-aplica `CaptureTransform` si cambió).
     pub fn capture_nv12(&mut self, timeout_ms: u32) -> Result<&ID3D11Texture2D, String> {
+        let live_updated = self.poll_live_sources();
+
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
 
@@ -974,7 +1176,7 @@ impl DesktopCapture {
                 Ok(&self.nv12_output)
             }
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                if self.transform_dirty || self.layers_dirty {
+                if self.transform_dirty || self.layers_dirty || live_updated {
                     let cached = self.last_desktop_tex.clone();
                     if cached.is_some() || self.custom_layers.is_some() {
                         self.composite_all(cached.as_ref())?;

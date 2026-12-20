@@ -170,7 +170,10 @@ fn main() {
 
 #[cfg(target_os = "windows")]
 fn run_windows_list() -> Result<(), String> {
-    use platform::windows::devices::{AudioFlow, enumerate_audio_devices, enumerate_displays};
+    use platform::windows::devices::{
+        AudioFlow, enumerate_audio_devices, enumerate_cameras, enumerate_displays,
+        enumerate_windows,
+    };
     use platform::windows::gpu::GpuDevice;
 
     let gpu = GpuDevice::new()?;
@@ -192,6 +195,26 @@ fn run_windows_list() -> Result<(), String> {
                 "  [{}] {} — {}x{} at ({}, {}){}{}",
                 d.index, d.name, d.width, d.height, d.x, d.y, primary, attached
             );
+        }
+    }
+
+    let cameras = enumerate_cameras()?;
+    println!("Cameras ({}):", cameras.len());
+    if cameras.is_empty() {
+        println!("  (none)");
+    } else {
+        for (idx, cam) in cameras.iter().enumerate() {
+            println!("  [{}] {} ({})", idx, cam.name, cam.id);
+        }
+    }
+
+    let windows = enumerate_windows()?;
+    println!("Windows ({}):", windows.len());
+    if windows.is_empty() {
+        println!("  (none)");
+    } else {
+        for w in &windows {
+            println!("  [0x{:x}] {} ({}x{})", w.hwnd_id, w.title, w.width, w.height);
         }
     }
 

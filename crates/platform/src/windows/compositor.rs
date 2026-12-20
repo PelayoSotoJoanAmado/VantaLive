@@ -241,7 +241,18 @@ pub enum LayerKind {
         angle_rad: f32,
     },
     ImageRgba(Arc<ImageLayerData>),
+    /// Cámara web capturada vía Media Foundation (`IMFSourceReader`) y subida a textura D3D11 en VRAM.
+    Camera {
+        device_id: String,
+    },
+    /// Ventana Win32 específica capturada zero-copy vía `Windows.Graphics.Capture` en GPU.
+    Window {
+        hwnd_id: u64,
+    },
 }
+
+/// Mapa de texturas GPU en vivo (cámara/ventana) indexadas por `LayerSpec::id`.
+pub(crate) type LiveTextureMap = HashMap<u64, (ID3D11Texture2D, u32, u32)>;
 
 /// Especificación declarativa de una capa a componer en el lienzo GPU.
 #[derive(Clone, Debug)]
@@ -364,6 +375,7 @@ pub struct CanvasCompositor {
     blend_premul: ID3D11BlendState,
     cb: ID3D11Buffer,
     cached_desktop_srv: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
+    live_srv_cache: HashMap<u64, (ID3D11Texture2D, ID3D11ShaderResourceView)>,
     image_cache: HashMap<u64, CachedImageTexture>,
 }
 
@@ -566,6 +578,7 @@ impl CanvasCompositor {
             blend_premul,
             cb,
             cached_desktop_srv: None,
+            live_srv_cache: HashMap::new(),
             image_cache: HashMap::new(),
         })
     }
@@ -590,6 +603,7 @@ impl CanvasCompositor {
             device,
             context,
             Some((src, width, height)),
+            None,
             dst_rtv,
             width,
             height,
@@ -642,6 +656,33 @@ impl CanvasCompositor {
             device,
             context,
             desktop_tex,
+            None,
+            dst_rtv,
+            out_width,
+            out_height,
+            layers,
+            true,
+        )
+    }
+
+    /// Compone capas incluyendo texturas GPU en vivo (`Camera` / `Window`) y podando la caché.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn composite_layers_with_live(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        desktop_tex: Option<(&ID3D11Texture2D, u32, u32)>,
+        live_textures: &LiveTextureMap,
+        dst_rtv: &ID3D11RenderTargetView,
+        out_width: u32,
+        out_height: u32,
+        layers: &[LayerSpec],
+    ) -> Result<(), String> {
+        self.composite_layers_inner(
+            device,
+            context,
+            desktop_tex,
+            Some(live_textures),
             dst_rtv,
             out_width,
             out_height,
@@ -657,6 +698,7 @@ impl CanvasCompositor {
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         desktop_tex: Option<(&ID3D11Texture2D, u32, u32)>,
+        live_textures: Option<&LiveTextureMap>,
         dst_rtv: &ID3D11RenderTargetView,
         out_width: u32,
         out_height: u32,
@@ -666,6 +708,7 @@ impl CanvasCompositor {
             device,
             context,
             desktop_tex,
+            live_textures,
             dst_rtv,
             out_width,
             out_height,
@@ -674,20 +717,29 @@ impl CanvasCompositor {
         )
     }
 
-    /// Elimina de la caché GPU cualquier imagen cuyo `id` no esté en ninguno de los slices provistos.
+    /// Elimina de la caché GPU cualquier imagen o SRV en vivo cuyo `id` no esté en ninguno de los slices provistos.
     pub(crate) fn prune_unused_images(&mut self, layer_slices: &[&[LayerSpec]]) {
-        if self.image_cache.is_empty() {
+        if self.image_cache.is_empty() && self.live_srv_cache.is_empty() {
             return;
         }
-        let mut active_ids = HashSet::new();
+        let mut active_img_ids = HashSet::new();
+        let mut active_live_ids = HashSet::new();
         for slice in layer_slices {
             for layer in *slice {
-                if let LayerKind::ImageRgba(img) = &layer.kind {
-                    active_ids.insert(img.id);
+                match &layer.kind {
+                    LayerKind::ImageRgba(img) => {
+                        active_img_ids.insert(img.id);
+                    }
+                    LayerKind::Camera { .. } | LayerKind::Window { .. } => {
+                        active_live_ids.insert(layer.id);
+                    }
+                    LayerKind::Desktop { .. } | LayerKind::SolidOrGradient { .. } => {}
                 }
             }
         }
-        self.image_cache.retain(|id, _| active_ids.contains(id));
+        self.image_cache.retain(|id, _| active_img_ids.contains(id));
+        self.live_srv_cache
+            .retain(|id, _| active_live_ids.contains(id));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -696,6 +748,7 @@ impl CanvasCompositor {
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         desktop_tex: Option<(&ID3D11Texture2D, u32, u32)>,
+        live_textures: Option<&LiveTextureMap>,
         dst_rtv: &ID3D11RenderTargetView,
         out_width: u32,
         out_height: u32,
@@ -930,6 +983,67 @@ impl CanvasCompositor {
                     };
                     self.draw_quad(context, &cb_data, Some(&srv), img.premultiplied);
                 }
+                LayerKind::Camera { .. } | LayerKind::Window { .. } => {
+                    let Some((src, raw_w, raw_h)) =
+                        live_textures.and_then(|map| map.get(&layer.id))
+                    else {
+                        continue;
+                    };
+                    let raw_w = *raw_w;
+                    let raw_h = *raw_h;
+                    if raw_w == 0 || raw_h == 0 {
+                        continue;
+                    }
+                    let srv = match self.ensure_live_srv(device, layer.id, src) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            draw_err = Some(e);
+                            break;
+                        }
+                    };
+                    let rect = compute_layer_rect(
+                        raw_w,
+                        raw_h,
+                        out_width,
+                        out_height,
+                        layer.mode,
+                        layer.use_native_size,
+                        layer.scale_x,
+                        layer.scale_y,
+                        layer.offset_x,
+                        layer.offset_y,
+                    );
+                    let dst_w = rect.width() as f32;
+                    let dst_h = rect.height() as f32;
+                    if dst_w <= 0.0 || dst_h <= 0.0 {
+                        continue;
+                    }
+                    let exact_1to1 = u32::from(
+                        rot.abs() < 1e-5
+                            && rect.width() as u32 == raw_w
+                            && rect.height() as u32 == raw_h,
+                    );
+                    let cb_data = LayerCbData {
+                        rect_center_size: [
+                            rect.left as f32 + dst_w * 0.5,
+                            rect.top as f32 + dst_h * 0.5,
+                            dst_w,
+                            dst_h,
+                        ],
+                        out_rot: [out_width as f32, out_height as f32, rot.cos(), rot.sin()],
+                        src_size: [
+                            raw_w as f32,
+                            raw_h as f32,
+                            1.0 / raw_w as f32,
+                            1.0 / raw_h as f32,
+                        ],
+                        color_a: [0.0; 4],
+                        color_b: [0.0; 4],
+                        style: [corner_radius, opacity, 1.0, 0.0],
+                        flags: [LAYER_KIND_DESKTOP, 0, exact_1to1, 0],
+                    };
+                    self.draw_quad(context, &cb_data, Some(&srv), false);
+                }
             }
         }
 
@@ -996,6 +1110,34 @@ impl CanvasCompositor {
         let srv =
             srv.ok_or_else(|| "CreateShaderResourceView(compositor desktop) returned null".to_string())?;
         self.cached_desktop_srv = Some((src.clone(), srv.clone()));
+        Ok(srv)
+    }
+
+    fn ensure_live_srv(
+        &mut self,
+        device: &ID3D11Device,
+        layer_id: u64,
+        src: &ID3D11Texture2D,
+    ) -> Result<ID3D11ShaderResourceView, String> {
+        if let Some((cached_tex, cached_srv)) = self.live_srv_cache.get(&layer_id)
+            && cached_tex == src
+        {
+            return Ok(cached_srv.clone());
+        }
+        let mut srv: Option<ID3D11ShaderResourceView> = None;
+        // SAFETY: `device` y `src` son COM válidos; crea la SRV nativa para la textura en vivo.
+        unsafe {
+            device
+                .CreateShaderResourceView(src, None, Some(&mut srv))
+                .map_err(|e| {
+                    format!("CreateShaderResourceView(compositor live id={layer_id}) failed: {e}")
+                })?;
+        }
+        let srv = srv.ok_or_else(|| {
+            format!("CreateShaderResourceView(compositor live id={layer_id}) returned null")
+        })?;
+        self.live_srv_cache
+            .insert(layer_id, (src.clone(), srv.clone()));
         Ok(srv)
     }
 

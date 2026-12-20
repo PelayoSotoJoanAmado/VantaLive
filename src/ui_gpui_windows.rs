@@ -40,7 +40,8 @@ use ::platform::windows::compositor::{
     ImageLayerData, LayerKind, LayerSpec, compute_layer_rect,
 };
 use ::platform::windows::devices::{
-    AudioDeviceInfo, AudioFlow, DisplayInfo, enumerate_audio_devices, enumerate_displays,
+    AudioDeviceInfo, AudioFlow, CameraDeviceInfo, DisplayInfo, WindowInfo,
+    enumerate_audio_devices, enumerate_cameras, enumerate_displays, enumerate_windows,
     free_space_bytes,
 };
 use ::platform::windows::gpu::GpuDevice;
@@ -683,6 +684,7 @@ pub struct GpuiRecorderState {
     pub quality: QualityPreset,
     pub video: VideoOutputConfig,
     pub active_desktop_size: (u32, u32),
+    pub live_source_sizes: HashMap<u64, (u32, u32)>,
     pub capture_transform: CaptureTransform,
     pub phase: RecordingPhase,
     pub system_audio_enabled: bool,
@@ -734,6 +736,7 @@ impl GpuiRecorderState {
             quality: QualityPreset::P1080_60,
             video: VideoOutputConfig::default(),
             active_desktop_size: initial_desktop_size,
+            live_source_sizes: HashMap::new(),
             capture_transform: CaptureTransform::default(),
             phase: RecordingPhase::Idle,
             system_audio_enabled,
@@ -1989,6 +1992,11 @@ fn gpui_engine_loop(
                         state.active_desktop_size = cur_size;
                         cmd_dirty = true;
                     }
+                    let live_sizes = cap.live_source_sizes();
+                    if live_sizes != state.live_source_sizes {
+                        state.live_source_sizes = live_sizes;
+                        cmd_dirty = true;
+                    }
                     if !preview_paused.load(Ordering::Acquire) {
                         if let Err(err) = cap.copy_preview_to(&preview) {
                             log::warn!("GPUI copy_preview_to failed: {err}");
@@ -2544,10 +2552,15 @@ fn source_natural_size(
     src: &SourceItem,
     desktop_size: (u32, u32),
     canvas_size: (u32, u32),
+    live_sizes: Option<&HashMap<u64, (u32, u32)>>,
 ) -> (u32, u32) {
     match &src.kind {
         SourceKind::Background(_) => canvas_size,
         SourceKind::Display { .. } => desktop_size,
+        SourceKind::Window { .. } | SourceKind::Camera { .. } => live_sizes
+            .and_then(|m| m.get(&src.id).copied())
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .unwrap_or((1280, 720)),
         SourceKind::Logo(_)
         | SourceKind::Title(_)
         | SourceKind::Checklist(_)
@@ -2566,9 +2579,10 @@ fn source_rect_on_canvas(
     canvas: CanvasId,
     desktop_size: (u32, u32),
     canvas_size: (u32, u32),
+    live_sizes: Option<&HashMap<u64, (u32, u32)>>,
 ) -> CaptureRect {
     let layout = src.layout(canvas).sanitized();
-    let (nat_w, nat_h) = source_natural_size(src, desktop_size, canvas_size);
+    let (nat_w, nat_h) = source_natural_size(src, desktop_size, canvas_size, live_sizes);
     compute_layer_rect(
         nat_w,
         nat_h,
@@ -2590,12 +2604,13 @@ fn hit_test_scene_source(
     pos: (f32, f32),
     desktop_size: (u32, u32),
     canvas_size: (u32, u32),
+    live_sizes: Option<&HashMap<u64, (u32, u32)>>,
 ) -> Option<u64> {
     for src in &scene.sources {
         if !src.visible || src.locked {
             continue;
         }
-        let rect = source_rect_on_canvas(src, canvas, desktop_size, canvas_size);
+        let rect = source_rect_on_canvas(src, canvas, desktop_size, canvas_size, live_sizes);
         if point_in_capture_rect(pos, rect) {
             return Some(src.id);
         }
@@ -2649,6 +2664,10 @@ fn build_layer_specs(
             },
             SourceKind::Display { .. } => LayerKind::Desktop {
                 rotation: desktop_rotation,
+            },
+            SourceKind::Window { hwnd_id, .. } => LayerKind::Window { hwnd_id: *hwnd_id },
+            SourceKind::Camera { device_id, .. } => LayerKind::Camera {
+                device_id: device_id.clone(),
             },
             SourceKind::Logo(_)
             | SourceKind::Title(_)
@@ -2781,6 +2800,8 @@ fn source_kind_icon(kind: &SourceKind) -> AppIcon {
     match kind {
         SourceKind::Background(_) => AppIcon::Blend,
         SourceKind::Display { .. } => AppIcon::Monitor,
+        SourceKind::Window { .. } => AppIcon::Window,
+        SourceKind::Camera { .. } => AppIcon::Camera,
         SourceKind::Logo(_) => AppIcon::Image,
         SourceKind::Title(_) => AppIcon::Type,
         SourceKind::Checklist(_) => AppIcon::BadgeCheck,
@@ -2792,6 +2813,8 @@ fn source_preset_label(preset: SourcePreset) -> &'static str {
     match preset {
         SourcePreset::Background => tr("Fondo", "Background"),
         SourcePreset::Display => tr("Editor / Pantalla", "Code editor"),
+        SourcePreset::Window => tr("Ventana", "Window"),
+        SourcePreset::Camera => tr("Cámara", "Camera"),
         SourcePreset::Logo => "Logo",
         SourcePreset::Title => tr("Título", "Title"),
         SourcePreset::Checklist => "Checklist",
@@ -2803,6 +2826,8 @@ fn source_preset_icon(preset: SourcePreset) -> AppIcon {
     match preset {
         SourcePreset::Background => AppIcon::Blend,
         SourcePreset::Display => AppIcon::Monitor,
+        SourcePreset::Window => AppIcon::Window,
+        SourcePreset::Camera => AppIcon::Camera,
         SourcePreset::Logo => AppIcon::Image,
         SourcePreset::Title => AppIcon::Type,
         SourcePreset::Checklist => AppIcon::BadgeCheck,
@@ -3172,6 +3197,8 @@ struct MiduliveWindowsShell {
     show_add_source_menu: bool,
     editing_scene_rename: Option<Entity<InputState>>,
     editing_source: Option<SourceEditorState>,
+    available_cameras: Vec<CameraDeviceInfo>,
+    available_windows: Vec<WindowInfo>,
     show_settings: bool,
     settings_tab: SettingsTab,
     settings_mode: SettingsMode,
@@ -3336,6 +3363,8 @@ impl MiduliveWindowsShell {
             show_add_source_menu: false,
             editing_scene_rename: None,
             editing_source: None,
+            available_cameras: Vec::new(),
+            available_windows: Vec::new(),
             show_settings: false,
             settings_tab: SettingsTab::Recording,
             settings_mode: SettingsMode::Simple,
@@ -3676,6 +3705,7 @@ impl MiduliveWindowsShell {
             canvas,
             self.state.active_desktop_size,
             self.canvas_size_u32(canvas),
+            Some(&self.state.live_source_sizes),
         );
         Some((id, src.locked, rect))
     }
@@ -3719,6 +3749,7 @@ impl MiduliveWindowsShell {
                 pos,
                 desktop_size,
                 canvas_u32,
+                Some(&self.state.live_source_sizes),
             )
             .or(self.scenes.selected_source_id);
             if let Some(id) = target_id
@@ -3742,7 +3773,12 @@ impl MiduliveWindowsShell {
             && let Some(src) = self.scenes.active_scene().source(sel_id)
         {
             let layout = src.layout(canvas).sanitized();
-            let (nat_w, nat_h) = source_natural_size(src, desktop_size, canvas_u32);
+            let (nat_w, nat_h) = source_natural_size(
+                src,
+                desktop_size,
+                canvas_u32,
+                Some(&self.state.live_source_sizes),
+            );
             let base_rect = compute_layer_rect(
                 nat_w,
                 nat_h,
@@ -3770,12 +3806,23 @@ impl MiduliveWindowsShell {
         }
 
         // 2. Hit-test de cualquier fuente visible y desbloqueada en orden Z (frente → fondo).
-        if let Some(hit_id) =
-            hit_test_scene_source(self.scenes.active_scene(), canvas, pos, desktop_size, canvas_u32)
-            && let Some(src) = self.scenes.active_scene().source(hit_id)
+        if let Some(hit_id) = hit_test_scene_source(
+            self.scenes.active_scene(),
+            canvas,
+            pos,
+            desktop_size,
+            canvas_u32,
+            Some(&self.state.live_source_sizes),
+        ) && let Some(src) = self.scenes.active_scene().source(hit_id)
         {
             let layout = src.layout(canvas).sanitized();
-            let rect = source_rect_on_canvas(src, canvas, desktop_size, canvas_u32);
+            let rect = source_rect_on_canvas(
+                src,
+                canvas,
+                desktop_size,
+                canvas_u32,
+                Some(&self.state.live_source_sizes),
+            );
             self.scenes.selected_source_id = Some(hit_id);
             self.source_drag = Some(SourceDrag {
                 canvas,
@@ -3905,11 +3952,56 @@ impl MiduliveWindowsShell {
         cx.notify();
     }
 
-    fn add_source(&mut self, preset: SourcePreset, cx: &mut Context<Self>) {
-        self.scenes.add_source(preset, self.state.selected_display_index());
+    fn refresh_cameras(&mut self) {
+        if let Ok(cams) = enumerate_cameras() {
+            self.available_cameras = cams;
+        }
+    }
+
+    fn refresh_windows(&mut self) {
+        if let Ok(wins) = enumerate_windows() {
+            self.available_windows = wins;
+        }
+    }
+
+    fn add_source(&mut self, preset: SourcePreset, window: &mut Window, cx: &mut Context<Self>) {
+        let new_id = self.scenes.add_source(preset, self.state.selected_display_index());
         self.show_add_source_menu = false;
+
+        let open_picker = match preset {
+            SourcePreset::Camera => {
+                self.refresh_cameras();
+                if let Some(first) = self.available_cameras.first().cloned()
+                    && let Some(src) = self.scenes.active_scene_mut().source_mut(new_id)
+                    && let SourceKind::Camera { device_id, name } = &mut src.kind
+                {
+                    *device_id = first.id;
+                    *name = first.name.clone();
+                    src.name = first.name;
+                }
+                self.available_cameras.len() != 1
+            }
+            SourcePreset::Window => {
+                self.refresh_windows();
+                if let Some(first) = self.available_windows.first().cloned()
+                    && let Some(src) = self.scenes.active_scene_mut().source_mut(new_id)
+                    && let SourceKind::Window { hwnd_id, title } = &mut src.kind
+                {
+                    *hwnd_id = first.hwnd_id;
+                    *title = first.title.clone();
+                    src.name = first.title;
+                }
+                true
+            }
+            _ => false,
+        };
+
         self.sync_layers_to_engine();
-        cx.notify();
+        if open_picker {
+            self.open_source_editor(new_id, window, cx);
+        } else {
+            cx.notify();
+        }
     }
 
     fn remove_source(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -3954,9 +4046,14 @@ impl MiduliveWindowsShell {
     }
 
     fn open_source_editor(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(src) = self.scenes.active_scene().source(id) else {
+        let Some(src) = self.scenes.active_scene().source(id).cloned() else {
             return;
         };
+        match &src.kind {
+            SourceKind::Camera { .. } => self.refresh_cameras(),
+            SourceKind::Window { .. } => self.refresh_windows(),
+            _ => {}
+        }
         let (val_a, ph_a, val_b, ph_b) = match &src.kind {
             SourceKind::Title(cfg) => (
                 cfg.heading.clone(),
@@ -6397,6 +6494,8 @@ impl Render for MiduliveWindowsShell {
             let presets = [
                 SourcePreset::Background,
                 SourcePreset::Display,
+                SourcePreset::Window,
+                SourcePreset::Camera,
                 SourcePreset::Logo,
                 SourcePreset::Title,
                 SourcePreset::Checklist,
@@ -6427,8 +6526,8 @@ impl Render for MiduliveWindowsShell {
                                 .xsmall()
                                 .icon(source_preset_icon(preset).icon())
                                 .label(source_preset_label(preset))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.add_source(preset, cx);
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.add_source(preset, window, cx);
                                 }))
                         })),
                 )
@@ -7165,6 +7264,320 @@ impl Render for MiduliveWindowsShell {
                                         })),
                                 ),
                         )
+                }
+                SourceKind::Camera {
+                    device_id: active_cam_id,
+                    name: active_cam_name,
+                } => {
+                    let cur_layout = src.layout(self.active_canvas);
+                    let is_fill = cur_layout.mode == CaptureScaleMode::Fill;
+                    let cameras = self.available_cameras.clone();
+                    let active_id = active_cam_id.clone();
+                    let active_label = if active_cam_name.is_empty() {
+                        tr("Sin cámara seleccionada", "No camera selected").to_string()
+                    } else {
+                        active_cam_name.clone()
+                    };
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme.muted_foreground)
+                                        .child(tr("CÁMARA WEB", "WEBCAM")),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .child(
+                                            Button::new("ed-cam-fit-fill")
+                                                .outline()
+                                                .xsmall()
+                                                .label(if is_fill { "Fill" } else { "Fit" })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let canvas = this.active_canvas;
+                                                    if let Some(layout) =
+                                                        this.scenes.layout_mut(src_id, canvas)
+                                                    {
+                                                        layout.mode = if layout.mode
+                                                            == CaptureScaleMode::Fill
+                                                        {
+                                                            CaptureScaleMode::Fit
+                                                        } else {
+                                                            CaptureScaleMode::Fill
+                                                        };
+                                                        this.sync_layers_to_engine();
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("ed-cam-refresh")
+                                                .outline()
+                                                .xsmall()
+                                                .icon(AppIcon::RotateCcw.icon())
+                                                .label(tr("Actualizar", "Refresh"))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.refresh_cameras();
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!(
+                                    "{}: {}",
+                                    tr("Activa", "Active"),
+                                    active_label
+                                )),
+                        )
+                        .child(if cameras.is_empty() {
+                            div()
+                                .px_2p5()
+                                .py_2()
+                                .rounded(theme.radius)
+                                .bg(theme.muted)
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(tr(
+                                    "No se detectaron cámaras conectadas. Conecta una webcam y pulsa Actualizar.",
+                                    "No connected cameras detected. Plug in a webcam and click Refresh.",
+                                ))
+                                .into_any_element()
+                        } else {
+                            v_flex()
+                                .gap_1()
+                                .max_h(px(200.))
+                                .overflow_y_scrollbar()
+                                .children(cameras.into_iter().enumerate().map(|(idx, cam)| {
+                                    let selected = cam.id == active_id;
+                                    let cam_id = cam.id.clone();
+                                    let cam_name = cam.name.clone();
+                                    h_flex()
+                                        .id(SharedString::from(format!("ed-cam-{idx}")))
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .gap_2()
+                                        .items_center()
+                                        .rounded(theme.radius)
+                                        .border_1()
+                                        .border_color(if selected {
+                                            palette::accent()
+                                        } else {
+                                            theme.border
+                                        })
+                                        .bg(if selected {
+                                            palette::row_selected()
+                                        } else {
+                                            theme.muted
+                                        })
+                                        .cursor_pointer()
+                                        .child(
+                                            AppIcon::Camera
+                                                .icon()
+                                                .xsmall()
+                                                .text_color(theme.muted_foreground),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .text_xs()
+                                                .text_color(theme.foreground)
+                                                .truncate()
+                                                .child(cam.name),
+                                        )
+                                        .when(selected, |el| {
+                                            el.child(
+                                                Icon::new(IconName::Check)
+                                                    .xsmall()
+                                                    .text_color(palette::accent()),
+                                            )
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(s) =
+                                                this.scenes.active_scene_mut().source_mut(src_id)
+                                                && let SourceKind::Camera { device_id, name } =
+                                                    &mut s.kind
+                                            {
+                                                *device_id = cam_id.clone();
+                                                *name = cam_name.clone();
+                                                s.name = cam_name.clone();
+                                                this.sync_layers_to_engine();
+                                                cx.notify();
+                                            }
+                                        }))
+                                }))
+                                .into_any_element()
+                        })
+                }
+                SourceKind::Window {
+                    hwnd_id: active_hwnd,
+                    title: active_title,
+                } => {
+                    let cur_layout = src.layout(self.active_canvas);
+                    let is_fill = cur_layout.mode == CaptureScaleMode::Fill;
+                    let windows = self.available_windows.clone();
+                    let cur_hwnd = *active_hwnd;
+                    let active_label = if active_title.is_empty() {
+                        tr("Sin ventana seleccionada", "No window selected").to_string()
+                    } else {
+                        active_title.clone()
+                    };
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme.muted_foreground)
+                                        .child(tr("VENTANA A CAPTURAR", "WINDOW TO CAPTURE")),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .child(
+                                            Button::new("ed-win-fit-fill")
+                                                .outline()
+                                                .xsmall()
+                                                .label(if is_fill { "Fill" } else { "Fit" })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let canvas = this.active_canvas;
+                                                    if let Some(layout) =
+                                                        this.scenes.layout_mut(src_id, canvas)
+                                                    {
+                                                        layout.mode = if layout.mode
+                                                            == CaptureScaleMode::Fill
+                                                        {
+                                                            CaptureScaleMode::Fit
+                                                        } else {
+                                                            CaptureScaleMode::Fill
+                                                        };
+                                                        this.sync_layers_to_engine();
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("ed-win-refresh")
+                                                .outline()
+                                                .xsmall()
+                                                .icon(AppIcon::RotateCcw.icon())
+                                                .label(tr("Actualizar", "Refresh"))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.refresh_windows();
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .truncate()
+                                .child(format!(
+                                    "{}: {}",
+                                    tr("Activa", "Active"),
+                                    active_label
+                                )),
+                        )
+                        .child(if windows.is_empty() {
+                            div()
+                                .px_2p5()
+                                .py_2()
+                                .rounded(theme.radius)
+                                .bg(theme.muted)
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(tr(
+                                    "No hay otras ventanas visibles disponibles. Abre una app y pulsa Actualizar.",
+                                    "No other visible windows found. Open an app and click Refresh.",
+                                ))
+                                .into_any_element()
+                        } else {
+                            v_flex()
+                                .gap_1()
+                                .max_h(px(240.))
+                                .overflow_y_scrollbar()
+                                .children(windows.into_iter().enumerate().map(|(idx, win)| {
+                                    let selected = win.hwnd_id == cur_hwnd;
+                                    let win_hwnd = win.hwnd_id;
+                                    let win_title = win.title.clone();
+                                    let dims = format!("{}×{}", win.width, win.height);
+                                    h_flex()
+                                        .id(SharedString::from(format!("ed-win-{idx}")))
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .gap_2()
+                                        .items_center()
+                                        .rounded(theme.radius)
+                                        .border_1()
+                                        .border_color(if selected {
+                                            palette::accent()
+                                        } else {
+                                            theme.border
+                                        })
+                                        .bg(if selected {
+                                            palette::row_selected()
+                                        } else {
+                                            theme.muted
+                                        })
+                                        .cursor_pointer()
+                                        .child(
+                                            AppIcon::Window
+                                                .icon()
+                                                .xsmall()
+                                                .text_color(theme.muted_foreground),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .text_xs()
+                                                .text_color(theme.foreground)
+                                                .truncate()
+                                                .child(win.title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(dims),
+                                        )
+                                        .when(selected, |el| {
+                                            el.child(
+                                                Icon::new(IconName::Check)
+                                                    .xsmall()
+                                                    .text_color(palette::accent()),
+                                            )
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(s) =
+                                                this.scenes.active_scene_mut().source_mut(src_id)
+                                                && let SourceKind::Window { hwnd_id, title } =
+                                                    &mut s.kind
+                                            {
+                                                *hwnd_id = win_hwnd;
+                                                *title = win_title.clone();
+                                                s.name = win_title.clone();
+                                                this.sync_layers_to_engine();
+                                                cx.notify();
+                                            }
+                                        }))
+                                }))
+                                .into_any_element()
+                        })
                 }
                 SourceKind::Logo(cfg) => {
                     let path_label = cfg
@@ -8342,7 +8755,8 @@ mod tests {
             .find(|s| matches!(s.kind, SourceKind::Logo(_)))
             .expect("Logo source");
         let logo_id = logo_src.id;
-        let logo_rect = source_rect_on_canvas(logo_src, CanvasId::Horizontal, (1920, 1080), (1920, 1080));
+        let logo_rect =
+            source_rect_on_canvas(logo_src, CanvasId::Horizontal, (1920, 1080), (1920, 1080), None);
         let logo_center = (
             (logo_rect.left + logo_rect.right) as f32 * 0.5,
             (logo_rect.top + logo_rect.bottom) as f32 * 0.5,
@@ -8354,6 +8768,7 @@ mod tests {
                 logo_center,
                 (1920, 1080),
                 (1920, 1080),
+                None,
             ),
             Some(logo_id)
         );
@@ -8366,6 +8781,7 @@ mod tests {
             logo_center,
             (1920, 1080),
             (1920, 1080),
+            None,
         );
         assert_ne!(behind, Some(logo_id));
 
@@ -8380,6 +8796,7 @@ mod tests {
             CanvasId::Vertical,
             (1920, 1080),
             (1080, 1920),
+            None,
         );
         let anchor = opposite_handle_anchor(ResizeHandle::BottomRight, rect_v);
         let resized = compute_layout_drag_resize(

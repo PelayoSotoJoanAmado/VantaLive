@@ -1,22 +1,37 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Enumeración de dispositivos en Windows (monitores DXGI, endpoints de audio
-//! WASAPI) y consulta de espacio libre en disco (`GetDiskFreeSpaceExW`).
+//! WASAPI, cámaras Media Foundation, ventanas visibles Win32) y consulta de
+//! espacio libre en disco (`GetDiskFreeSpaceExW`).
 
 use super::gpu::GpuDevice;
+use super::mf::MfSession;
+use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::Foundation::{HWND, LPARAM, PROPERTYKEY, RECT, TRUE};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_NOT_FOUND, IDXGIAdapter, IDXGIDevice};
 use windows::Win32::Media::Audio::{
     DEVICE_STATE_ACTIVE, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole,
     eRender,
+};
+use windows::Win32::Media::MediaFoundation::{
+    IMFActivate, IMFAttributes, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_E_ATTRIBUTENOTFOUND,
+    MFCreateAttributes, MFEnumDeviceSources,
 };
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize, STGM_READ,
 };
-use windows::core::{GUID, Interface, PCWSTR, PWSTR};
+use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW,
+};
+use windows::core::{BOOL, GUID, Interface, PCWSTR, PWSTR};
 
 /// `PKEY_Device_FriendlyName` = `{a45c254e-df1c-4efd-8020-67d146a850e0}`, pid 14.
 const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
@@ -51,6 +66,28 @@ pub struct AudioDeviceInfo {
     pub name: String,
     pub flow: AudioFlow,
     pub is_default: bool,
+}
+
+/// Información de una cámara web / dispositivo de captura de vídeo (Media Foundation).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CameraDeviceInfo {
+    /// Enlace simbólico único del dispositivo en Media Foundation.
+    pub id: String,
+    /// Nombre legible de la cámara.
+    pub name: String,
+}
+
+/// Información de una ventana de nivel superior visible y capturable (Win32).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowInfo {
+    /// Identificador HWND como entero portable (`isize as u64`).
+    pub hwnd_id: u64,
+    /// Título visible de la ventana.
+    pub title: String,
+    /// Ancho actual de la ventana en píxeles.
+    pub width: u32,
+    /// Alto actual de la ventana en píxeles.
+    pub height: u32,
 }
 
 struct ComGuard(bool);
@@ -236,6 +273,217 @@ pub fn free_space_bytes(path: &Path) -> Option<u64> {
     res.ok().map(|()| free_available)
 }
 
+/// Enumera las cámaras web / dispositivos de captura de vídeo conectados mediante Media Foundation
+/// (`MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID`). Devuelve una lista vacía si no hay cámaras.
+pub fn enumerate_cameras() -> Result<Vec<CameraDeviceInfo>, String> {
+    let _session = MfSession::start()?;
+
+    let mut attrs: Option<IMFAttributes> = None;
+    // SAFETY: `MFCreateAttributes` escribe un `IMFAttributes` válido con capacidad inicial 1.
+    unsafe {
+        MFCreateAttributes(&mut attrs, 1)
+            .map_err(|e| format!("MFCreateAttributes(cameras) failed: {e}"))?;
+    }
+    let attrs = attrs.ok_or_else(|| "MFCreateAttributes(cameras) returned null".to_string())?;
+
+    // SAFETY: `attrs` es un `IMFAttributes` válido; configura el filtro de dispositivos de captura de vídeo.
+    unsafe {
+        attrs
+            .SetGUID(
+                &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+                &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+            )
+            .map_err(|e| format!("SetGUID(VIDCAP) failed: {e}"))?;
+    }
+
+    let mut activates_ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut count: u32 = 0;
+    // SAFETY: `MFEnumDeviceSources` asigna un array COM de `count` elementos `IMFActivate` en
+    // `activates_ptr`, que liberamos con `CoTaskMemFree` tras leerlo.
+    unsafe {
+        MFEnumDeviceSources(&attrs, &mut activates_ptr, &mut count)
+            .map_err(|e| format!("MFEnumDeviceSources(VIDCAP) failed: {e}"))?;
+    }
+
+    let mut cameras = Vec::with_capacity(count as usize);
+    if !activates_ptr.is_null() {
+        // SAFETY: `activates_ptr` apunta a `count` slots válidos asignados por `MFEnumDeviceSources`.
+        let slice = unsafe { std::slice::from_raw_parts_mut(activates_ptr, count as usize) };
+        for (idx, slot) in slice.iter_mut().enumerate() {
+            if let Some(activate) = slot.take() {
+                let name = mf_activate_string(&activate, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME)
+                    .unwrap_or_else(|| format!("Camera {}", idx + 1));
+                let id = mf_activate_string(
+                    &activate,
+                    &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+                )
+                .unwrap_or_else(|| name.clone());
+                cameras.push(CameraDeviceInfo { id, name });
+            }
+        }
+        // SAFETY: `activates_ptr` fue asignado por `MFEnumDeviceSources` con el asignador COM.
+        unsafe {
+            CoTaskMemFree(Some(activates_ptr as *const c_void));
+        }
+    }
+
+    Ok(cameras)
+}
+
+fn mf_activate_string(activate: &IMFActivate, key: &GUID) -> Option<String> {
+    let mut raw = PWSTR::null();
+    let mut len: u32 = 0;
+    // SAFETY: `GetAllocatedString` devuelve una cadena UTF-16 asignada con `CoTaskMemAlloc`.
+    let res = unsafe { activate.GetAllocatedString(key, &mut raw, &mut len) };
+    match res {
+        Ok(()) if !raw.is_null() => {
+            // SAFETY: `raw` apunta a `len` code units UTF-16 válidos.
+            let s = unsafe {
+                String::from_utf16_lossy(std::slice::from_raw_parts(raw.0, len as usize))
+            };
+            // SAFETY: Liberamos la memoria asignada por `GetAllocatedString`.
+            unsafe {
+                CoTaskMemFree(Some(raw.0 as *const c_void));
+            }
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Err(e) if e.code() == MF_E_ATTRIBUTENOTFOUND => None,
+        _ => None,
+    }
+}
+
+struct WindowEnumContext {
+    self_pid: u32,
+    windows: Vec<WindowInfo>,
+}
+
+const IGNORED_WINDOW_TITLES: &[&str] = &[
+    "Program Manager",
+    "Windows Input Experience",
+    "Microsoft Text Input Application",
+    "Settings",
+];
+
+fn is_ignored_system_title(title: &str) -> bool {
+    IGNORED_WINDOW_TITLES
+        .iter()
+        .any(|ignored| title.eq_ignore_ascii_case(ignored))
+}
+
+unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if lparam.0 == 0 {
+        return TRUE;
+    }
+    // SAFETY: `lparam` es un puntero válido a `WindowEnumContext` creado en `enumerate_windows`
+    // y vivo durante toda la llamada síncrona a `EnumWindows`.
+    let ctx = unsafe { &mut *(lparam.0 as *mut WindowEnumContext) };
+
+    // SAFETY: `hwnd` es entregado por `EnumWindows`; consulta visibilidad y estado minimizado.
+    let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+    if !visible {
+        return TRUE;
+    }
+    // SAFETY: `hwnd` es válido; filtramos ventanas minimizadas.
+    if unsafe { IsIconic(hwnd).as_bool() } {
+        return TRUE;
+    }
+
+    // Excluimos las ventanas pertenecientes al propio proceso de Val-Live.
+    let mut pid: u32 = 0;
+    // SAFETY: `hwnd` es válido y `pid` es una variable local escribible.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == ctx.self_pid {
+        return TRUE;
+    }
+
+    // Excluimos ventanas auxiliares / tool windows invisibles al usuario.
+    // SAFETY: `hwnd` es válido; `GetWindowLongW` lee los estilos extendidos de la ventana.
+    let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+        return TRUE;
+    }
+
+    // Excluimos ventanas UWP/sistema ocultas por DWM (`DWMWA_CLOAKED != 0`).
+    let mut cloaked: u32 = 0;
+    // SAFETY: `cloaked` es un `u32` (4 bytes) válido para `DWMWA_CLOAKED`.
+    let dwm_res = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    if dwm_res.is_ok() && cloaked != 0 {
+        return TRUE;
+    }
+
+    // SAFETY: `hwnd` es válido; consulta longitud del título.
+    let title_len = unsafe { GetWindowTextLengthW(hwnd) };
+    if title_len <= 0 {
+        return TRUE;
+    }
+    let mut buf = vec![0u16; (title_len as usize) + 1];
+    // SAFETY: `buf` tiene espacio para `title_len + 1` code units UTF-16.
+    let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if copied <= 0 {
+        return TRUE;
+    }
+    let title = String::from_utf16_lossy(&buf[..copied as usize])
+        .trim()
+        .to_string();
+    if title.is_empty() || is_ignored_system_title(&title) {
+        return TRUE;
+    }
+
+    let mut rect = RECT::default();
+    // SAFETY: `rect` es una estructura POD escribible.
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+        return TRUE;
+    }
+    let width = (rect.right - rect.left).max(0) as u32;
+    let height = (rect.bottom - rect.top).max(0) as u32;
+    if width < 32 || height < 32 {
+        return TRUE;
+    }
+
+    ctx.windows.push(WindowInfo {
+        hwnd_id: (hwnd.0 as isize) as u64,
+        title,
+        width,
+        height,
+    });
+    TRUE
+}
+
+/// Enumera las ventanas de nivel superior visibles y con título real en Windows,
+/// excluyendo la propia ventana de Val-Live, ventanas minimizadas, tool windows y
+/// ventanas UWP ocultas (`DWMWA_CLOAKED`).
+pub fn enumerate_windows() -> Result<Vec<WindowInfo>, String> {
+    // SAFETY: `GetCurrentProcessId` no tiene precondiciones.
+    let self_pid = unsafe { GetCurrentProcessId() };
+    let mut ctx = WindowEnumContext {
+        self_pid,
+        windows: Vec::new(),
+    };
+    let lparam = LPARAM((&mut ctx as *mut WindowEnumContext) as isize);
+    // SAFETY: `enum_windows_proc` es un callback Win32 válido y `ctx` permanece vivo
+    // durante toda la ejecución síncrona de `EnumWindows`.
+    unsafe {
+        EnumWindows(Some(enum_windows_proc), lparam)
+            .map_err(|e| format!("EnumWindows failed: {e}"))?;
+    }
+    ctx.windows.sort_by_key(|a| a.title.to_lowercase());
+    Ok(ctx.windows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,5 +536,24 @@ mod tests {
             free_space_bytes(Path::new("")).is_none(),
             "Empty path should return None"
         );
+    }
+
+    #[test]
+    fn enumerate_cameras_succeeds_without_panicking() {
+        let cameras = enumerate_cameras().expect("MF camera enumeration should succeed");
+        for cam in &cameras {
+            assert!(!cam.id.is_empty(), "Camera id should not be empty");
+            assert!(!cam.name.is_empty(), "Camera name should not be empty");
+        }
+    }
+
+    #[test]
+    fn enumerate_windows_succeeds_and_excludes_empty_titles() {
+        let windows = enumerate_windows().expect("Win32 EnumWindows should succeed");
+        for w in &windows {
+            assert_ne!(w.hwnd_id, 0, "Window HWND id should be non-zero");
+            assert!(!w.title.trim().is_empty(), "Window title should not be empty");
+            assert!(w.width >= 32 && w.height >= 32, "Window dimensions should be >= 32x32");
+        }
     }
 }

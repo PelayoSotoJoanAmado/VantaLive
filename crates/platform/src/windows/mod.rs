@@ -7,6 +7,7 @@
 
 pub mod aac;
 pub mod audio_capture;
+pub mod camera;
 pub mod capture;
 pub mod compositor;
 pub mod devices;
@@ -16,6 +17,7 @@ pub mod mf;
 pub mod mixer;
 pub mod preview;
 pub mod window;
+pub mod window_capture;
 
 /// Identifica el backend nativo activo en tiempo de compilación.
 pub const BACKEND_NAME: &str = "windows-d3d11-mf";

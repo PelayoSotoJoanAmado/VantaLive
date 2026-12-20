@@ -357,6 +357,8 @@ impl Default for ChatConfig {
 pub enum SourceKind {
     Background(BackgroundStyle),
     Display { display_index: u32 },
+    Window { hwnd_id: u64, title: String },
+    Camera { device_id: String, name: String },
     Logo(LogoConfig),
     Title(TitleConfig),
     Checklist(ChecklistConfig),
@@ -365,7 +367,7 @@ pub enum SourceKind {
 
 impl SourceKind {
     /// Diseño por defecto propio de cada tipo de fuente para un lienzo dado.
-    /// Evita que restablecer `Logo`, `Title`, `Checklist` o `Chat` los expanda a pantalla completa.
+    /// Evita que restablecer `Logo`, `Title`, `Checklist`, `Chat` o `Camera` los expanda a pantalla completa.
     pub fn default_layout(&self, canvas: CanvasId) -> LayerLayout {
         match (self, canvas) {
             (SourceKind::Background(_), _) => {
@@ -376,6 +378,18 @@ impl SourceKind {
             }
             (SourceKind::Display { .. }, CanvasId::Vertical) => {
                 LayerLayout::uniform(0.94, 0.0, -0.10, 12.0, CaptureScaleMode::Fit)
+            }
+            (SourceKind::Window { .. }, CanvasId::Horizontal) => {
+                LayerLayout::uniform(0.84, 0.0, 0.0, 12.0, CaptureScaleMode::Fit)
+            }
+            (SourceKind::Window { .. }, CanvasId::Vertical) => {
+                LayerLayout::uniform(0.92, 0.0, -0.08, 12.0, CaptureScaleMode::Fit)
+            }
+            (SourceKind::Camera { .. }, CanvasId::Horizontal) => {
+                LayerLayout::uniform(0.28, 0.70, 0.66, 20.0, CaptureScaleMode::Fit)
+            }
+            (SourceKind::Camera { .. }, CanvasId::Vertical) => {
+                LayerLayout::uniform(0.36, 0.56, 0.68, 20.0, CaptureScaleMode::Fit)
             }
             (SourceKind::Logo(_), CanvasId::Horizontal) => {
                 LayerLayout::uniform(0.11, -0.84, -0.80, 16.0, CaptureScaleMode::Fit)
@@ -410,6 +424,8 @@ impl SourceKind {
 pub enum SourcePreset {
     Background,
     Display,
+    Window,
+    Camera,
     Logo,
     Title,
     Checklist,
@@ -491,7 +507,10 @@ impl SourceItem {
             SourceKind::Title(cfg) => rasterize_title(cfg),
             SourceKind::Checklist(cfg) => rasterize_checklist(cfg),
             SourceKind::Chat(cfg) => rasterize_chat(cfg),
-            SourceKind::Background(_) | SourceKind::Display { .. } => return,
+            SourceKind::Background(_)
+            | SourceKind::Display { .. }
+            | SourceKind::Window { .. }
+            | SourceKind::Camera { .. } => return,
         };
         buf.version = self.content_version;
         self.cached_raster = Some(buf);
@@ -763,6 +782,24 @@ impl SceneManager {
                 LayerLayout::uniform(0.92, 0.0, 0.0, 12.0, CaptureScaleMode::Fit),
                 false,
             ),
+            SourcePreset::Window => {
+                let kind = SourceKind::Window {
+                    hwnd_id: 0,
+                    title: String::new(),
+                };
+                let lh = kind.default_layout(CanvasId::Horizontal);
+                let lv = kind.default_layout(CanvasId::Vertical);
+                ("Window", kind, lh, lv, false)
+            }
+            SourcePreset::Camera => {
+                let kind = SourceKind::Camera {
+                    device_id: String::new(),
+                    name: String::new(),
+                };
+                let lh = kind.default_layout(CanvasId::Horizontal);
+                let lv = kind.default_layout(CanvasId::Vertical);
+                ("Camera", kind, lh, lv, false)
+            }
             SourcePreset::Logo => (
                 "Logo",
                 SourceKind::Logo(LogoConfig::default()),
@@ -2207,11 +2244,40 @@ mod tests {
         let check_h = SourceKind::Checklist(ChecklistConfig::default()).default_layout(CanvasId::Horizontal);
         let title_h = SourceKind::Title(TitleConfig::default()).default_layout(CanvasId::Horizontal);
         let display_h = SourceKind::Display { display_index: 0 }.default_layout(CanvasId::Horizontal);
+        let cam_h = SourceKind::Camera {
+            device_id: "cam0".to_string(),
+            name: "Webcam".to_string(),
+        }
+        .default_layout(CanvasId::Horizontal);
+        let cam_v = SourceKind::Camera {
+            device_id: "cam0".to_string(),
+            name: "Webcam".to_string(),
+        }
+        .default_layout(CanvasId::Vertical);
+        let win_h = SourceKind::Window {
+            hwnd_id: 42,
+            title: "Code".to_string(),
+        }
+        .default_layout(CanvasId::Horizontal);
+        let win_v = SourceKind::Window {
+            hwnd_id: 42,
+            title: "Code".to_string(),
+        }
+        .default_layout(CanvasId::Vertical);
 
         assert!(logo_h.scale_x < 0.2, "Logo should reset compact, not fullscreen");
         assert!(chat_h.scale_x < 0.5, "Chat should reset compact, not fullscreen");
         assert!(check_h.scale_x < 0.5, "Checklist should reset compact, not fullscreen");
         assert!(title_h.scale_x < 0.6, "Title should reset as banner, not fullscreen");
         assert!((display_h.scale_x - 1.0).abs() < 1e-6);
+
+        assert!(cam_h.scale_x < 0.4, "Camera should be compact in corner");
+        assert!(cam_h.corner_radius >= 12.0, "Camera should have rounded corners");
+        assert!(cam_h.offset_x > 0.4 && cam_h.offset_y > 0.4, "Camera should sit in corner");
+        assert!(cam_v.scale_x < 0.5 && cam_v.corner_radius >= 12.0);
+
+        assert!(win_h.scale_x > 0.6 && win_h.scale_x <= 1.0, "Window should fit cleanly");
+        assert_eq!(win_h.mode, CaptureScaleMode::Fit);
+        assert!(win_v.scale_x > 0.7 && win_v.scale_x <= 1.0);
     }
 }
