@@ -134,7 +134,8 @@ fn main() {
         std::process::exit(code);
     }
     if flag(&args, "--gpui") {
-        ui_gpui_windows::run();
+        let force_mic = flag(&args, "--mic");
+        ui_gpui_windows::run_with_options(force_mic);
         logging::flush();
         return;
     }

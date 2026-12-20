@@ -38,6 +38,10 @@ objc2-foundation = "0.3"
 objc2-metal = { version = "0.3", features = ["objc2-io-surface"] }
 rustix = { version = "1", features = ["event", "fs"] }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+image = { version = "0.25", default-features = false }
+smallvec = "1"
+
 [workspace]
 members = ["crates/platform"]
 exclude = ["vendor"]

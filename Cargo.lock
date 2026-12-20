@@ -3950,6 +3950,7 @@ dependencies = [
  "gpui-kit",
  "gpui-pre",
  "gpui-pre-apple",
+ "image",
  "log",
  "midulive-platform",
  "objc2 0.6.5",
@@ -3967,6 +3968,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "smallvec",
  "tempfile",
  "webpki-roots",
 ]

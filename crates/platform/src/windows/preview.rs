@@ -231,6 +231,47 @@ impl PreviewFrameSlot {
         Ok(())
     }
 
+    /// Crea un renderizador offscreen BGRA (`DXGI_FORMAT_B8G8R8A8_UNORM`) asociado al
+    /// mismo `ID3D11Device` de este `PreviewFrameSlot` para lectura ligera en hilo dedicado.
+    pub fn create_offscreen_renderer(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Result<PreviewRenderer, String> {
+        PreviewRenderer::from_device_offscreen(
+            self.inner.device.clone(),
+            self.inner.context.clone(),
+            width,
+            height,
+        )
+    }
+
+    /// Dibuja el último frame NV12 en `renderer` (sujetando el `Mutex` únicamente durante
+    /// `draw_nv12`) y lee el resultado reducido BGRA fuera del `Mutex` para no bloquear
+    /// nunca el hilo de captura/grabación.
+    pub fn read_bgra(
+        &self,
+        renderer: &mut PreviewRenderer,
+    ) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+        let drew = {
+            let guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.has_frame {
+                false
+            } else if let Some(tex) = guard.texture.as_ref() {
+                renderer.draw_nv12(tex)?;
+                true
+            } else {
+                false
+            }
+        };
+        if !drew {
+            return Ok(None);
+        }
+        let (w, h) = renderer.size();
+        let bytes = renderer.readback_bgra_current()?;
+        Ok(Some((w, h, bytes)))
+    }
+
     #[allow(dead_code)] // Consumed by `windows::window` in Milestone 2.
     pub(crate) fn create_preview_renderer(
         &self,
@@ -277,6 +318,7 @@ pub struct PreviewRenderer {
     context: ID3D11DeviceContext,
     swapchain: Option<IDXGISwapChain1>,
     offscreen_tex: Option<ID3D11Texture2D>,
+    staging_tex: Option<ID3D11Texture2D>,
     rtv: Option<ID3D11RenderTargetView>,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
@@ -367,6 +409,7 @@ impl PreviewRenderer {
             context,
             swapchain: Some(swapchain),
             offscreen_tex: None,
+            staging_tex: None,
             rtv: Some(rtv),
             vs,
             ps,
@@ -381,10 +424,23 @@ impl PreviewRenderer {
     }
 
     /// Crea un renderizador offscreen BGRA (`DXGI_FORMAT_B8G8R8A8_UNORM`,
-    /// `D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE`) para pruebas deterministas.
+    /// `D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE`) para pruebas deterministas
+    /// y preview ligero en GPUI.
     pub fn new_offscreen(gpu: &GpuDevice, width: u32, height: u32) -> Result<Self, String> {
-        let device = gpu.device().clone();
-        let context = gpu.context().clone();
+        Self::from_device_offscreen(
+            gpu.device().clone(),
+            gpu.context().clone(),
+            width,
+            height,
+        )
+    }
+
+    pub(crate) fn from_device_offscreen(
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
         let width = width.max(1);
         let height = height.max(1);
 
@@ -396,6 +452,7 @@ impl PreviewRenderer {
             context,
             swapchain: None,
             offscreen_tex: Some(offscreen_tex),
+            staging_tex: None,
             rtv: Some(rtv),
             vs,
             ps,
@@ -465,6 +522,7 @@ impl PreviewRenderer {
             self.rtv = Some(rtv);
         }
 
+        self.staging_tex = None;
         self.width = width;
         self.height = height;
         Ok(())
@@ -582,7 +640,11 @@ impl PreviewRenderer {
         nv12_tex: &ID3D11Texture2D,
     ) -> Result<Vec<u8>, String> {
         self.draw_nv12(nv12_tex)?;
+        self.readback_bgra_current()
+    }
 
+    /// Lee el contenido actual del target BGRA mediante una textura staging reutilizable.
+    pub(crate) fn readback_bgra_current(&mut self) -> Result<Vec<u8>, String> {
         let src_tex: ID3D11Texture2D = if let Some(tex) = self.offscreen_tex.as_ref() {
             tex.clone()
         } else if let Some(sc) = self.swapchain.as_ref() {
@@ -595,38 +657,45 @@ impl PreviewRenderer {
             return Err("PreviewRenderer has neither offscreen texture nor swapchain".to_string());
         };
 
-        let staging_desc = D3D11_TEXTURE2D_DESC {
-            Width: self.width,
-            Height: self.height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            MiscFlags: 0,
-        };
-        let mut staging: Option<ID3D11Texture2D> = None;
-        // SAFETY: `self.device` es COM válido; `staging_desc` describe una textura staging BGRA.
-        unsafe {
-            self.device
-                .CreateTexture2D(&staging_desc, None, Some(&mut staging))
-                .map_err(|e| format!("CreateTexture2D(staging readback) failed: {e}"))?;
+        if self.staging_tex.is_none() {
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Width: self.width,
+                Height: self.height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut staging: Option<ID3D11Texture2D> = None;
+            // SAFETY: `self.device` es COM válido; `staging_desc` describe una textura staging BGRA.
+            unsafe {
+                self.device
+                    .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+                    .map_err(|e| format!("CreateTexture2D(staging readback) failed: {e}"))?;
+            }
+            self.staging_tex = Some(
+                staging.ok_or_else(|| "CreateTexture2D(staging readback) returned null".to_string())?,
+            );
         }
-        let staging =
-            staging.ok_or_else(|| "CreateTexture2D(staging readback) returned null".to_string())?;
+        let staging = self
+            .staging_tex
+            .as_ref()
+            .expect("staging_tex initialized immediately above");
 
         // SAFETY: `staging` y `src_tex` tienen el mismo formato (`B8G8R8A8_UNORM`) y tamaño.
         unsafe {
-            self.context.CopyResource(&staging, &src_tex);
+            self.context.CopyResource(staging, &src_tex);
         }
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: `staging` fue creado con `D3D11_USAGE_STAGING` y `D3D11_CPU_ACCESS_READ`.
         unsafe {
             self.context
-                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .map_err(|e| format!("ID3D11DeviceContext::Map(staging) failed: {e}"))?;
         }
 
@@ -655,7 +724,7 @@ impl PreviewRenderer {
 
         // SAFETY: Empareja siempre el `Map` exitoso con `Unmap`.
         unsafe {
-            self.context.Unmap(&staging, 0);
+            self.context.Unmap(staging, 0);
         }
         copy_res
     }
@@ -1088,6 +1157,18 @@ mod tests {
             assert!(slot_clone.has_frame());
             assert_eq!(slot_clone.frame_seq(), 1);
             assert_eq!(slot_clone.frame_size(), Some((32, 32)));
+            let mut offscreen = slot_clone
+                .create_offscreen_renderer(32, 32)
+                .expect("create_offscreen_renderer should succeed on worker thread");
+            let frame = slot_clone
+                .read_bgra(&mut offscreen)
+                .expect("read_bgra should succeed")
+                .expect("populated slot should produce BGRA frame");
+            assert_eq!((frame.0, frame.1), (32, 32));
+            assert_eq!(frame.2.len(), 32 * 32 * 4);
+            // White synthetic NV12 frame -> BGRA ~ [255, 255, 255, 255].
+            let center = (16 * 32 + 16) * 4;
+            assert_pixel_close(&frame.2[center..center + 4], [255, 255, 255, 255], 3, "slot read_bgra");
         });
         handle.join().expect("thread should inspect slot cleanly");
 
