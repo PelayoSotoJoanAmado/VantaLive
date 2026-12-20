@@ -40,11 +40,14 @@ const CLEAR_COLOR_RGBA: [f32; 4] = [13.0 / 255.0, 15.0 / 255.0, 20.0 / 255.0, 1.
 const PREVIEW_HLSL: &str = r#"
 Texture2D<float> y_tex : register(t0);
 Texture2D<float2> uv_tex : register(t1);
+Texture2D<float4> bgra_tex : register(t2);
 SamplerState lin_sampler : register(s0);
 
 cbuffer PreviewParams : register(b0) {
     uint full_range;
-    float3 _pad;
+    float inv_dst_w;
+    float inv_dst_h;
+    float _pad;
 };
 
 struct VsOut {
@@ -80,13 +83,25 @@ float4 ps_main(VsOut i) : SV_Target {
     float b = y + 1.8556 * u;
     return float4(saturate(float3(r, g, b)), 1.0);
 }
+
+// Filtro supersampleado 4-tap para reescalado BGRA nítido sin aliasing de texto/código.
+float4 ps_bgra(VsOut i) : SV_Target {
+    float2 d = float2(inv_dst_w, inv_dst_h) * 0.25;
+    float4 c = bgra_tex.Sample(lin_sampler, i.uv + float2(-d.x, -d.y))
+             + bgra_tex.Sample(lin_sampler, i.uv + float2( d.x, -d.y))
+             + bgra_tex.Sample(lin_sampler, i.uv + float2(-d.x,  d.y))
+             + bgra_tex.Sample(lin_sampler, i.uv + float2( d.x,  d.y));
+    return float4(saturate((c * 0.25).rgb), 1.0);
+}
 "#;
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
 struct PreviewCbData {
     full_range: u32,
-    _pad: [f32; 3],
+    inv_dst_w: f32,
+    inv_dst_h: f32,
+    _pad: f32,
 }
 
 struct PreviewSlotState {
@@ -386,14 +401,40 @@ impl PreviewFrameSlot {
         &self,
         renderer: &mut PreviewRenderer,
     ) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+        self.read_bgra_for_size(renderer, 0, 0)
+    }
+
+    /// Lee el último frame BGRA adaptado al tamaño físico del viewport (`target_w x target_h`).
+    ///
+    /// - Si `target_w == 0 || target_h == 0` o el tamaño pedido es `>=` al lienzo BGRA nativo,
+    ///   hace lectura directa 1:1 bit-exacta sin submuestra 4:2:0.
+    /// - Si el viewport físico es menor que el lienzo BGRA (ventana normal), aplica un filtro
+    ///   supersampleado 4-tap en GPU para entregar 1:1 píxeles físicos nítidos sin aliasing.
+    pub fn read_bgra_for_size(
+        &self,
+        renderer: &mut PreviewRenderer,
+        target_w: u32,
+        target_h: u32,
+    ) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
         let direct_dims = {
             let guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             if !guard.has_frame {
                 return Ok(None);
             }
             if let (Some(bgra_tex), Some((bw, bh))) = (guard.bgra_texture.as_ref(), guard.bgra_size) {
-                renderer.stage_bgra_texture(bgra_tex, bw, bh)?;
-                Some((bw, bh))
+                let downscale = target_w >= 2
+                    && target_h >= 2
+                    && (target_w < bw || target_h < bh);
+                if downscale {
+                    let rw = target_w.min(bw).max(2);
+                    let rh = target_h.min(bh).max(2);
+                    renderer.resize(rw, rh)?;
+                    renderer.draw_bgra(bgra_tex)?;
+                    None
+                } else {
+                    renderer.stage_bgra_texture(bgra_tex, bw, bh)?;
+                    Some((bw, bh))
+                }
             } else if let Some(nv12_tex) = guard.texture.as_ref() {
                 renderer.draw_nv12(nv12_tex)?;
                 None
@@ -463,10 +504,12 @@ pub struct PreviewRenderer {
     rtv: Option<ID3D11RenderTargetView>,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
+    ps_bgra: ID3D11PixelShader,
     rasterizer: ID3D11RasterizerState,
     sampler: ID3D11SamplerState,
     cb: ID3D11Buffer,
     cached_srvs: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, ID3D11ShaderResourceView)>,
+    cached_bgra_srv: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
     width: u32,
     height: u32,
     full_range: bool,
@@ -543,7 +586,7 @@ impl PreviewRenderer {
         }
 
         let rtv = create_swapchain_rtv(&device, &swapchain)?;
-        let (vs, ps, rasterizer, sampler, cb) = create_pipeline_objects(&device)?;
+        let (vs, ps, ps_bgra, rasterizer, sampler, cb) = create_pipeline_objects(&device)?;
 
         Ok(Self {
             device,
@@ -555,10 +598,12 @@ impl PreviewRenderer {
             rtv: Some(rtv),
             vs,
             ps,
+            ps_bgra,
             rasterizer,
             sampler,
             cb,
             cached_srvs: None,
+            cached_bgra_srv: None,
             width,
             height,
             full_range: false,
@@ -587,7 +632,7 @@ impl PreviewRenderer {
         let height = height.max(1);
 
         let (offscreen_tex, rtv) = create_offscreen_target(&device, width, height)?;
-        let (vs, ps, rasterizer, sampler, cb) = create_pipeline_objects(&device)?;
+        let (vs, ps, ps_bgra, rasterizer, sampler, cb) = create_pipeline_objects(&device)?;
 
         Ok(Self {
             device,
@@ -599,10 +644,12 @@ impl PreviewRenderer {
             rtv: Some(rtv),
             vs,
             ps,
+            ps_bgra,
             rasterizer,
             sampler,
             cb,
             cached_srvs: None,
+            cached_bgra_srv: None,
             width,
             height,
             full_range: false,
@@ -615,9 +662,16 @@ impl PreviewRenderer {
 
     pub fn set_full_range(&mut self, full_range: bool) -> Result<(), String> {
         self.full_range = full_range;
+        self.update_cb();
+        Ok(())
+    }
+
+    fn update_cb(&self) {
         let data = PreviewCbData {
-            full_range: u32::from(full_range),
-            _pad: [0.0; 3],
+            full_range: u32::from(self.full_range),
+            inv_dst_w: 1.0 / (self.width.max(1) as f32),
+            inv_dst_h: 1.0 / (self.height.max(1) as f32),
+            _pad: 0.0,
         };
         // SAFETY: `self.cb` es un constant buffer de 16 bytes válido y `data` tiene
         // exactamente `size_of::<PreviewCbData>() == 16` bytes legibles durante la llamada.
@@ -631,7 +685,6 @@ impl PreviewRenderer {
                 0,
             );
         }
-        Ok(())
     }
 
     /// Redimensiona el backbuffer del swapchain (soltando `rtv` y desvinculando OM targets)
@@ -669,6 +722,91 @@ impl PreviewRenderer {
         self.staging_size = None;
         self.width = width;
         self.height = height;
+        self.update_cb();
+        Ok(())
+    }
+
+    /// Dibuja en GPU una textura `DXGI_FORMAT_B8G8R8A8_UNORM` con filtrado supersampleado 4-tap
+    /// preservando relación de aspecto en el target actual (nítido al reducir 1080p a ventana).
+    pub fn draw_bgra(&mut self, bgra_tex: &ID3D11Texture2D) -> Result<(), String> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: `bgra_tex` es un objeto `ID3D11Texture2D` válido y `desc` es escribible.
+        unsafe {
+            bgra_tex.GetDesc(&mut desc);
+        }
+        if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.Width == 0 || desc.Height == 0 {
+            return Err(format!(
+                "PreviewRenderer::draw_bgra invalid texture {:?} ({}x{})",
+                desc.Format, desc.Width, desc.Height
+            ));
+        }
+
+        let cache_hit = self
+            .cached_bgra_srv
+            .as_ref()
+            .is_some_and(|(cached_tex, _)| cached_tex == bgra_tex);
+        if !cache_hit {
+            let mut srv: Option<ID3D11ShaderResourceView> = None;
+            // SAFETY: `bgra_tex` es `B8G8R8A8_UNORM` con `D3D11_BIND_SHADER_RESOURCE`.
+            unsafe {
+                self.device
+                    .CreateShaderResourceView(bgra_tex, None, Some(&mut srv))
+                    .map_err(|e| format!("CreateShaderResourceView(BGRA) failed: {e}"))?;
+            }
+            let srv = srv.ok_or_else(|| "CreateShaderResourceView(BGRA) returned null".to_string())?;
+            self.cached_bgra_srv = Some((bgra_tex.clone(), srv));
+        }
+        let (_, bgra_srv) = self
+            .cached_bgra_srv
+            .as_ref()
+            .expect("cached_bgra_srv initialized immediately above");
+
+        let rtv = self
+            .rtv
+            .as_ref()
+            .ok_or_else(|| "PreviewRenderer has no active render target view".to_string())?;
+
+        let src_w = desc.Width as f32;
+        let src_h = desc.Height as f32;
+        let dst_w = self.width as f32;
+        let dst_h = self.height as f32;
+        let scale = (dst_w / src_w).min(dst_h / src_h);
+        let vp_w = (src_w * scale).max(1.0);
+        let vp_h = (src_h * scale).max(1.0);
+        let vp_x = ((dst_w - vp_w) * 0.5).max(0.0);
+        let vp_y = ((dst_h - vp_h) * 0.5).max(0.0);
+        let viewport = D3D11_VIEWPORT {
+            TopLeftX: vp_x,
+            TopLeftY: vp_y,
+            Width: vp_w,
+            Height: vp_h,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+
+        self.update_cb();
+        let rtvs = [Some(rtv.clone())];
+        let srvs = [None, None, Some(bgra_srv.clone())];
+        let cbs = [Some(self.cb.clone())];
+        let samplers = [Some(self.sampler.clone())];
+
+        // SAFETY: Todos los objetos D3D11 pertenecen a `self.device` y son válidos durante la secuencia.
+        unsafe {
+            self.context.ClearRenderTargetView(rtv, &CLEAR_COLOR_RGBA);
+            self.context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            self.context.IASetInputLayout(None);
+            self.context.RSSetState(&self.rasterizer);
+            self.context.RSSetViewports(Some(&[viewport]));
+            self.context.OMSetRenderTargets(Some(&rtvs), None);
+            self.context.VSSetShader(&self.vs, None);
+            self.context.PSSetShader(&self.ps_bgra, None);
+            self.context.PSSetConstantBuffers(0, Some(&cbs));
+            self.context.PSSetSamplers(0, Some(&samplers));
+            self.context.PSSetShaderResources(0, Some(&srvs));
+            self.context.Draw(3, 0);
+            self.context.PSSetShaderResources(0, Some(&[None, None, None]));
+            self.context.OMSetRenderTargets(None, None);
+        }
         Ok(())
     }
 
@@ -1044,6 +1182,7 @@ fn create_pipeline_objects(
     (
         ID3D11VertexShader,
         ID3D11PixelShader,
+        ID3D11PixelShader,
         ID3D11RasterizerState,
         ID3D11SamplerState,
         ID3D11Buffer,
@@ -1056,6 +1195,10 @@ fn create_pipeline_objects(
     )?;
     let ps_blob = compile_hlsl(
         PCSTR(c"ps_main".as_ptr().cast::<u8>()),
+        PCSTR(c"ps_5_0".as_ptr().cast::<u8>()),
+    )?;
+    let ps_bgra_blob = compile_hlsl(
+        PCSTR(c"ps_bgra".as_ptr().cast::<u8>()),
         PCSTR(c"ps_5_0".as_ptr().cast::<u8>()),
     )?;
 
@@ -1090,6 +1233,22 @@ fn create_pipeline_objects(
             .map_err(|e| format!("CreatePixelShader failed: {e}"))?;
     }
     let ps = ps.ok_or_else(|| "CreatePixelShader returned null".to_string())?;
+
+    // SAFETY: `ps_bgra_blob` es bytecode DXBC válido compilado por `D3DCompile`.
+    let ps_bgra_bytes = unsafe {
+        std::slice::from_raw_parts(
+            ps_bgra_blob.GetBufferPointer().cast::<u8>(),
+            ps_bgra_blob.GetBufferSize(),
+        )
+    };
+    let mut ps_bgra: Option<ID3D11PixelShader> = None;
+    // SAFETY: `device` es COM válido y `ps_bgra_bytes` es el bytecode compilado de `ps_bgra`.
+    unsafe {
+        device
+            .CreatePixelShader(ps_bgra_bytes, None, Some(&mut ps_bgra))
+            .map_err(|e| format!("CreatePixelShader(ps_bgra) failed: {e}"))?;
+    }
+    let ps_bgra = ps_bgra.ok_or_else(|| "CreatePixelShader(ps_bgra) returned null".to_string())?;
 
     let rast_desc = D3D11_RASTERIZER_DESC {
         FillMode: D3D11_FILL_SOLID,
@@ -1135,7 +1294,9 @@ fn create_pipeline_objects(
 
     let init_cb = PreviewCbData {
         full_range: 0,
-        _pad: [0.0; 3],
+        inv_dst_w: 1.0 / 1920.0,
+        inv_dst_h: 1.0 / 1080.0,
+        _pad: 0.0,
     };
     let cb_desc = D3D11_BUFFER_DESC {
         ByteWidth: std::mem::size_of::<PreviewCbData>() as u32,
@@ -1159,7 +1320,7 @@ fn create_pipeline_objects(
     }
     let cb = cb.ok_or_else(|| "CreateBuffer(preview cb) returned null".to_string())?;
 
-    Ok((vs, ps, rasterizer, sampler, cb))
+    Ok((vs, ps, ps_bgra, rasterizer, sampler, cb))
 }
 
 #[cfg(test)]

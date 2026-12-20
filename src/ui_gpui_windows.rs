@@ -25,7 +25,9 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use ::platform::windows::aac::{AUDIO_SAMPLE_RATE, WindowsAacEncoder};
 use ::platform::windows::audio_capture::WasapiCapture;
-use ::platform::windows::capture::{CaptureScaleMode, CaptureTransform, DesktopCapture};
+use ::platform::windows::capture::{
+    CaptureRect, CaptureScaleMode, CaptureTransform, DesktopCapture, compute_dst_rect,
+};
 use ::platform::windows::devices::{
     AudioDeviceInfo, AudioFlow, DisplayInfo, enumerate_audio_devices, enumerate_displays,
     free_space_bytes,
@@ -36,7 +38,9 @@ use ::platform::windows::mixer::{self, MixerConfig, MixerPeaks, WindowsAudioMixe
 use ::platform::windows::preview::PreviewFrameSlot;
 use smallvec::smallvec;
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -434,6 +438,7 @@ pub struct GpuiRecorderState {
     pub selected_system_device_id: Option<String>,
     pub selected_mic_device_id: Option<String>,
     pub quality: QualityPreset,
+    pub active_desktop_size: (u32, u32),
     pub capture_transform: CaptureTransform,
     pub phase: RecordingPhase,
     pub system_audio_enabled: bool,
@@ -467,6 +472,12 @@ impl GpuiRecorderState {
             .or_else(|| displays.iter().position(|d| d.attached_to_desktop))
             .unwrap_or(0);
 
+        let initial_desktop_size = displays
+            .get(selected_display)
+            .filter(|d| d.width > 0 && d.height > 0)
+            .map(|d| (d.width, d.height))
+            .unwrap_or((1920, 1080));
+
         Self {
             gpu_name,
             displays,
@@ -476,6 +487,7 @@ impl GpuiRecorderState {
             selected_system_device_id: None,
             selected_mic_device_id: None,
             quality: QualityPreset::P1080_60,
+            active_desktop_size: initial_desktop_size,
             capture_transform: CaptureTransform::default(),
             phase: RecordingPhase::Idle,
             system_audio_enabled,
@@ -574,6 +586,14 @@ impl GpuiRecorderState {
             return None;
         }
         self.selected_display = (self.selected_display + 1) % self.displays.len();
+        if let Some(d) = self.displays.get(self.selected_display)
+            && d.width > 0
+            && d.height > 0
+        {
+            self.active_desktop_size = (d.width, d.height);
+        }
+        // Auto-encuadre limpio al cambiar de monitor.
+        self.capture_transform = CaptureTransform::default();
         self.last_error = None;
         Some(self.selected_display_index())
     }
@@ -914,9 +934,20 @@ struct EngineRuntime {
     cmd_tx: Sender<EngineCommand>,
     snapshot: Arc<Mutex<EngineSnapshot>>,
     preview_frame: Arc<Mutex<Option<PreviewBgraFrame>>>,
+    preview_target_size: Arc<AtomicU64>,
     preview_stop: Arc<AtomicBool>,
     engine_thread: Option<std::thread::JoinHandle<()>>,
     preview_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[inline]
+fn pack_preview_size(width: u32, height: u32) -> u64 {
+    (u64::from(width) << 32) | u64::from(height)
+}
+
+#[inline]
+fn unpack_preview_size(packed: u64) -> (u32, u32) {
+    ((packed >> 32) as u32, packed as u32)
 }
 
 impl EngineRuntime {
@@ -980,14 +1011,24 @@ impl EngineRuntime {
         };
 
         let preview_frame: Arc<Mutex<Option<PreviewBgraFrame>>> = Arc::new(Mutex::new(None));
+        let preview_target_size = Arc::new(AtomicU64::new(pack_preview_size(
+            PREVIEW_WIDTH,
+            PREVIEW_HEIGHT,
+        )));
         let preview_stop = Arc::new(AtomicBool::new(false));
         let preview_frame_worker = Arc::clone(&preview_frame);
+        let preview_target_worker = Arc::clone(&preview_target_size);
         let preview_stop_worker = Arc::clone(&preview_stop);
 
         let preview_thread = std::thread::Builder::new()
             .name("midulive-gpui-preview".to_string())
             .spawn(move || {
-                preview_readback_loop(preview_slot, preview_frame_worker, preview_stop_worker);
+                preview_readback_loop(
+                    preview_slot,
+                    preview_frame_worker,
+                    preview_target_worker,
+                    preview_stop_worker,
+                );
             })
             .ok();
 
@@ -996,6 +1037,7 @@ impl EngineRuntime {
                 cmd_tx,
                 snapshot,
                 preview_frame,
+                preview_target_size,
                 preview_stop,
                 engine_thread: Some(engine_thread),
                 preview_thread,
@@ -1025,6 +1067,7 @@ impl Drop for EngineRuntime {
 fn preview_readback_loop(
     preview: PreviewFrameSlot,
     out_frame: Arc<Mutex<Option<PreviewBgraFrame>>>,
+    target_size: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
 ) {
     let mut renderer = match preview.create_offscreen_renderer(PREVIEW_WIDTH, PREVIEW_HEIGHT) {
@@ -1036,15 +1079,21 @@ fn preview_readback_loop(
     };
 
     let mut last_seq = 0u64;
+    let mut last_target = 0u64;
+    let mut emitted_seq = 0u64;
     while !stop.load(Ordering::Acquire) {
         let seq = preview.frame_seq();
-        if seq != 0 && seq != last_seq {
-            match preview.read_bgra(&mut renderer) {
+        let packed_target = target_size.load(Ordering::Relaxed);
+        if seq != 0 && (seq != last_seq || packed_target != last_target) {
+            let (tw, th) = unpack_preview_size(packed_target);
+            match preview.read_bgra_for_size(&mut renderer, tw, th) {
                 Ok(Some((width, height, bytes))) => {
                     last_seq = seq;
+                    last_target = packed_target;
+                    emitted_seq = emitted_seq.wrapping_add(1).max(1);
                     let mut guard = out_frame.lock().unwrap_or_else(|e| e.into_inner());
                     *guard = Some(PreviewBgraFrame {
-                        seq,
+                        seq: emitted_seq,
                         width,
                         height,
                         bytes,
@@ -1052,7 +1101,7 @@ fn preview_readback_loop(
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    log::debug!("GPUI preview read_bgra failed: {err}");
+                    log::debug!("GPUI preview read_bgra_for_size failed: {err}");
                 }
             }
         }
@@ -1140,6 +1189,9 @@ fn gpui_engine_loop(
         state.quality,
         state.capture_transform,
     );
+    if let Some(cap) = desktop.as_ref() {
+        state.active_desktop_size = cap.desktop_size();
+    }
     publish_snapshot(&snapshot, &state);
     if init_tx.send(Ok((state.clone(), preview.clone()))).is_err() {
         return;
@@ -1165,6 +1217,8 @@ fn gpui_engine_loop(
                         && let Some(pos) = state.displays.iter().position(|d| d.index == output_idx)
                     {
                         state.selected_display = pos;
+                        // Auto-encuadre limpio al cambiar a otro monitor.
+                        state.capture_transform = CaptureTransform::default();
                         state.last_error = None;
                         preview.clear();
                         drop(desktop.take());
@@ -1175,7 +1229,15 @@ fn gpui_engine_loop(
                             state.quality,
                             state.capture_transform,
                         );
-                        if desktop.is_none() {
+                        if let Some(cap) = desktop.as_ref() {
+                            state.active_desktop_size = cap.desktop_size();
+                        } else {
+                            if let Some(d) = state.displays.get(pos)
+                                && d.width > 0
+                                && d.height > 0
+                            {
+                                state.active_desktop_size = (d.width, d.height);
+                            }
                             next_capture_retry = Instant::now() + CAPTURE_RECOVERY_BACKOFF;
                         }
                         cmd_dirty = true;
@@ -1335,6 +1397,11 @@ fn gpui_engine_loop(
             let timeout_ms = if active.is_some() { 4 } else { 8 };
             match cap.capture_nv12(timeout_ms) {
                 Ok(_) => {
+                    let cur_size = cap.desktop_size();
+                    if cur_size != state.active_desktop_size {
+                        state.active_desktop_size = cur_size;
+                        cmd_dirty = true;
+                    }
                     if let Err(err) = cap.copy_preview_to(&preview) {
                         log::warn!("GPUI copy_preview_to failed: {err}");
                     }
@@ -1782,24 +1849,179 @@ fn open_folder_in_explorer(path: &str) {
     }
 }
 
+const HANDLE_SIZE: f32 = 10.;
+const HANDLE_HIT_RADIUS: f32 = 14.;
+const CENTER_SNAP_PX: f32 = 14.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResizeCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceDragKind {
+    Move,
+    Resize(ResizeCorner),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SourceDrag {
+    kind: SourceDragKind,
+    start_mouse: (f32, f32),
+    start_transform: CaptureTransform,
+    base_size: (f32, f32),
+    anchor: (f32, f32),
+}
+
+/// Calcula el sub-rectángulo centrado con relación `aspect_w : aspect_h` dentro de `bounds`
+/// (equivalente exacto a `ObjectFit::Contain`).
+fn fit_aspect_rect(bounds: Bounds<Pixels>, aspect_w: f32, aspect_h: f32) -> Bounds<Pixels> {
+    let bw = f32::from(bounds.size.width).max(1.0);
+    let bh = f32::from(bounds.size.height).max(1.0);
+    let aw = aspect_w.max(1.0);
+    let ah = aspect_h.max(1.0);
+    let scale = (bw / aw).min(bh / ah);
+    let rw = aw * scale;
+    let rh = ah * scale;
+    Bounds {
+        origin: point(
+            bounds.origin.x + px((bw - rw) * 0.5),
+            bounds.origin.y + px((bh - rh) * 0.5),
+        ),
+        size: size(px(rw), px(rh)),
+    }
+}
+
+fn corner_points(rect: CaptureRect) -> [(ResizeCorner, (f32, f32)); 4] {
+    [
+        (ResizeCorner::TopLeft, (rect.left as f32, rect.top as f32)),
+        (ResizeCorner::TopRight, (rect.right as f32, rect.top as f32)),
+        (ResizeCorner::BottomLeft, (rect.left as f32, rect.bottom as f32)),
+        (ResizeCorner::BottomRight, (rect.right as f32, rect.bottom as f32)),
+    ]
+}
+
+fn hit_test_corner(pos: (f32, f32), rect: CaptureRect, radius: f32) -> Option<ResizeCorner> {
+    let r2 = radius * radius;
+    for (corner, (cx, cy)) in corner_points(rect) {
+        let dx = pos.0 - cx;
+        let dy = pos.1 - cy;
+        if dx * dx + dy * dy <= r2 {
+            return Some(corner);
+        }
+    }
+    None
+}
+
+fn point_in_capture_rect(pos: (f32, f32), rect: CaptureRect) -> bool {
+    pos.0 >= rect.left as f32
+        && pos.0 <= rect.right as f32
+        && pos.1 >= rect.top as f32
+        && pos.1 <= rect.bottom as f32
+}
+
+fn opposite_corner_anchor(corner: ResizeCorner, rect: CaptureRect) -> (f32, f32) {
+    match corner {
+        ResizeCorner::TopLeft => (rect.right as f32, rect.bottom as f32),
+        ResizeCorner::TopRight => (rect.left as f32, rect.bottom as f32),
+        ResizeCorner::BottomLeft => (rect.right as f32, rect.top as f32),
+        ResizeCorner::BottomRight => (rect.left as f32, rect.top as f32),
+    }
+}
+
+/// Desplaza la fuente sobre el lienzo con imán suave al centro (estilo OBS / Midulive).
+fn compute_drag_move(
+    start: CaptureTransform,
+    delta: (f32, f32),
+    canvas: (f32, f32),
+    snap_px: f32,
+) -> CaptureTransform {
+    let half_w = (canvas.0 * 0.5).max(1.0);
+    let half_h = (canvas.1 * 0.5).max(1.0);
+    let mut ox = start.offset_x + delta.0 / half_w;
+    let mut oy = start.offset_y + delta.1 / half_h;
+    if (ox * half_w).abs() <= snap_px {
+        ox = 0.0;
+    }
+    if (oy * half_h).abs() <= snap_px {
+        oy = 0.0;
+    }
+    CaptureTransform {
+        mode: CaptureScaleMode::Fit,
+        scale: start.scale,
+        offset_x: ox,
+        offset_y: oy,
+    }
+    .sanitized()
+}
+
+/// Redimensiona la fuente desde una de las 4 esquinas manteniendo proporción exacta y
+/// dejando anclada la esquina opuesta (estilo OBS / Midulive).
+fn compute_drag_resize(
+    corner: ResizeCorner,
+    mouse: (f32, f32),
+    anchor: (f32, f32),
+    base_size: (f32, f32),
+    canvas: (f32, f32),
+) -> CaptureTransform {
+    let (dx_dir, dy_dir) = match corner {
+        ResizeCorner::TopLeft => (-1.0_f32, -1.0_f32),
+        ResizeCorner::TopRight => (1.0_f32, -1.0_f32),
+        ResizeCorner::BottomLeft => (-1.0_f32, 1.0_f32),
+        ResizeCorner::BottomRight => (1.0_f32, 1.0_f32),
+    };
+    let bw = base_size.0.max(1.0);
+    let bh = base_size.1.max(1.0);
+    let span_w = (mouse.0 - anchor.0) * dx_dir;
+    let span_h = (mouse.1 - anchor.1) * dy_dir;
+    let scale = (span_w / bw)
+        .max(span_h / bh)
+        .clamp(CaptureTransform::MIN_SCALE, CaptureTransform::MAX_SCALE);
+
+    let new_w = bw * scale;
+    let new_h = bh * scale;
+    let center_x = anchor.0 + dx_dir * new_w * 0.5;
+    let center_y = anchor.1 + dy_dir * new_h * 0.5;
+    let half_w = (canvas.0 * 0.5).max(1.0);
+    let half_h = (canvas.1 * 0.5).max(1.0);
+
+    CaptureTransform {
+        mode: CaptureScaleMode::Fit,
+        scale,
+        offset_x: (center_x - half_w) / half_w,
+        offset_y: (center_y - half_h) / half_h,
+    }
+    .sanitized()
+}
+
 struct MiduliveWindowsShell {
     state: GpuiRecorderState,
     engine: Option<EngineRuntime>,
     last_revision: u64,
     last_preview_seq: u64,
     preview_image: Option<Arc<RenderImage>>,
+    preview_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    source_selected: bool,
+    source_drag: Option<SourceDrag>,
     mic_slider: Entity<SliderState>,
     system_slider: Entity<SliderState>,
-    scale_slider: Entity<SliderState>,
-    offset_x_slider: Entity<SliderState>,
-    offset_y_slider: Entity<SliderState>,
     meter_db: [f32; 6],
     meter_held: [f32; 6],
     last_meter_tick: Instant,
     canvas_mode: CanvasPreviewMode,
     show_settings: bool,
+    closing: bool,
     _subs: Vec<Subscription>,
-    _poll_task: Task<()>,
+    poll_task: Option<Task<()>>,
+}
+
+impl Drop for MiduliveWindowsShell {
+    fn drop(&mut self) {
+        self.begin_shutdown();
+    }
 }
 
 impl MiduliveWindowsShell {
@@ -1858,26 +2080,13 @@ impl MiduliveWindowsShell {
                 .step(0.01)
                 .default_value(state.system_gain)
         });
-        let scale_slider = cx.new(|_| {
-            SliderState::new()
-                .min(CaptureTransform::MIN_SCALE)
-                .max(CaptureTransform::MAX_SCALE)
-                .step(0.01)
-                .default_value(state.capture_transform.scale)
-        });
-        let offset_x_slider = cx.new(|_| {
-            SliderState::new()
-                .min(CaptureTransform::MIN_OFFSET)
-                .max(CaptureTransform::MAX_OFFSET)
-                .step(0.01)
-                .default_value(state.capture_transform.offset_x)
-        });
-        let offset_y_slider = cx.new(|_| {
-            SliderState::new()
-                .min(CaptureTransform::MIN_OFFSET)
-                .max(CaptureTransform::MAX_OFFSET)
-                .step(0.01)
-                .default_value(state.capture_transform.offset_y)
+
+        // Cancela el timer de polling y apaga el motor ANTES de destruir el HWND Win32,
+        // eliminando el spam de `ERROR_INVALID_WINDOW_HANDLE (0x80070578)` al cerrar.
+        let shell = cx.weak_entity();
+        window.on_window_should_close(cx, move |_window, cx| {
+            let _ = shell.update(cx, |this, _cx| this.begin_shutdown());
+            true
         });
 
         let subs = vec![
@@ -1893,33 +2102,15 @@ impl MiduliveWindowsShell {
                 };
                 this.set_system_gain(gain, cx);
             }),
-            cx.subscribe(&scale_slider, |this: &mut Self, _, ev: &SliderEvent, cx| {
-                let scale = match ev {
-                    SliderEvent::Change(v) | SliderEvent::Release(v) => v.start(),
-                };
-                this.set_capture_scale(scale, cx);
-            }),
-            cx.subscribe(&offset_x_slider, |this: &mut Self, _, ev: &SliderEvent, cx| {
-                let offset_x = match ev {
-                    SliderEvent::Change(v) | SliderEvent::Release(v) => v.start(),
-                };
-                this.set_capture_offset_x(offset_x, cx);
-            }),
-            cx.subscribe(&offset_y_slider, |this: &mut Self, _, ev: &SliderEvent, cx| {
-                let offset_y = match ev {
-                    SliderEvent::Change(v) | SliderEvent::Release(v) => v.start(),
-                };
-                this.set_capture_offset_y(offset_y, cx);
-            }),
         ];
 
         let poll_task = cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(UI_POLL_INTERVAL).await;
-                let res = this.update_in(cx, |shell, window, cx| {
-                    shell.poll_engine(window, cx);
-                });
-                if res.is_err() {
+                let keep_going = this
+                    .update_in(cx, |shell, window, cx| shell.poll_engine(window, cx))
+                    .unwrap_or(false);
+                if !keep_going {
                     break;
                 }
             }
@@ -1931,24 +2122,35 @@ impl MiduliveWindowsShell {
             last_revision: 0,
             last_preview_seq: 0,
             preview_image: None,
+            preview_bounds: Rc::new(Cell::new(None)),
+            source_selected: false,
+            source_drag: None,
             mic_slider,
             system_slider,
-            scale_slider,
-            offset_x_slider,
-            offset_y_slider,
             meter_db: [FLOOR_DB; 6],
             meter_held: [FLOOR_DB; 6],
             last_meter_tick: Instant::now(),
             canvas_mode: CanvasPreviewMode::Horizontal,
             show_settings: false,
+            closing: false,
             _subs: subs,
-            _poll_task: poll_task,
+            poll_task: Some(poll_task),
         }
     }
 
-    fn poll_engine(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn begin_shutdown(&mut self) {
+        self.closing = true;
+        self.source_drag = None;
+        drop(self.poll_task.take());
+        drop(self.engine.take());
+    }
+
+    fn poll_engine(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.closing {
+            return false;
+        }
         let Some(engine) = self.engine.as_ref() else {
-            return;
+            return false;
         };
 
         let mut changed = false;
@@ -2002,6 +2204,7 @@ impl MiduliveWindowsShell {
         if changed {
             cx.notify();
         }
+        true
     }
 
     fn send_cmd(&self, cmd: EngineCommand) {
@@ -2054,40 +2257,127 @@ impl MiduliveWindowsShell {
         cx.notify();
     }
 
-    fn set_capture_scale_mode(&mut self, mode: CaptureScaleMode, cx: &mut Context<Self>) {
-        if self.state.capture_transform.mode != mode {
-            self.state.set_capture_scale_mode(mode);
-            self.send_cmd(EngineCommand::SetCaptureTransform(self.state.capture_transform));
+    fn reset_capture_transform(&mut self, cx: &mut Context<Self>) {
+        self.state.reset_capture_transform();
+        self.source_drag = None;
+        self.send_cmd(EngineCommand::SetCaptureTransform(self.state.capture_transform));
+        cx.notify();
+    }
+
+    fn canvas_size_f32(&self) -> (f32, f32) {
+        (
+            self.state.quality.width() as f32,
+            self.state.quality.height() as f32,
+        )
+    }
+
+    fn current_source_rect(&self) -> CaptureRect {
+        let (src_w, src_h) = self.state.active_desktop_size;
+        compute_dst_rect(
+            src_w,
+            src_h,
+            self.state.quality.width(),
+            self.state.quality.height(),
+            self.state.capture_transform,
+        )
+    }
+
+    fn window_pos_to_canvas(&self, pos: Point<Pixels>) -> Option<((f32, f32), f32)> {
+        let stage_bounds = self.preview_bounds.get()?;
+        let (cw, ch) = self.canvas_size_f32();
+        let canvas_rect = fit_aspect_rect(stage_bounds, cw, ch);
+        let rw = f32::from(canvas_rect.size.width);
+        let rh = f32::from(canvas_rect.size.height);
+        if rw <= 1.0 || rh <= 1.0 {
+            return None;
+        }
+        let scale = cw / rw;
+        let x = f32::from(pos.x - canvas_rect.origin.x) * scale;
+        let y = f32::from(pos.y - canvas_rect.origin.y) * scale;
+        Some(((x, y), scale))
+    }
+
+    fn preview_mouse_down(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        let Some((pos, scale)) = self.window_pos_to_canvas(ev.position) else {
+            return;
+        };
+        if ev.click_count >= 2 {
+            self.source_selected = true;
+            self.reset_capture_transform(cx);
+            return;
+        }
+
+        let rect = self.current_source_rect();
+        if self.source_selected
+            && let Some(corner) = hit_test_corner(pos, rect, HANDLE_HIT_RADIUS * scale)
+        {
+            let (src_w, src_h) = self.state.active_desktop_size;
+            let base_rect = compute_dst_rect(
+                src_w,
+                src_h,
+                self.state.quality.width(),
+                self.state.quality.height(),
+                CaptureTransform::default(),
+            );
+            self.source_drag = Some(SourceDrag {
+                kind: SourceDragKind::Resize(corner),
+                start_mouse: pos,
+                start_transform: self.state.capture_transform,
+                base_size: (base_rect.width() as f32, base_rect.height() as f32),
+                anchor: opposite_corner_anchor(corner, rect),
+            });
+            cx.notify();
+            return;
+        }
+
+        if point_in_capture_rect(pos, rect) {
+            self.source_selected = true;
+            self.source_drag = Some(SourceDrag {
+                kind: SourceDragKind::Move,
+                start_mouse: pos,
+                start_transform: self.state.capture_transform,
+                base_size: (rect.width() as f32, rect.height() as f32),
+                anchor: (0.0, 0.0),
+            });
+            cx.notify();
+        } else if self.source_selected {
+            self.source_selected = false;
+            self.source_drag = None;
             cx.notify();
         }
     }
 
-    fn set_capture_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
-        self.state.set_capture_scale(scale);
-        self.send_cmd(EngineCommand::SetCaptureTransform(self.state.capture_transform));
-        cx.notify();
+    fn preview_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if ev.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let Some(drag) = self.source_drag else {
+            return;
+        };
+        let Some((pos, scale)) = self.window_pos_to_canvas(ev.position) else {
+            return;
+        };
+        let canvas = self.canvas_size_f32();
+        let next = match drag.kind {
+            SourceDragKind::Move => compute_drag_move(
+                drag.start_transform,
+                (pos.0 - drag.start_mouse.0, pos.1 - drag.start_mouse.1),
+                canvas,
+                CENTER_SNAP_PX * scale,
+            ),
+            SourceDragKind::Resize(corner) => {
+                compute_drag_resize(corner, pos, drag.anchor, drag.base_size, canvas)
+            }
+        };
+        if self.state.capture_transform != next {
+            self.state.capture_transform = next;
+            self.send_cmd(EngineCommand::SetCaptureTransform(next));
+            cx.notify();
+        }
     }
 
-    fn set_capture_offset_x(&mut self, offset_x: f32, cx: &mut Context<Self>) {
-        self.state.set_capture_offset_x(offset_x);
-        self.send_cmd(EngineCommand::SetCaptureTransform(self.state.capture_transform));
-        cx.notify();
-    }
-
-    fn set_capture_offset_y(&mut self, offset_y: f32, cx: &mut Context<Self>) {
-        self.state.set_capture_offset_y(offset_y);
-        self.send_cmd(EngineCommand::SetCaptureTransform(self.state.capture_transform));
-        cx.notify();
-    }
-
-    fn reset_capture_transform(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.state.reset_capture_transform();
-        let t = self.state.capture_transform;
-        self.scale_slider.update(cx, |s, cx| s.set_value(t.scale, window, cx));
-        self.offset_x_slider.update(cx, |s, cx| s.set_value(t.offset_x, window, cx));
-        self.offset_y_slider.update(cx, |s, cx| s.set_value(t.offset_y, window, cx));
-        self.send_cmd(EngineCommand::SetCaptureTransform(t));
-        cx.notify();
+    fn preview_mouse_up(&mut self) {
+        self.source_drag = None;
     }
 
     fn toggle_voice_processing(&mut self, cx: &mut Context<Self>) {
@@ -2429,6 +2719,101 @@ impl Render for MiduliveWindowsShell {
 
         let preview_content = if let Some(preview_img) = self.preview_image.as_ref() {
             let img_el = img(preview_img.clone()).size_full().object_fit(ObjectFit::Contain);
+            let bounds_cell = self.preview_bounds.clone();
+            let target_size_atomic = self
+                .engine
+                .as_ref()
+                .map(|e| Arc::clone(&e.preview_target_size));
+            let (canvas_w, canvas_h) = self.canvas_size_f32();
+            let source_selected = self.source_selected;
+            let source_rect = self.current_source_rect();
+            let accent = palette::accent();
+
+            let interactive_canvas = div()
+                .id("preview-interactive-canvas")
+                .relative()
+                .size_full()
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &MouseDownEvent, _, cx| this.preview_mouse_down(ev, cx)),
+                )
+                .on_mouse_move(
+                    cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.preview_mouse_move(ev, cx)),
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseUpEvent, _, _| this.preview_mouse_up()),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseUpEvent, _, _| this.preview_mouse_up()),
+                )
+                .child(img_el)
+                .child(
+                    canvas(
+                        move |bounds, window, _| {
+                            bounds_cell.set(Some(bounds));
+                            let canvas_rect = fit_aspect_rect(bounds, canvas_w, canvas_h);
+                            if let Some(target_atomic) = target_size_atomic.as_ref() {
+                                let sf = window.scale_factor();
+                                let pw = ((f32::from(canvas_rect.size.width) * sf).round() as u32)
+                                    .clamp(320, PREVIEW_WIDTH)
+                                    & !1;
+                                let ph = ((f32::from(canvas_rect.size.height) * sf).round() as u32)
+                                    .clamp(180, PREVIEW_HEIGHT)
+                                    & !1;
+                                target_atomic
+                                    .store(pack_preview_size(pw.max(2), ph.max(2)), Ordering::Relaxed);
+                            }
+                            canvas_rect
+                        },
+                        move |_, canvas_rect, window, _| {
+                            if !source_selected {
+                                return;
+                            }
+                            let k = f32::from(canvas_rect.size.width) / canvas_w.max(1.0);
+                            let left = canvas_rect.origin.x + px(source_rect.left as f32 * k);
+                            let top = canvas_rect.origin.y + px(source_rect.top as f32 * k);
+                            let bw = px(source_rect.width() as f32 * k);
+                            let bh = px(source_rect.height() as f32 * k);
+                            let border_t = px(2.0);
+                            let quad = |x: Pixels, y: Pixels, w: Pixels, h: Pixels| Bounds {
+                                origin: point(x, y),
+                                size: size(w, h),
+                            };
+                            // Borde de selección morado (idéntico a Midulive original).
+                            for edge in [
+                                quad(left, top, bw, border_t),
+                                quad(left, top + bh - border_t, bw, border_t),
+                                quad(left, top, border_t, bh),
+                                quad(left + bw - border_t, top, border_t, bh),
+                            ] {
+                                window.paint_quad(fill(edge, accent));
+                            }
+                            // 4 manijas cuadradas en las esquinas (borde blanco + interior morado).
+                            let hs = px(HANDLE_SIZE);
+                            let inset = px(1.5);
+                            for (_, (cx_px, cy_px)) in corner_points(source_rect) {
+                                let hx = canvas_rect.origin.x + px(cx_px * k);
+                                let hy = canvas_rect.origin.y + px(cy_px * k);
+                                let outer = quad(hx - hs / 2., hy - hs / 2., hs, hs);
+                                let inner = quad(
+                                    hx - hs / 2. + inset,
+                                    hy - hs / 2. + inset,
+                                    hs - inset * 2.,
+                                    hs - inset * 2.,
+                                );
+                                window.paint_quad(fill(outer, gpui_kit::white()));
+                                window.paint_quad(fill(inner, accent));
+                            }
+                        },
+                    )
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+                );
+
             div()
                 .relative()
                 .size_full()
@@ -2437,7 +2822,7 @@ impl Render for MiduliveWindowsShell {
                 .justify_center()
                 .bg(palette::stage())
                 .child(match self.canvas_mode {
-                    CanvasPreviewMode::Horizontal => div().size_full().child(img_el),
+                    CanvasPreviewMode::Horizontal => div().size_full().child(interactive_canvas),
                     CanvasPreviewMode::Vertical => div()
                         .h_full()
                         .w(px(300.))
@@ -2447,7 +2832,7 @@ impl Render for MiduliveWindowsShell {
                         .border_color(palette::accent().opacity(0.65))
                         .bg(rgb(0x050608))
                         .overflow_hidden()
-                        .child(img_el),
+                        .child(interactive_canvas),
                 })
                 .child(preview_badge)
         } else {
@@ -2956,32 +3341,7 @@ impl Render for MiduliveWindowsShell {
         // --- Columna 2: FUENTES ---
         let transform = self.state.capture_transform;
         let scale_pct = (transform.scale * 100.0).round() as i32;
-        let offset_x_pct = (transform.offset_x * 100.0).round() as i32;
-        let offset_y_pct = (transform.offset_y * 100.0).round() as i32;
         let transform_is_default = transform.is_default();
-
-        let scale_mode_pill = |mode: CaptureScaleMode, id: &'static str, label: &'static str| {
-            let selected = transform.mode == mode;
-            div()
-                .id(id)
-                .flex_1()
-                .h(px(24.))
-                .px_2()
-                .rounded(theme.radius)
-                .border_1()
-                .border_color(if selected { palette::accent() } else { theme.border })
-                .bg(if selected { palette::row_selected() } else { theme.muted })
-                .cursor_pointer()
-                .when(!selected, |el| el.hover(|s| s.bg(palette::row_hover())))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_xs()
-                .font_medium()
-                .text_color(if selected { theme.foreground } else { theme.muted_foreground })
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| this.set_capture_scale_mode(mode, cx)))
-        };
 
         let sources_panel = dock_panel(
             "Fuentes",
@@ -3002,12 +3362,24 @@ impl Render for MiduliveWindowsShell {
                 .gap_1p5()
                 .child(
                     h_flex()
+                        .id("active-display-source")
                         .h(px(30.))
                         .px_2()
                         .gap_2()
                         .items_center()
                         .rounded(theme.radius)
+                        .border_1()
+                        .border_color(if self.source_selected {
+                            palette::accent()
+                        } else {
+                            theme.border
+                        })
                         .bg(palette::row_selected())
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.source_selected = !this.source_selected;
+                            cx.notify();
+                        }))
                         .child(AppIcon::Monitor.icon().small().text_color(palette::accent()))
                         .child(
                             div()
@@ -3032,106 +3404,35 @@ impl Render for MiduliveWindowsShell {
                             .on_click(cx.listener(|this, _, _, cx| this.cycle_display(cx))),
                     )
                 })
-                .child(div().h(px(1.)).mx_1().bg(theme.border))
                 .child(
-                    v_flex()
-                        .px_1()
-                        .gap_1p5()
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_semibold()
-                                        .text_color(theme.muted_foreground)
-                                        .child(tr("Encuadre", "Framing")),
-                                )
-                                .child(
-                                    Button::new("reset-capture-transform")
-                                        .ghost()
-                                        .xsmall()
-                                        .disabled(transform_is_default)
-                                        .icon(AppIcon::RotateCcw.icon())
-                                        .label(tr("Reset", "Reset"))
-                                        .tooltip(tr(
-                                            "Restablecer encuadre (Fit · 100% · 0,0)",
-                                            "Reset framing (Fit · 100% · 0,0)",
-                                        ))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.reset_capture_transform(window, cx);
-                                        })),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .child(scale_mode_pill(
-                                    CaptureScaleMode::Fit,
-                                    "capture-mode-fit",
-                                    tr("Fit (Ajustar)", "Fit"),
-                                ))
-                                .child(scale_mode_pill(
-                                    CaptureScaleMode::Fill,
-                                    "capture-mode-fill",
-                                    tr("Fill (Rellenar)", "Fill"),
-                                )),
-                        )
-                        .child(
-                            v_flex()
-                                .gap_0p5()
-                                .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .items_center()
-                                        .text_xs()
-                                        .child(div().text_color(theme.muted_foreground).child(tr("Escala", "Scale")))
-                                        .child(
-                                            div()
-                                                .text_color(theme.foreground)
-                                                .font_features(tabular_figures())
-                                                .child(format!("{scale_pct}%")),
-                                        ),
-                                )
-                                .child(Slider::new(&self.scale_slider)),
-                        )
-                        .child(
-                            v_flex()
-                                .gap_0p5()
-                                .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .items_center()
-                                        .text_xs()
-                                        .child(div().text_color(theme.muted_foreground).child(tr("Posición X", "Position X")))
-                                        .child(
-                                            div()
-                                                .text_color(theme.foreground)
-                                                .font_features(tabular_figures())
-                                                .child(format!("{offset_x_pct:+}%")),
-                                        ),
-                                )
-                                .child(Slider::new(&self.offset_x_slider)),
-                        )
-                        .child(
-                            v_flex()
-                                .gap_0p5()
-                                .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .items_center()
-                                        .text_xs()
-                                        .child(div().text_color(theme.muted_foreground).child(tr("Posición Y", "Position Y")))
-                                        .child(
-                                            div()
-                                                .text_color(theme.foreground)
-                                                .font_features(tabular_figures())
-                                                .child(format!("{offset_y_pct:+}%")),
-                                        ),
-                                )
-                                .child(Slider::new(&self.offset_y_slider)),
-                        ),
+                    Button::new("reset-capture-transform")
+                        .outline()
+                        .xsmall()
+                        .w_full()
+                        .disabled(transform_is_default)
+                        .icon(AppIcon::RotateCcw.icon())
+                        .label(if transform_is_default {
+                            tr("Encuadre ajustado (100%)", "Framing fitted (100%)").to_string()
+                        } else {
+                            format!("{} ({scale_pct}%)", tr("Restablecer encuadre", "Reset framing"))
+                        })
+                        .tooltip(tr(
+                            "Restablecer posición y escala (también doble clic en el lienzo)",
+                            "Reset position and scale (or double-click canvas)",
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.reset_capture_transform(cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .px_1p5()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(tr(
+                            "Clic en el lienzo para seleccionar · arrastra para mover · esquinas para escalar · doble clic para ajustar",
+                            "Click canvas to select · drag to move · corners to scale · double-click to fit",
+                        )),
                 )
                 .child(
                     h_flex()
@@ -4117,5 +4418,38 @@ mod tests {
         st.reset_capture_transform();
         assert_eq!(st.capture_transform, CaptureTransform::default());
         assert!(st.capture_transform.is_default());
+    }
+
+    #[test]
+    fn obs_canvas_drag_move_and_corner_resize_keep_aspect_ratio_and_anchor() {
+        use super::{
+            CaptureRect, ResizeCorner, compute_drag_move, compute_drag_resize, compute_dst_rect,
+            hit_test_corner, opposite_corner_anchor,
+        };
+
+        let canvas = (1920.0_f32, 1080.0_f32);
+        let full = CaptureRect { left: 0, top: 0, right: 1920, bottom: 1080 };
+        assert_eq!(hit_test_corner((1915.0, 1076.0), full, 14.0), Some(ResizeCorner::BottomRight));
+        assert_eq!(hit_test_corner((960.0, 540.0), full, 14.0), None);
+
+        // Arrastrar esquina inferior derecha a la mitad (960, 540) mantiene anclada la esquina superior izquierda (0, 0).
+        let anchor = opposite_corner_anchor(ResizeCorner::BottomRight, full);
+        assert_eq!(anchor, (0.0, 0.0));
+        let resized = compute_drag_resize(
+            ResizeCorner::BottomRight,
+            (960.0, 540.0),
+            anchor,
+            (1920.0, 1080.0),
+            canvas,
+        );
+        assert!((resized.scale - 0.5).abs() < 1e-4);
+        let dst = compute_dst_rect(1920, 1080, 1920, 1080, resized);
+        assert_eq!(dst, CaptureRect { left: 0, top: 0, right: 960, bottom: 540 });
+
+        // Arrastrar el centro mueve la fuente y hace snap suave cerca del centro.
+        let moved = compute_drag_move(resized, (480.0, 270.0), canvas, 14.0);
+        assert_eq!(moved.offset_x, 0.0);
+        assert_eq!(moved.offset_y, 0.0);
+        assert!((moved.scale - 0.5).abs() < 1e-4);
     }
 }

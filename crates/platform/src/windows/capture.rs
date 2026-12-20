@@ -3,11 +3,18 @@
 //! y conversión BGRA → NV12 + escalado en GPU mediante `ID3D11VideoProcessor`.
 
 use super::gpu::GpuDevice;
+use std::ffi::c_void;
 use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D::{
+    D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob,
+};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0,
-    D3D11_VIDEO_COLOR_RGBA, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_COMPARISON_NEVER,
+    D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    D3D11_RASTERIZER_DESC, D3D11_SAMPLER_DESC, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
+    D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIDEO_COLOR,
+    D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255, D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235,
@@ -15,10 +22,11 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VIDEO_PROCESSOR_ROTATION, D3D11_VIDEO_PROCESSOR_ROTATION_90,
     D3D11_VIDEO_PROCESSOR_ROTATION_180, D3D11_VIDEO_PROCESSOR_ROTATION_270,
     D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY, D3D11_VIDEO_PROCESSOR_STREAM,
-    D3D11_VIDEO_USAGE_OPTIMAL_QUALITY, D3D11_VPIV_DIMENSION_TEXTURE2D,
-    D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-    ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
-    ID3D11VideoProcessorOutputView,
+    D3D11_VIDEO_USAGE_OPTIMAL_QUALITY, D3D11_VIEWPORT, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
+    ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
+    ID3D11Texture2D, ID3D11VertexShader, ID3D11VideoContext, ID3D11VideoDevice,
+    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_MODE_ROTATION,
@@ -29,7 +37,216 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter, IDXGIDevice, IDXGIOutput1,
     IDXGIOutputDuplication, IDXGIResource,
 };
-use windows::core::Interface;
+use windows::core::{Interface, PCSTR};
+
+/// Shader HLSL minimalista para convertir texturas DXGI no-`B8G8R8A8_UNORM` (ej. HDR
+/// `R16G16B16A16_FLOAT`, 10-bit `R10G10B10A2_UNORM` o `_SRGB`) a `B8G8R8A8_UNORM` en VRAM.
+const FORMAT_BLIT_HLSL: &str = r#"
+Texture2D<float4> src_tex : register(t0);
+SamplerState lin_sampler : register(s0);
+
+struct VsOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+VsOut vs_main(uint vid : SV_VertexID) {
+    VsOut o;
+    float2 p = float2((vid << 1) & 2, vid & 2);
+    o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0);
+    o.uv = float2(p.x, 1.0 - p.y);
+    return o;
+}
+
+float4 ps_main(VsOut i) : SV_Target {
+    float4 c = src_tex.Sample(lin_sampler, i.uv);
+    return float4(saturate(c.rgb), 1.0);
+}
+"#;
+
+struct FormatBlitter {
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    rasterizer: ID3D11RasterizerState,
+    sampler: ID3D11SamplerState,
+}
+
+impl FormatBlitter {
+    fn new(device: &ID3D11Device) -> Result<Self, String> {
+        let compile = |entry: PCSTR, target: PCSTR| -> Result<ID3DBlob, String> {
+            let mut code: Option<ID3DBlob> = None;
+            let mut errors: Option<ID3DBlob> = None;
+            let src = FORMAT_BLIT_HLSL.as_bytes();
+            // SAFETY: `src` es UTF-8 válido en memoria y `entry`/`target` son literales terminados en nulo.
+            let res = unsafe {
+                D3DCompile(
+                    src.as_ptr().cast::<c_void>(),
+                    src.len(),
+                    PCSTR(c"format_blit.hlsl".as_ptr().cast::<u8>()),
+                    None,
+                    None,
+                    entry,
+                    target,
+                    0,
+                    0,
+                    &mut code,
+                    Some(&mut errors),
+                )
+            };
+            if let Err(err) = res {
+                return Err(format!("D3DCompile(format_blit) failed: {err}"));
+            }
+            code.ok_or_else(|| "D3DCompile(format_blit) returned null blob".to_string())
+        };
+
+        let vs_blob = compile(
+            PCSTR(c"vs_main".as_ptr().cast::<u8>()),
+            PCSTR(c"vs_5_0".as_ptr().cast::<u8>()),
+        )?;
+        let ps_blob = compile(
+            PCSTR(c"ps_main".as_ptr().cast::<u8>()),
+            PCSTR(c"ps_5_0".as_ptr().cast::<u8>()),
+        )?;
+        // SAFETY: `vs_blob` es bytecode DXBC válido devuelto por `D3DCompile`.
+        let vs_bytes = unsafe {
+            std::slice::from_raw_parts(
+                vs_blob.GetBufferPointer().cast::<u8>(),
+                vs_blob.GetBufferSize(),
+            )
+        };
+        let mut vs: Option<ID3D11VertexShader> = None;
+        // SAFETY: `device` es COM válido y `vs_bytes` es bytecode `vs_5_0` válido.
+        unsafe {
+            device
+                .CreateVertexShader(vs_bytes, None, Some(&mut vs))
+                .map_err(|e| format!("CreateVertexShader(format_blit) failed: {e}"))?;
+        }
+        let vs = vs.ok_or_else(|| "CreateVertexShader(format_blit) returned null".to_string())?;
+
+        // SAFETY: `ps_blob` es bytecode DXBC válido devuelto por `D3DCompile`.
+        let ps_bytes = unsafe {
+            std::slice::from_raw_parts(
+                ps_blob.GetBufferPointer().cast::<u8>(),
+                ps_blob.GetBufferSize(),
+            )
+        };
+        let mut ps: Option<ID3D11PixelShader> = None;
+        // SAFETY: `device` es COM válido y `ps_bytes` es bytecode `ps_5_0` válido.
+        unsafe {
+            device
+                .CreatePixelShader(ps_bytes, None, Some(&mut ps))
+                .map_err(|e| format!("CreatePixelShader(format_blit) failed: {e}"))?;
+        }
+        let ps = ps.ok_or_else(|| "CreatePixelShader(format_blit) returned null".to_string())?;
+
+        let rast_desc = D3D11_RASTERIZER_DESC {
+            FillMode: D3D11_FILL_SOLID,
+            CullMode: D3D11_CULL_NONE,
+            FrontCounterClockwise: false.into(),
+            DepthBias: 0,
+            DepthBiasClamp: 0.0,
+            SlopeScaledDepthBias: 0.0,
+            DepthClipEnable: true.into(),
+            ScissorEnable: false.into(),
+            MultisampleEnable: false.into(),
+            AntialiasedLineEnable: false.into(),
+        };
+        let mut rasterizer: Option<ID3D11RasterizerState> = None;
+        // SAFETY: `device` es COM válido y `rast_desc` es POD válido.
+        unsafe {
+            device
+                .CreateRasterizerState(&rast_desc, Some(&mut rasterizer))
+                .map_err(|e| format!("CreateRasterizerState(format_blit) failed: {e}"))?;
+        }
+        let rasterizer =
+            rasterizer.ok_or_else(|| "CreateRasterizerState(format_blit) returned null".to_string())?;
+
+        let samp_desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            MipLODBias: 0.0,
+            MaxAnisotropy: 1,
+            ComparisonFunc: D3D11_COMPARISON_NEVER,
+            BorderColor: [0.0; 4],
+            MinLOD: 0.0,
+            MaxLOD: f32::MAX,
+        };
+        let mut sampler: Option<ID3D11SamplerState> = None;
+        // SAFETY: `device` es COM válido y `samp_desc` es POD válido.
+        unsafe {
+            device
+                .CreateSamplerState(&samp_desc, Some(&mut sampler))
+                .map_err(|e| format!("CreateSamplerState(format_blit) failed: {e}"))?;
+        }
+        let sampler =
+            sampler.ok_or_else(|| "CreateSamplerState(format_blit) returned null".to_string())?;
+
+        Ok(Self {
+            vs,
+            ps,
+            rasterizer,
+            sampler,
+        })
+    }
+
+    fn blit(
+        &self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        src: &ID3D11Texture2D,
+        dst: &ID3D11Texture2D,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        let mut srv: Option<ID3D11ShaderResourceView> = None;
+        // SAFETY: `device` y `src` son COM válidos; `None` crea la SRV con el formato nativo de `src`.
+        unsafe {
+            device
+                .CreateShaderResourceView(src, None, Some(&mut srv))
+                .map_err(|e| format!("CreateShaderResourceView(format_blit) failed: {e}"))?;
+        }
+        let srv = srv.ok_or_else(|| "CreateShaderResourceView(format_blit) returned null".to_string())?;
+
+        let mut rtv: Option<ID3D11RenderTargetView> = None;
+        // SAFETY: `device` y `dst` (`D3D11_BIND_RENDER_TARGET`) son COM válidos.
+        unsafe {
+            device
+                .CreateRenderTargetView(dst, None, Some(&mut rtv))
+                .map_err(|e| format!("CreateRenderTargetView(format_blit) failed: {e}"))?;
+        }
+        let rtv = rtv.ok_or_else(|| "CreateRenderTargetView(format_blit) returned null".to_string())?;
+
+        let viewport = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: width as f32,
+            Height: height as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let rtvs = [Some(rtv)];
+        let srvs = [Some(srv)];
+        let samplers = [Some(self.sampler.clone())];
+        // SAFETY: Todos los objetos D3D11 pertenecen a `device` y permanecen vivos durante `Draw(3, 0)`.
+        unsafe {
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.IASetInputLayout(None);
+            context.RSSetState(&self.rasterizer);
+            context.RSSetViewports(Some(&[viewport]));
+            context.OMSetRenderTargets(Some(&rtvs), None);
+            context.VSSetShader(&self.vs, None);
+            context.PSSetShader(&self.ps, None);
+            context.PSSetSamplers(0, Some(&samplers));
+            context.PSSetShaderResources(0, Some(&srvs));
+            context.Draw(3, 0);
+            context.PSSetShaderResources(0, Some(&[None]));
+            context.OMSetRenderTargets(None, None);
+        }
+        Ok(())
+    }
+}
 
 /// Color de fondo oscuro (`#0D0F14`) para el letterbox limpio del `ID3D11VideoProcessor`.
 const LETTERBOX_BG_RGBA: [f32; 4] = [13.0 / 255.0, 15.0 / 255.0, 20.0 / 255.0, 1.0];
@@ -300,7 +517,12 @@ pub struct DesktopCapture {
     bgra_output: ID3D11Texture2D,
     bgra_output_view: ID3D11VideoProcessorOutputView,
     last_desktop_tex: Option<ID3D11Texture2D>,
+    format_blitter: Option<FormatBlitter>,
     output_index: u32,
+    dup_mode_width: u32,
+    dup_mode_height: u32,
+    logical_desktop_size: Option<(u32, u32)>,
+    raw_rotation: DisplayRotation,
     src_width: u32,
     src_height: u32,
     rotation: DisplayRotation,
@@ -309,6 +531,7 @@ pub struct DesktopCapture {
     transform: CaptureTransform,
     stream_enabled: bool,
     transform_dirty: bool,
+    logged_desktop_desc: bool,
     has_frame: bool,
 }
 
@@ -353,6 +576,11 @@ impl DesktopCapture {
                 .EnumOutputs(output_index)
                 .map_err(|e| format!("IDXGIAdapter::EnumOutputs({output_index}) failed: {e}"))?
         };
+        // SAFETY: `GetDesc` devuelve las coordenadas lógicas del escritorio (ya rotadas por Windows).
+        let logical_desktop_size = unsafe { output.GetDesc() }.ok().map(|d| {
+            let r = d.DesktopCoordinates;
+            ((r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32)
+        });
         let output1: IDXGIOutput1 = output
             .cast()
             .map_err(|e| format!("IDXGIOutput({output_index}) -> IDXGIOutput1 cast failed: {e}"))?;
@@ -366,7 +594,8 @@ impl DesktopCapture {
         let dup_desc = unsafe { duplication.GetDesc() };
         let src_width = dup_desc.ModeDesc.Width.max(2);
         let src_height = dup_desc.ModeDesc.Height.max(2);
-        let rotation = DisplayRotation::from_dxgi(dup_desc.Rotation);
+        let raw_rotation = DisplayRotation::from_dxgi(dup_desc.Rotation);
+        let rotation = effective_stream_rotation(raw_rotation, src_width, src_height, logical_desktop_size);
 
         let video_device: ID3D11VideoDevice = gpu
             .device()
@@ -527,7 +756,12 @@ impl DesktopCapture {
             bgra_output,
             bgra_output_view,
             last_desktop_tex: None,
+            format_blitter: None,
             output_index,
+            dup_mode_width: src_width,
+            dup_mode_height: src_height,
+            logical_desktop_size,
+            raw_rotation,
             src_width,
             src_height,
             rotation,
@@ -536,6 +770,7 @@ impl DesktopCapture {
             transform,
             stream_enabled,
             transform_dirty: false,
+            logged_desktop_desc: false,
             has_frame: false,
         })
     }
@@ -672,12 +907,164 @@ impl DesktopCapture {
         Ok(())
     }
 
-    fn cache_desktop_texture(&mut self, desktop_tex: &ID3D11Texture2D) {
+    fn rebuild_video_processors(&mut self, src_width: u32, src_height: u32) -> Result<(), String> {
+        let src_width = src_width.max(2);
+        let src_height = src_height.max(2);
+        let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
+            InputWidth: src_width,
+            InputHeight: src_height,
+            OutputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
+            OutputWidth: self.out_width,
+            OutputHeight: self.out_height,
+            Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
+        };
+        // SAFETY: `self.video_device` es COM válido; `content_desc` refleja las dimensiones reales de `desktop_tex`.
+        let enumerator = unsafe {
+            self.video_device
+                .CreateVideoProcessorEnumerator(&content_desc)
+                .map_err(|e| format!("CreateVideoProcessorEnumerator({src_width}x{src_height}) failed: {e}"))?
+        };
+        // SAFETY: Crea el procesador hardware NV12 sobre el nuevo `enumerator`.
+        let processor = unsafe {
+            self.video_device
+                .CreateVideoProcessor(&enumerator, 0)
+                .map_err(|e| format!("CreateVideoProcessor(NV12) failed: {e}"))?
+        };
+        // SAFETY: Crea el procesador hardware BGRA sobre el nuevo `enumerator`.
+        let bgra_processor = unsafe {
+            self.video_device
+                .CreateVideoProcessor(&enumerator, 0)
+                .map_err(|e| format!("CreateVideoProcessor(BGRA) failed: {e}"))?
+        };
+
+        let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+            },
+        };
+        let mut output_view: Option<ID3D11VideoProcessorOutputView> = None;
+        // SAFETY: `self.nv12_output` tiene `D3D11_BIND_RENDER_TARGET` y coincide con `enumerator`.
+        unsafe {
+            self.video_device
+                .CreateVideoProcessorOutputView(
+                    &self.nv12_output,
+                    &enumerator,
+                    &out_view_desc,
+                    Some(&mut output_view),
+                )
+                .map_err(|e| format!("CreateVideoProcessorOutputView(NV12 rebuild) failed: {e}"))?;
+        }
+        let output_view = output_view
+            .ok_or_else(|| "CreateVideoProcessorOutputView(NV12 rebuild) returned null".to_string())?;
+
+        let mut bgra_output_view: Option<ID3D11VideoProcessorOutputView> = None;
+        // SAFETY: `self.bgra_output` tiene `D3D11_BIND_RENDER_TARGET` y coincide con `enumerator`.
+        unsafe {
+            self.video_device
+                .CreateVideoProcessorOutputView(
+                    &self.bgra_output,
+                    &enumerator,
+                    &out_view_desc,
+                    Some(&mut bgra_output_view),
+                )
+                .map_err(|e| format!("CreateVideoProcessorOutputView(BGRA rebuild) failed: {e}"))?;
+        }
+        let bgra_output_view = bgra_output_view
+            .ok_or_else(|| "CreateVideoProcessorOutputView(BGRA rebuild) returned null".to_string())?;
+
+        configure_video_processor_color_space(&self.video_context, &processor);
+        configure_video_processor_bgra_color_space(&self.video_context, &bgra_processor);
+        configure_video_processor_background(&self.video_context, &processor);
+        configure_video_processor_background(&self.video_context, &bgra_processor);
+        let stream_enabled = apply_processor_geometry(
+            &self.video_context,
+            &processor,
+            src_width,
+            src_height,
+            self.rotation,
+            self.out_width,
+            self.out_height,
+            self.transform,
+        );
+        let _ = apply_processor_geometry(
+            &self.video_context,
+            &bgra_processor,
+            src_width,
+            src_height,
+            self.rotation,
+            self.out_width,
+            self.out_height,
+            self.transform,
+        );
+
+        self.enumerator = enumerator;
+        self.processor = processor;
+        self.bgra_processor = bgra_processor;
+        self.output_view = output_view;
+        self.bgra_output_view = bgra_output_view;
+        self.src_width = src_width;
+        self.src_height = src_height;
+        self.stream_enabled = stream_enabled;
+        Ok(())
+    }
+
+    /// Inspecciona `desktop_tex.GetDesc()`, ajusta el `VideoProcessorEnumerator` si las
+    /// dimensiones reales difieren de `dup_desc.ModeDesc`, y copia o convierte el frame a una
+    /// textura limpia `DXGI_FORMAT_B8G8R8A8_UNORM` en VRAM (`MiscFlags = 0`) garantizada como
+    /// entrada válida para `CreateVideoProcessorInputView` (evita `0x80070057` en monitores
+    /// secundarios, rotados o HDR).
+    fn prepare_clean_input_texture(
+        &mut self,
+        desktop_tex: &ID3D11Texture2D,
+    ) -> Result<ID3D11Texture2D, String> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: `desktop_tex` es una textura D3D11 válida y `desc` es memoria escribible.
         unsafe {
             desktop_tex.GetDesc(&mut desc);
         }
+
+        if !self.logged_desktop_desc {
+            self.logged_desktop_desc = true;
+            log::info!(
+                "DXGI desktop_tex output={}: {}x{}, format={:?}, bind=0x{:x}, misc=0x{:x}, dup_mode={}x{}, rotation={:?}",
+                self.output_index,
+                desc.Width,
+                desc.Height,
+                desc.Format,
+                desc.BindFlags,
+                desc.MiscFlags,
+                self.dup_mode_width,
+                self.dup_mode_height,
+                self.rotation,
+            );
+        }
+
+        let tex_w = desc.Width.max(2);
+        let tex_h = desc.Height.max(2);
+        let next_rotation = effective_stream_rotation(
+            self.raw_rotation,
+            tex_w,
+            tex_h,
+            self.logical_desktop_size,
+        );
+        if tex_w != self.src_width || tex_h != self.src_height || next_rotation != self.rotation {
+            log::info!(
+                "DXGI output={} texture {}x{} (rot {:?}) differs from enumerator {}x{} (rot {:?}); rebuilding video processor",
+                self.output_index,
+                tex_w,
+                tex_h,
+                next_rotation,
+                self.src_width,
+                self.src_height,
+                self.rotation,
+            );
+            self.rotation = next_rotation;
+            self.rebuild_video_processors(tex_w, tex_h)?;
+        }
+
         let needs_alloc = match self.last_desktop_tex.as_ref() {
             None => true,
             Some(cached) => {
@@ -686,40 +1073,60 @@ impl DesktopCapture {
                 unsafe {
                     cached.GetDesc(&mut cdesc);
                 }
-                cdesc.Width != desc.Width
-                    || cdesc.Height != desc.Height
-                    || cdesc.Format != desc.Format
+                cdesc.Width != tex_w
+                    || cdesc.Height != tex_h
+                    || cdesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
             }
         };
         if needs_alloc {
             let cache_desc = D3D11_TEXTURE2D_DESC {
-                Width: desc.Width,
-                Height: desc.Height,
+                Width: tex_w,
+                Height: tex_h,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: desc.Format,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
                 CPUAccessFlags: 0,
                 MiscFlags: 0,
             };
             let mut cached: Option<ID3D11Texture2D> = None;
-            // SAFETY: `self.device` es COM válido; `cache_desc` coincide con `desktop_tex`.
-            let res = unsafe {
+            // SAFETY: `self.device` es COM válido; crea textura intermedia `B8G8R8A8_UNORM` limpia en VRAM.
+            unsafe {
                 self.device
                     .CreateTexture2D(&cache_desc, None, Some(&mut cached))
-            };
-            if res.is_ok() {
-                self.last_desktop_tex = cached;
+                    .map_err(|e| format!("CreateTexture2D(clean BGRA input) failed: {e}"))?;
             }
+            self.last_desktop_tex = Some(
+                cached.ok_or_else(|| "CreateTexture2D(clean BGRA input) returned null".to_string())?,
+            );
         }
-        if let Some(cached) = self.last_desktop_tex.as_ref() {
-            // SAFETY: Ambas texturas pertenecen a `self.device` con mismo tamaño y formato.
+
+        let clean_tex = self
+            .last_desktop_tex
+            .as_ref()
+            .expect("last_desktop_tex initialized immediately above")
+            .clone();
+
+        if desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM {
+            // SAFETY: Ambas texturas pertenecen a `self.device`, son `B8G8R8A8_UNORM` y tienen
+            // las mismas dimensiones `tex_w x tex_h`.
             unsafe {
-                self.context.CopyResource(cached, desktop_tex);
+                self.context.CopyResource(&clean_tex, desktop_tex);
             }
+        } else {
+            if self.format_blitter.is_none() {
+                self.format_blitter = Some(FormatBlitter::new(&self.device)?);
+            }
+            let blitter = self
+                .format_blitter
+                .as_ref()
+                .expect("format_blitter initialized immediately above");
+            blitter.blit(&self.device, &self.context, desktop_tex, &clean_tex, tex_w, tex_h)?;
         }
+
+        Ok(clean_tex)
     }
 
     /// Captura el siguiente frame del escritorio y lo convierte a NV12 + BGRA en GPU (zero-copy).
@@ -745,8 +1152,8 @@ impl DesktopCapture {
                         .cast()
                         .map_err(|e| format!("IDXGIResource -> ID3D11Texture2D failed: {e}"))?;
 
-                    self.cache_desktop_texture(&desktop_tex);
-                    self.blit_desktop_texture(&desktop_tex)?;
+                    let clean_tex = self.prepare_clean_input_texture(&desktop_tex)?;
+                    self.blit_desktop_texture(&clean_tex)?;
                     self.has_frame = true;
                     self.transform_dirty = false;
                     Ok(())
@@ -775,6 +1182,27 @@ impl DesktopCapture {
     pub fn has_captured_frame(&self) -> bool {
         self.has_frame
     }
+}
+
+/// Determina si la textura DXGI ya viene pre-rotada por el driver o si necesita
+/// `VideoProcessorSetStreamRotation` comparando sus dimensiones con `DesktopCoordinates`.
+fn effective_stream_rotation(
+    raw_rotation: DisplayRotation,
+    tex_w: u32,
+    tex_h: u32,
+    logical_desktop_size: Option<(u32, u32)>,
+) -> DisplayRotation {
+    if matches!(raw_rotation, DisplayRotation::Rotate90 | DisplayRotation::Rotate270)
+        && let Some((lw, lh)) = logical_desktop_size
+        && lw > 0
+        && lh > 0
+        && tex_w == lw
+        && tex_h == lh
+        && tex_w != tex_h
+    {
+        return DisplayRotation::Identity;
+    }
+    raw_rotation
 }
 
 /// Construye el campo de bits `D3D11_VIDEO_PROCESSOR_COLOR_SPACE` según `d3d11.h`:
