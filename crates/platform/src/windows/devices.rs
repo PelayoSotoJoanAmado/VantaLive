@@ -11,6 +11,11 @@ use std::path::Path;
 use windows::Win32::Foundation::{HWND, LPARAM, PROPERTYKEY, RECT, TRUE};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_NOT_FOUND, IDXGIAdapter, IDXGIDevice};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteDC, DeleteObject, GdiFlush, HALFTONE, HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY,
+    SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, GetDC,
+};
 use windows::Win32::Media::Audio::{
     DEVICE_STATE_ACTIVE, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole,
     eRender,
@@ -22,6 +27,7 @@ use windows::Win32::Media::MediaFoundation::{
     MFCreateAttributes, MFEnumDeviceSources,
 };
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize, STGM_READ,
@@ -29,7 +35,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, GUID, Interface, PCWSTR, PWSTR};
 
@@ -484,6 +490,244 @@ pub fn enumerate_windows() -> Result<Vec<WindowInfo>, String> {
     Ok(ctx.windows)
 }
 
+/// Bandera Win32 `PW_RENDERFULLCONTENT` (Windows 8.1+): captura contenido DWM/DirectComposition
+/// (navegadores Chromium, apps Electron, GPUI, etc.) además de GDI clásico.
+const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
+const MAX_CAPTURE_DIM: u32 = 16_384;
+
+struct ScreenDcGuard(HDC);
+
+impl Drop for ScreenDcGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` fue obtenido con `GetDC(None)` y se libera una sola vez.
+            unsafe {
+                let _ = ReleaseDC(None, self.0);
+            }
+        }
+    }
+}
+
+struct MemDcGuard(HDC);
+
+impl Drop for MemDcGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` fue creado con `CreateCompatibleDC` y no tiene objetos seleccionados activos.
+            unsafe {
+                let _ = DeleteDC(self.0);
+            }
+        }
+    }
+}
+
+struct DibSectionGuard {
+    dc: HDC,
+    bitmap: HBITMAP,
+    prev: HGDIOBJ,
+    bits: *mut u8,
+}
+
+impl DibSectionGuard {
+    fn new(dc: HDC, width: u32, height: u32) -> Result<Self, String> {
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                // Altura negativa: DIB top-down en orden BGRA (coincide con GPUI RenderImage).
+                biHeight: -(height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut raw_bits: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `dc` es un `HDC` válido, `bmi` está completamente inicializado y `raw_bits`
+        // recibe el puntero al búfer de píxeles asignado por GDI si la llamada tiene éxito.
+        let bitmap = unsafe {
+            CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut raw_bits, None, 0)
+                .map_err(|e| format!("CreateDIBSection({width}x{height}) failed: {e}"))?
+        };
+        if bitmap.is_invalid() || raw_bits.is_null() {
+            if !bitmap.is_invalid() {
+                // SAFETY: Libera el bitmap recién creado si `raw_bits` fuera nulo.
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(bitmap.0));
+                }
+            }
+            return Err(format!("CreateDIBSection({width}x{height}) returned null buffer"));
+        }
+        // SAFETY: `dc` y `bitmap` son handles GDI válidos; guardamos el objeto previo para restaurarlo en `Drop`.
+        let prev = unsafe { SelectObject(dc, HGDIOBJ(bitmap.0)) };
+        if prev.is_invalid() {
+            // SAFETY: Si `SelectObject` falla, liberamos `bitmap` de inmediato.
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(bitmap.0));
+            }
+            return Err("SelectObject(DIBSection) failed".into());
+        }
+        Ok(Self {
+            dc,
+            bitmap,
+            prev,
+            bits: raw_bits.cast::<u8>(),
+        })
+    }
+}
+
+impl Drop for DibSectionGuard {
+    fn drop(&mut self) {
+        // SAFETY: Restaura el objeto GDI previo en `self.dc` antes de destruir `self.bitmap`.
+        unsafe {
+            let _ = SelectObject(self.dc, self.prev);
+            let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+        }
+    }
+}
+
+/// Toma **1 solo snapshot BGRA** de la ventana identificada por `hwnd_id` usando
+/// `PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT)` (sin abrir streams continuos),
+/// escalado preservando relación de aspecto dentro de `(max_w, max_h)`.
+///
+/// Devuelve un error descriptivo (fallback limpio) si la ventana está minimizada,
+/// cerrada, oculta o protegida por el sistema.
+pub fn capture_window_thumbnail(
+    hwnd_id: u64,
+    max_w: u32,
+    max_h: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    if hwnd_id == 0 {
+        return Err("Invalid window handle (0)".into());
+    }
+    if max_w == 0 || max_h == 0 {
+        return Err("Thumbnail max dimensions must be greater than zero".into());
+    }
+
+    let hwnd = HWND(hwnd_id as isize as *mut c_void);
+
+    // SAFETY: `IsWindow` comprueba de forma segura si el handle sigue existiendo.
+    if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        return Err("Window no longer exists".into());
+    }
+    // SAFETY: `hwnd` fue validado con `IsWindow`; rechazamos ventanas minimizadas.
+    if unsafe { IsIconic(hwnd).as_bool() } {
+        return Err("Window is minimized".into());
+    }
+    // SAFETY: `hwnd` fue validado con `IsWindow`; rechazamos ventanas no visibles.
+    if !unsafe { IsWindowVisible(hwnd).as_bool() } {
+        return Err("Window is not visible".into());
+    }
+
+    let mut rect = RECT::default();
+    // SAFETY: `hwnd` es válido y `rect` es una estructura POD escribible.
+    unsafe {
+        GetWindowRect(hwnd, &mut rect)
+            .map_err(|e| format!("GetWindowRect failed: {e}"))?;
+    }
+    let src_w = (rect.right - rect.left).max(0) as u32;
+    let src_h = (rect.bottom - rect.top).max(0) as u32;
+    if src_w < 2 || src_h < 2 || src_w > MAX_CAPTURE_DIM || src_h > MAX_CAPTURE_DIM {
+        return Err(format!("Window has unsupported dimensions ({src_w}x{src_h})"));
+    }
+
+    let scale = (max_w as f64 / src_w as f64)
+        .min(max_h as f64 / src_h as f64)
+        .min(1.0);
+    let dst_w = ((src_w as f64 * scale).round() as u32).clamp(1, max_w);
+    let dst_h = ((src_h as f64 * scale).round() as u32).clamp(1, max_h);
+
+    // SAFETY: `GetDC(None)` devuelve el contexto de dispositivo de pantalla; se libera en `ScreenDcGuard`.
+    let screen_dc = ScreenDcGuard(unsafe { GetDC(None) });
+    if screen_dc.0.is_invalid() {
+        return Err("GetDC(None) failed".into());
+    }
+
+    // SAFETY: `screen_dc.0` es válido; `CreateCompatibleDC` crea un DC en memoria que se libera en `MemDcGuard`.
+    let src_dc = MemDcGuard(unsafe { CreateCompatibleDC(Some(screen_dc.0)) });
+    if src_dc.0.is_invalid() {
+        return Err("CreateCompatibleDC(src) failed".into());
+    }
+    let src_dib = DibSectionGuard::new(src_dc.0, src_w, src_h)?;
+
+    // SAFETY: `hwnd` y `src_dc.0` (con `src_dib` seleccionado) son válidos.
+    let printed = unsafe {
+        PrintWindow(hwnd, src_dc.0, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool()
+            || PrintWindow(hwnd, src_dc.0, PRINT_WINDOW_FLAGS(0)).as_bool()
+    };
+    if !printed {
+        return Err("PrintWindow failed (window may be minimized or protected)".into());
+    }
+
+    let byte_len = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "Thumbnail byte size overflow".to_string())?;
+
+    let mut bytes = if dst_w == src_w && dst_h == src_h {
+        // SAFETY: `GdiFlush` garantiza que las escrituras GDI en `src_dib.bits` finalizaron.
+        unsafe {
+            let _ = GdiFlush();
+        }
+        // SAFETY: `src_dib.bits` apunta a `src_w * src_h * 4 == byte_len` bytes válidos mientras `src_dib` viva.
+        let slice = unsafe { std::slice::from_raw_parts(src_dib.bits, byte_len) };
+        slice.to_vec()
+    } else {
+        // SAFETY: `screen_dc.0` es válido; crea el DC destino para el reescalado HALFTONE.
+        let dst_dc = MemDcGuard(unsafe { CreateCompatibleDC(Some(screen_dc.0)) });
+        if dst_dc.0.is_invalid() {
+            return Err("CreateCompatibleDC(dst) failed".into());
+        }
+        let dst_dib = DibSectionGuard::new(dst_dc.0, dst_w, dst_h)?;
+
+        // SAFETY: Configura modo HALFTONE y origen de brocha en `dst_dc` antes de `StretchBlt`.
+        unsafe {
+            let _ = SetStretchBltMode(dst_dc.0, HALFTONE);
+            let _ = SetBrushOrgEx(dst_dc.0, 0, 0, None);
+        }
+        // SAFETY: Ambos DCs tienen DIBs válidos del tamaño indicado; `StretchBlt` escala de src a dst.
+        let blt_ok = unsafe {
+            StretchBlt(
+                dst_dc.0,
+                0,
+                0,
+                dst_w as i32,
+                dst_h as i32,
+                Some(src_dc.0),
+                0,
+                0,
+                src_w as i32,
+                src_h as i32,
+                SRCCOPY,
+            )
+            .as_bool()
+        };
+        if !blt_ok {
+            return Err("StretchBlt failed while scaling window thumbnail".into());
+        }
+        // SAFETY: `GdiFlush` garantiza que `StretchBlt` escribió todos los píxeles en `dst_dib.bits`.
+        unsafe {
+            let _ = GdiFlush();
+        }
+        // SAFETY: `dst_dib.bits` apunta a `dst_w * dst_h * 4 == byte_len` bytes válidos mientras `dst_dib` viva.
+        let slice = unsafe { std::slice::from_raw_parts(dst_dib.bits, byte_len) };
+        slice.to_vec()
+    };
+
+    // Si todos los bytes son 0, la ventana está protegida (DRM/WDA_EXCLUDEFROMCAPTURE) o sin contenido.
+    if bytes.iter().all(|&b| b == 0) {
+        return Err("Window content is protected or empty".into());
+    }
+
+    // GDI suele dejar el canal alfa en 0; fijamos opacidad completa (BGRA con A=255) para GPUI.
+    for px in bytes.as_chunks_mut::<4>().0 {
+        px[3] = 0xFF;
+    }
+
+    Ok((dst_w, dst_h, bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,5 +799,13 @@ mod tests {
             assert!(!w.title.trim().is_empty(), "Window title should not be empty");
             assert!(w.width >= 32 && w.height >= 32, "Window dimensions should be >= 32x32");
         }
+    }
+
+    #[test]
+    fn capture_window_thumbnail_rejects_invalid_inputs_cleanly() {
+        assert!(capture_window_thumbnail(0, 460, 260).is_err());
+        assert!(capture_window_thumbnail(1, 0, 260).is_err());
+        assert!(capture_window_thumbnail(1, 460, 0).is_err());
+        assert!(capture_window_thumbnail(0xDEAD_BEEF_u64, 460, 260).is_err());
     }
 }

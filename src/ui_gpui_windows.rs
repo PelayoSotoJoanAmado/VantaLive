@@ -41,8 +41,8 @@ use ::platform::windows::compositor::{
 };
 use ::platform::windows::devices::{
     AudioDeviceInfo, AudioFlow, CameraDeviceInfo, DisplayInfo, WindowInfo,
-    enumerate_audio_devices, enumerate_cameras, enumerate_displays, enumerate_windows,
-    free_space_bytes,
+    capture_window_thumbnail, enumerate_audio_devices, enumerate_cameras, enumerate_displays,
+    enumerate_windows, free_space_bytes,
 };
 use ::platform::windows::gpu::GpuDevice;
 use ::platform::windows::h264_encoder::{EncodedFrame, H264EncoderConfig, WindowsH264Encoder};
@@ -2546,6 +2546,10 @@ struct SourceEditorState {
     input_a: Entity<InputState>,
     input_b: Entity<InputState>,
     pending_window: Option<(u64, String)>,
+    window_preview_image: Option<Arc<RenderImage>>,
+    window_preview_loading: bool,
+    window_preview_error: Option<String>,
+    window_preview_req_id: u64,
 }
 
 /// Calcula el tamaño natural (en píxeles) de una fuente para posicionamiento y hit-test.
@@ -4088,16 +4092,101 @@ impl MiduliveWindowsShell {
             ),
             _ => (String::new(), "", String::new(), ""),
         };
+        let initial_window_hwnd = match &src.kind {
+            SourceKind::Window { hwnd_id, .. } => *hwnd_id,
+            _ => 0,
+        };
         let input_a = cx.new(|cx| InputState::new(window, cx).default_value(val_a).placeholder(ph_a));
         let input_b = cx.new(|cx| InputState::new(window, cx).default_value(val_b).placeholder(ph_b));
+        if let Some(prev) = self.editing_source.take()
+            && let Some(old_img) = prev.window_preview_image
+        {
+            let _ = window.drop_image(old_img);
+        }
         self.scenes.selected_source_id = Some(id);
         self.editing_source = Some(SourceEditorState {
             source_id: id,
             input_a,
             input_b,
             pending_window: None,
+            window_preview_image: None,
+            window_preview_loading: false,
+            window_preview_error: None,
+            window_preview_req_id: 0,
         });
+        if initial_window_hwnd != 0 {
+            self.request_window_thumbnail(initial_window_hwnd, window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn close_source_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ed) = self.editing_source.take()
+            && let Some(old_img) = ed.window_preview_image
+        {
+            let _ = window.drop_image(old_img);
+        }
         cx.notify();
+    }
+
+    fn request_window_thumbnail(&mut self, hwnd_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ed) = self.editing_source.as_mut() else {
+            return;
+        };
+        ed.window_preview_req_id = ed.window_preview_req_id.wrapping_add(1);
+        let req_id = ed.window_preview_req_id;
+        if hwnd_id == 0 {
+            if let Some(old_img) = ed.window_preview_image.take() {
+                let _ = window.drop_image(old_img);
+            }
+            ed.window_preview_loading = false;
+            ed.window_preview_error = None;
+            cx.notify();
+            return;
+        }
+        ed.window_preview_loading = true;
+        ed.window_preview_error = None;
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { capture_window_thumbnail(hwnd_id, 460, 260) })
+                .await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                let Some(ed) = shell.editing_source.as_mut() else {
+                    return;
+                };
+                if ed.window_preview_req_id != req_id {
+                    return;
+                }
+                ed.window_preview_loading = false;
+                match result {
+                    Ok((w, h, bytes)) => {
+                        if let Some(render_img) = bgra_frame_to_render_image(w, h, bytes) {
+                            if let Some(old_img) = ed.window_preview_image.replace(render_img) {
+                                let _ = window.drop_image(old_img);
+                            }
+                            ed.window_preview_error = None;
+                        } else {
+                            if let Some(old_img) = ed.window_preview_image.take() {
+                                let _ = window.drop_image(old_img);
+                            }
+                            ed.window_preview_error = Some("Invalid thumbnail frame".into());
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(old_img) = ed.window_preview_image.take() {
+                            let _ = window.drop_image(old_img);
+                        }
+                        ed.window_preview_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn browse_logo_file(&mut self, source_id: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -7234,9 +7323,9 @@ impl Render for MiduliveWindowsShell {
                                     );
                                     h_flex()
                                         .id(SharedString::from(format!("bg-preset-{p_idx}")))
-                                        .px_2p5()
-                                        .py_1p5()
-                                        .gap_2()
+                                        .px_3()
+                                        .py_2()
+                                        .gap_2p5()
                                         .items_center()
                                         .rounded(theme.radius)
                                         .border_1()
@@ -7262,7 +7351,8 @@ impl Render for MiduliveWindowsShell {
                                         .child(
                                             div()
                                                 .flex_1()
-                                                .text_xs()
+                                                .text_size(px(13.5))
+                                                .font_medium()
                                                 .text_color(theme.foreground)
                                                 .child(preset.name),
                                         )
@@ -7293,14 +7383,28 @@ impl Render for MiduliveWindowsShell {
                     v_flex()
                         .gap_3()
                         .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(format!(
-                                    "{}: {}",
-                                    tr("Monitor activo", "Active display"),
-                                    active_display
-                                )),
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme.muted_foreground)
+                                        .child(tr("MONITOR ACTIVO", "ACTIVE DISPLAY")),
+                                )
+                                .child(
+                                    div()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded(theme.radius)
+                                        .bg(theme.muted)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .text_size(px(13.5))
+                                        .font_medium()
+                                        .text_color(theme.foreground)
+                                        .child(active_display),
+                                ),
                         )
                         .child(
                             h_flex()
@@ -7415,11 +7519,11 @@ impl Render for MiduliveWindowsShell {
                         )
                         .child(if cameras.is_empty() {
                             div()
-                                .px_2p5()
-                                .py_2()
+                                .px_3()
+                                .py_2p5()
                                 .rounded(theme.radius)
                                 .bg(theme.muted)
-                                .text_xs()
+                                .text_size(px(13.5))
                                 .text_color(theme.muted_foreground)
                                 .child(tr(
                                     "No se detectaron cámaras conectadas. Conecta una webcam y pulsa Actualizar.",
@@ -7428,18 +7532,19 @@ impl Render for MiduliveWindowsShell {
                                 .into_any_element()
                         } else {
                             v_flex()
-                                .gap_1()
-                                .max_h(px(200.))
+                                .gap_1p5()
+                                .max_h(px(220.))
                                 .overflow_y_scrollbar()
+                                .pr_3()
                                 .children(cameras.into_iter().enumerate().map(|(idx, cam)| {
                                     let selected = cam.id == active_id;
                                     let cam_id = cam.id.clone();
                                     let cam_name = cam.name.clone();
                                     h_flex()
                                         .id(SharedString::from(format!("ed-cam-{idx}")))
-                                        .px_2p5()
-                                        .py_1p5()
-                                        .gap_2()
+                                        .px_3()
+                                        .py_2()
+                                        .gap_2p5()
                                         .items_center()
                                         .rounded(theme.radius)
                                         .border_1()
@@ -7463,7 +7568,8 @@ impl Render for MiduliveWindowsShell {
                                         .child(
                                             div()
                                                 .flex_1()
-                                                .text_xs()
+                                                .text_size(px(13.5))
+                                                .font_medium()
                                                 .text_color(theme.foreground)
                                                 .truncate()
                                                 .child(cam.name),
@@ -7500,13 +7606,89 @@ impl Render for MiduliveWindowsShell {
                     let is_fill = cur_layout.mode == CaptureScaleMode::Fill;
                     let windows = self.available_windows.clone();
                     let cur_hwnd = *active_hwnd;
+                    let effective_hwnd = ed
+                        .pending_window
+                        .as_ref()
+                        .map(|(h, _)| *h)
+                        .unwrap_or(cur_hwnd);
                     let active_label = if active_title.is_empty() {
                         tr("Sin ventana seleccionada", "No window selected").to_string()
                     } else {
                         active_title.clone()
                     };
+                    let win_preview_img = ed.window_preview_image.clone();
+                    let win_preview_loading = ed.window_preview_loading;
+                    let win_preview_has_err = ed.window_preview_error.is_some();
+
+                    let preview_box = div()
+                        .w_full()
+                        .h(px(258.))
+                        .flex_none()
+                        .rounded(theme.radius)
+                        .bg(palette::stage())
+                        .border_1()
+                        .border_color(theme.border)
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(if let Some(thumb) = win_preview_img {
+                            img(thumb)
+                                .size_full()
+                                .object_fit(ObjectFit::Contain)
+                                .when(win_preview_loading, |el| el.opacity(0.65))
+                                .into_any_element()
+                        } else if win_preview_loading {
+                            v_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_color(theme.muted_foreground)
+                                .child(AppIcon::Window.icon().small())
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .child(tr(
+                                            "Capturando vista previa…",
+                                            "Capturing preview…",
+                                        )),
+                                )
+                                .into_any_element()
+                        } else if win_preview_has_err {
+                            v_flex()
+                                .items_center()
+                                .px_4()
+                                .gap_1p5()
+                                .text_color(theme.muted_foreground)
+                                .child(AppIcon::Window.icon().small())
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_center()
+                                        .child(tr(
+                                            "Vista previa no disponible (ventana minimizada o protegida)",
+                                            "Preview unavailable (window minimized or protected)",
+                                        )),
+                                )
+                                .into_any_element()
+                        } else {
+                            v_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_color(theme.muted_foreground)
+                                .child(AppIcon::Window.icon().small())
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .child(tr(
+                                            "Selecciona una ventana para previsualizar",
+                                            "Select a window to preview",
+                                        )),
+                                )
+                                .into_any_element()
+                        });
+
                     v_flex()
-                        .gap_2()
+                        .gap_2p5()
                         .child(
                             h_flex()
                                 .items_center()
@@ -7549,9 +7731,22 @@ impl Render for MiduliveWindowsShell {
                                                 .xsmall()
                                                 .icon(AppIcon::RotateCcw.icon())
                                                 .label(tr("Actualizar", "Refresh"))
-                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                .on_click(cx.listener(move |this, _, window, cx| {
                                                     this.refresh_windows();
-                                                    cx.notify();
+                                                    let target = this
+                                                        .editing_source
+                                                        .as_ref()
+                                                        .and_then(|ed| {
+                                                            ed.pending_window.as_ref().map(|(h, _)| *h)
+                                                        })
+                                                        .unwrap_or(cur_hwnd);
+                                                    if target != 0 {
+                                                        this.request_window_thumbnail(
+                                                            target, window, cx,
+                                                        );
+                                                    } else {
+                                                        cx.notify();
+                                                    }
                                                 })),
                                         ),
                                 ),
@@ -7567,13 +7762,14 @@ impl Render for MiduliveWindowsShell {
                                     active_label
                                 )),
                         )
+                        .child(preview_box)
                         .child(if windows.is_empty() {
                             div()
-                                .px_2p5()
-                                .py_2()
+                                .px_3()
+                                .py_2p5()
                                 .rounded(theme.radius)
                                 .bg(theme.muted)
-                                .text_xs()
+                                .text_size(px(13.5))
                                 .text_color(theme.muted_foreground)
                                 .child(tr(
                                     "No hay otras ventanas visibles disponibles. Abre una app y pulsa Actualizar.",
@@ -7583,15 +7779,10 @@ impl Render for MiduliveWindowsShell {
                         } else {
                             v_flex()
                                 .gap_1p5()
-                                .max_h(px(260.))
+                                .max_h(px(210.))
                                 .overflow_y_scrollbar()
                                 .pr_3()
                                 .children(windows.into_iter().enumerate().map(|(idx, win)| {
-                                    let effective_hwnd = ed
-                                        .pending_window
-                                        .as_ref()
-                                        .map(|(h, _)| *h)
-                                        .unwrap_or(cur_hwnd);
                                     let selected = win.hwnd_id == effective_hwnd;
                                     let win_hwnd = win.hwnd_id;
                                     let win_title = win.title.clone();
@@ -7624,7 +7815,8 @@ impl Render for MiduliveWindowsShell {
                                         .child(
                                             div()
                                                 .flex_1()
-                                                .text_xs()
+                                                .text_size(px(13.5))
+                                                .font_medium()
                                                 .text_color(theme.foreground)
                                                 .truncate()
                                                 .child(win.title),
@@ -7632,6 +7824,7 @@ impl Render for MiduliveWindowsShell {
                                         .child(
                                             div()
                                                 .text_xs()
+                                                .font_features(tabular_figures())
                                                 .text_color(theme.muted_foreground)
                                                 .child(dims),
                                         )
@@ -7642,12 +7835,12 @@ impl Render for MiduliveWindowsShell {
                                                     .text_color(palette::accent()),
                                             )
                                         })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                        .on_click(cx.listener(move |this, _, window, cx| {
                                             if let Some(ed) = this.editing_source.as_mut() {
                                                 ed.pending_window =
                                                     Some((win_hwnd, win_title.clone()));
-                                                cx.notify();
                                             }
+                                            this.request_window_thumbnail(win_hwnd, window, cx);
                                         }))
                                 }))
                                 .into_any_element()
@@ -7679,7 +7872,8 @@ impl Render for MiduliveWindowsShell {
                                 .bg(theme.muted)
                                 .border_1()
                                 .border_color(theme.border)
-                                .text_xs()
+                                .text_size(px(13.5))
+                                .font_medium()
                                 .text_color(theme.foreground)
                                 .truncate()
                                 .child(path_label),
@@ -7725,14 +7919,16 @@ impl Render for MiduliveWindowsShell {
                         .gap_2p5()
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(13.5))
+                                .font_medium()
                                 .text_color(theme.muted_foreground)
                                 .child(tr("Título", "Heading")),
                         )
                         .child(Input::new(&input_a))
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(13.5))
+                                .font_medium()
                                 .text_color(theme.muted_foreground)
                                 .child(tr("Subtítulo", "Subtitle")),
                         )
@@ -7792,9 +7988,9 @@ impl Render for MiduliveWindowsShell {
                         let text = item.text.clone();
                         h_flex()
                             .id(SharedString::from(format!("chk-item-{i}")))
-                            .px_2()
-                            .py_1()
-                            .gap_2()
+                            .px_3()
+                            .py_1p5()
+                            .gap_2p5()
                             .items_center()
                             .rounded(theme.radius)
                             .bg(theme.muted)
@@ -7843,7 +8039,8 @@ impl Render for MiduliveWindowsShell {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_xs()
+                                    .text_size(px(13.5))
+                                    .font_medium()
                                     .text_color(if done {
                                         theme.muted_foreground
                                     } else {
@@ -7934,8 +8131,8 @@ impl Render for MiduliveWindowsShell {
                     let ib = input_b.clone();
                     let msg_rows = cfg.messages.iter().enumerate().map(|(i, m)| {
                         h_flex()
-                            .px_2()
-                            .py_1()
+                            .px_3()
+                            .py_1p5()
                             .gap_2()
                             .items_center()
                             .rounded(theme.radius)
@@ -7944,7 +8141,7 @@ impl Render for MiduliveWindowsShell {
                             .border_color(theme.border)
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(13.5))
                                     .font_semibold()
                                     .text_color(palette::accent())
                                     .child(format!("{}:", m.author)),
@@ -7954,7 +8151,8 @@ impl Render for MiduliveWindowsShell {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_xs()
+                                    .text_size(px(13.5))
+                                    .font_medium()
                                     .text_color(theme.foreground)
                                     .child(m.text.clone()),
                             )
@@ -8030,15 +8228,14 @@ impl Render for MiduliveWindowsShell {
                     .justify_center()
                     .p_6()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.editing_source = None;
-                        cx.notify();
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_source_editor(window, cx);
                     }))
                     .child(
                         v_flex()
                             .id("source-editor-card")
                             .w(px(500.))
-                            .max_h(px(580.))
+                            .max_h(px(680.))
                             .rounded(theme.radius_lg)
                             .bg(theme.popover)
                             .border_1()
@@ -8077,9 +8274,8 @@ impl Render for MiduliveWindowsShell {
                                             .ghost()
                                             .xsmall()
                                             .icon(IconName::Close)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.editing_source = None;
-                                                cx.notify();
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.close_source_editor(window, cx);
                                             })),
                                     ),
                             )
@@ -8105,9 +8301,8 @@ impl Render for MiduliveWindowsShell {
                                             .outline()
                                             .small()
                                             .label(tr("Cancelar", "Cancel"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.editing_source = None;
-                                                cx.notify();
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.close_source_editor(window, cx);
                                             })),
                                     )
                                     .child(
@@ -8115,21 +8310,27 @@ impl Render for MiduliveWindowsShell {
                                             .primary()
                                             .small()
                                             .label(tr("Aceptar", "Apply"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if let Some(ed) = this.editing_source.take()
-                                                    && let Some((win_hwnd, win_title)) =
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                if let Some(ed) = this.editing_source.take() {
+                                                    if let Some(old_img) = ed.window_preview_image {
+                                                        let _ = window.drop_image(old_img);
+                                                    }
+                                                    if let Some((win_hwnd, win_title)) =
                                                         ed.pending_window
-                                                    && let Some(s) = this
-                                                        .scenes
-                                                        .active_scene_mut()
-                                                        .source_mut(ed.source_id)
-                                                    && let SourceKind::Window { hwnd_id, title } =
-                                                        &mut s.kind
-                                                {
-                                                    *hwnd_id = win_hwnd;
-                                                    *title = win_title.clone();
-                                                    s.name = win_title;
-                                                    this.sync_layers_to_engine();
+                                                        && let Some(s) = this
+                                                            .scenes
+                                                            .active_scene_mut()
+                                                            .source_mut(ed.source_id)
+                                                        && let SourceKind::Window {
+                                                            hwnd_id,
+                                                            title,
+                                                        } = &mut s.kind
+                                                    {
+                                                        *hwnd_id = win_hwnd;
+                                                        *title = win_title.clone();
+                                                        s.name = win_title;
+                                                        this.sync_layers_to_engine();
+                                                    }
                                                 }
                                                 cx.notify();
                                             })),
@@ -8147,11 +8348,15 @@ impl Render for MiduliveWindowsShell {
             .text_color(theme.foreground)
             .font_family(theme.font_family.clone())
             .text_size(theme.font_size)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let key = ev.keystroke.key.as_str();
                 if key == "escape" && this.has_open_modal() {
                     this.show_add_source_menu = false;
-                    this.editing_source = None;
+                    if let Some(ed) = this.editing_source.take()
+                        && let Some(old_img) = ed.window_preview_image
+                    {
+                        let _ = window.drop_image(old_img);
+                    }
                     this.show_settings = false;
                     this.editing_scene_rename = None;
                     cx.notify();
