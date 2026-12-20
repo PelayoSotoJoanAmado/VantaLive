@@ -2718,7 +2718,7 @@ impl Render for MiduliveWindowsShell {
             });
 
         let preview_content = if let Some(preview_img) = self.preview_image.as_ref() {
-            let img_el = img(preview_img.clone()).size_full().object_fit(ObjectFit::Contain);
+            let preview_img_paint = preview_img.clone();
             let bounds_cell = self.preview_bounds.clone();
             let target_size_atomic = self
                 .engine
@@ -2728,6 +2728,7 @@ impl Render for MiduliveWindowsShell {
             let source_selected = self.source_selected;
             let source_rect = self.current_source_rect();
             let accent = palette::accent();
+            let canvas_border = theme.border;
 
             let interactive_canvas = div()
                 .id("preview-interactive-canvas")
@@ -2749,7 +2750,6 @@ impl Render for MiduliveWindowsShell {
                     MouseButton::Left,
                     cx.listener(|this, _: &MouseUpEvent, _, _| this.preview_mouse_up()),
                 )
-                .child(img_el)
                 .child(
                     canvas(
                         move |bounds, window, _| {
@@ -2769,6 +2769,34 @@ impl Render for MiduliveWindowsShell {
                             canvas_rect
                         },
                         move |_, canvas_rect, window, _| {
+                            let quad = |x: Pixels, y: Pixels, w: Pixels, h: Pixels| Bounds {
+                                origin: point(x, y),
+                                size: size(w, h),
+                            };
+                            // Pinta la imagen del preview en el MISMO `canvas_rect` 16:9 exacto
+                            // que usa la caja de selección (0 px de desfase ni estiramiento).
+                            let _ = window.paint_image(
+                                canvas_rect,
+                                canvas_rect,
+                                Corners::default(),
+                                preview_img_paint.clone(),
+                                0,
+                                false,
+                            );
+                            // Contorno sutil del lienzo 16:9 de grabación.
+                            let ct = px(1.0);
+                            let cl = canvas_rect.origin.x;
+                            let cr_top = canvas_rect.origin.y;
+                            let cw_px = canvas_rect.size.width;
+                            let ch_px = canvas_rect.size.height;
+                            for edge in [
+                                quad(cl, cr_top, cw_px, ct),
+                                quad(cl, cr_top + ch_px - ct, cw_px, ct),
+                                quad(cl, cr_top, ct, ch_px),
+                                quad(cl + cw_px - ct, cr_top, ct, ch_px),
+                            ] {
+                                window.paint_quad(fill(edge, canvas_border));
+                            }
                             if !source_selected {
                                 return;
                             }
@@ -2778,10 +2806,6 @@ impl Render for MiduliveWindowsShell {
                             let bw = px(source_rect.width() as f32 * k);
                             let bh = px(source_rect.height() as f32 * k);
                             let border_t = px(2.0);
-                            let quad = |x: Pixels, y: Pixels, w: Pixels, h: Pixels| Bounds {
-                                origin: point(x, y),
-                                size: size(w, h),
-                            };
                             // Borde de selección morado (idéntico a Midulive original).
                             for edge in [
                                 quad(left, top, bw, border_t),

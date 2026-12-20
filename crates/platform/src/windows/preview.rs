@@ -84,14 +84,39 @@ float4 ps_main(VsOut i) : SV_Target {
     return float4(saturate(float3(r, g, b)), 1.0);
 }
 
-// Filtro supersampleado 4-tap para reescalado BGRA nítido sin aliasing de texto/código.
+// Filtro bicúbico Catmull-Rom nítido (5 muestras bilineales hardware) para texto/código sin blur.
 float4 ps_bgra(VsOut i) : SV_Target {
-    float2 d = float2(inv_dst_w, inv_dst_h) * 0.25;
-    float4 c = bgra_tex.Sample(lin_sampler, i.uv + float2(-d.x, -d.y))
-             + bgra_tex.Sample(lin_sampler, i.uv + float2( d.x, -d.y))
-             + bgra_tex.Sample(lin_sampler, i.uv + float2(-d.x,  d.y))
-             + bgra_tex.Sample(lin_sampler, i.uv + float2( d.x,  d.y));
-    return float4(saturate((c * 0.25).rgb), 1.0);
+    uint sw_u, sh_u;
+    bgra_tex.GetDimensions(sw_u, sh_u);
+    float2 tex_size = max(float2(sw_u, sh_u), float2(1.0, 1.0));
+    float2 inv_size = 1.0 / tex_size;
+
+    float2 sample_pos = i.uv * tex_size;
+    float2 tex_pos1 = floor(sample_pos - 0.5) + 0.5;
+    float2 f = sample_pos - tex_pos1;
+
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    float2 w3 = f * f * (-0.5 + 0.5 * f);
+
+    float2 w12 = w1 + w2;
+    float2 offset12 = w2 / max(w12, float2(1e-5, 1e-5));
+
+    float2 tc0 = (tex_pos1 - 1.0) * inv_size;
+    float2 tc3 = (tex_pos1 + 2.0) * inv_size;
+    float2 tc12 = (tex_pos1 + offset12) * inv_size;
+
+    float4 result = 0.0;
+    result += bgra_tex.SampleLevel(lin_sampler, float2(tc12.x, tc0.y), 0) * (w12.x * w0.y);
+    result += bgra_tex.SampleLevel(lin_sampler, float2(tc0.x, tc12.y), 0) * (w0.x * w12.y);
+    result += bgra_tex.SampleLevel(lin_sampler, float2(tc12.x, tc12.y), 0) * (w12.x * w12.y);
+    result += bgra_tex.SampleLevel(lin_sampler, float2(tc3.x, tc12.y), 0) * (w3.x * w12.y);
+    result += bgra_tex.SampleLevel(lin_sampler, float2(tc12.x, tc3.y), 0) * (w12.x * w3.y);
+
+    float weight_sum = (w12.x * w0.y) + (w0.x * w12.y) + (w12.x * w12.y)
+                     + (w3.x * w12.y) + (w12.x * w3.y);
+    return float4(saturate((result / max(weight_sum, 1e-5)).rgb), 1.0);
 }
 "#;
 
