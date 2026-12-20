@@ -971,13 +971,13 @@ fn notify_preview_wake(wake: &(Mutex<u64>, Condvar)) {
 }
 
 /// Backoff progresivo para reintentos de `DesktopCapture` (ej. `E_ACCESSDENIED 0x80070005`
-/// transitorio al arrancar o durante transiciones UAC/escritorio): rápido al inicio (100 ms)
+/// transitorio al arrancar o durante transiciones UAC/escritorio): rápido al inicio (50 ms)
 /// para minimizar demora sin saturar la GPU.
 fn capture_retry_backoff(attempt: u32) -> Duration {
     match attempt {
-        0..=3 => Duration::from_millis(100),
-        4..=7 => Duration::from_millis(250),
-        _ => Duration::from_millis(500),
+        0..=4 => Duration::from_millis(50),
+        5..=8 => Duration::from_millis(150),
+        _ => Duration::from_millis(350),
     }
 }
 
@@ -6322,10 +6322,10 @@ mod tests {
         assert_eq!(moved.offset_y, 0.0);
         assert!((moved.scale_x - 0.5).abs() < 1e-4);
 
-        // 5) Backoff rápido para 0x80070005 al arrancar (100ms -> 250ms -> 500ms).
-        assert_eq!(capture_retry_backoff(0), Duration::from_millis(100));
-        assert_eq!(capture_retry_backoff(5), Duration::from_millis(250));
-        assert_eq!(capture_retry_backoff(10), Duration::from_millis(500));
+        // 5) Backoff rápido para 0x80070005 al arrancar (50ms -> 150ms -> 350ms).
+        assert_eq!(capture_retry_backoff(0), Duration::from_millis(50));
+        assert_eq!(capture_retry_backoff(5), Duration::from_millis(150));
+        assert_eq!(capture_retry_backoff(10), Duration::from_millis(350));
     }
 
     #[test]

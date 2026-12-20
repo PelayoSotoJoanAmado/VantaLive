@@ -3,6 +3,7 @@
 //! target offscreen BGRA) y puente thread-safe `PreviewFrameSlot` entre el hilo de
 //! captura/encoding y el hilo de ventana Win32.
 
+use super::compositor::D3d11ContextLock;
 use super::gpu::{AdapterInfo, GpuDevice};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -884,6 +885,7 @@ impl PreviewRenderer {
         let cbs = [Some(self.cb.clone())];
         let samplers = [Some(self.sampler.clone())];
 
+        let _ctx_lock = D3d11ContextLock::acquire(&self.context);
         // SAFETY: Todos los objetos D3D11 pertenecen a `self.device` y son válidos durante la secuencia.
         unsafe {
             self.context.ClearRenderTargetView(rtv, &CLEAR_COLOR_RGBA);
@@ -891,6 +893,7 @@ impl PreviewRenderer {
             self.context.IASetInputLayout(None);
             self.context.RSSetState(&self.rasterizer);
             self.context.RSSetViewports(Some(&[viewport]));
+            self.context.OMSetBlendState(None, None, 0xFFFF_FFFF);
             self.context.OMSetRenderTargets(Some(&rtvs), None);
             self.context.VSSetShader(&self.vs, None);
             self.context.PSSetShader(&self.ps_bgra, None);
@@ -965,6 +968,7 @@ impl PreviewRenderer {
         let cbs = [Some(self.cb.clone())];
         let samplers = [Some(self.sampler.clone())];
 
+        let _ctx_lock = D3d11ContextLock::acquire(&self.context);
         // SAFETY: Todos los objetos D3D11 (RTV, SRVs, shaders, sampler, constant buffer y
         // estado rasterizador) pertenecen a `self.device` y son válidos durante toda la secuencia.
         unsafe {
@@ -973,6 +977,7 @@ impl PreviewRenderer {
             self.context.IASetInputLayout(None);
             self.context.RSSetState(&self.rasterizer);
             self.context.RSSetViewports(Some(&[viewport]));
+            self.context.OMSetBlendState(None, None, 0xFFFF_FFFF);
             self.context.OMSetRenderTargets(Some(&rtvs), None);
             self.context.VSSetShader(&self.vs, None);
             self.context.PSSetShader(&self.ps, None);

@@ -23,14 +23,46 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_RASTERIZER_DESC,
     D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC, D3D11_SUBRESOURCE_DATA,
     D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
-    ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
-    ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
-    ID3D11Texture2D, ID3D11VertexShader,
+    ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+    ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
+    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
-use windows::core::PCSTR;
+use windows::core::{Interface, PCSTR};
+
+/// Guardia RAII sobre `ID3D11Multithread::Enter` / `Leave` para ejecutar secuencias completas
+/// de estado del contexto inmediato (`OMSetRenderTargets` → `Draw` → unbind) de forma atómica
+/// entre el hilo del compositor y los hilos de lectura del preview sin parpadeos negros.
+pub(crate) struct D3d11ContextLock {
+    mt: Option<ID3D11Multithread>,
+}
+
+impl D3d11ContextLock {
+    pub(crate) fn acquire(context: &ID3D11DeviceContext) -> Self {
+        let mt = context.cast::<ID3D11Multithread>().ok();
+        if let Some(ref m) = mt {
+            // SAFETY: `m` es un `ID3D11Multithread` válido obtenido del contexto inmediato;
+            // cada `Enter()` se empareja determinísticamente con `Leave()` en `Drop`.
+            unsafe {
+                m.Enter();
+            }
+        }
+        Self { mt }
+    }
+}
+
+impl Drop for D3d11ContextLock {
+    fn drop(&mut self) {
+        if let Some(ref m) = self.mt {
+            // SAFETY: Empareja exactamente el `Enter()` ejecutado en `D3d11ContextLock::acquire`.
+            unsafe {
+                m.Leave();
+            }
+        }
+    }
+}
 
 /// Color de fondo / letterbox (`#0D0F14`) en RGBA normalizado para `ClearRenderTargetView`.
 pub const LETTERBOX_BG_RGBA: [f32; 4] = [13.0 / 255.0, 15.0 / 255.0, 20.0 / 255.0, 1.0];
@@ -673,6 +705,9 @@ impl CanvasCompositor {
         if prune_cache {
             self.prune_unused_images(&[layers]);
         }
+
+        // Serializa toda la secuencia Clear + capas + unbind frente a los hilos de preview.
+        let _ctx_lock = D3d11ContextLock::acquire(context);
 
         // 1. Limpia siempre todo el lienzo al color de fondo `#0D0F14`.
         // SAFETY: `dst_rtv` es un `ID3D11RenderTargetView` válido del `device`.
