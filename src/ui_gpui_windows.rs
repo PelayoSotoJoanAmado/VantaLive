@@ -12,9 +12,14 @@ use crate::engine::output::{Headers, OutputWorkers};
 use crate::engine::recorder::Recorder;
 use crate::engine::voice::{ClipDetector, LIMITER_LOOKAHEAD, Limiter, VoiceChain};
 use crate::i18n::{self, tr};
+use crate::overlay_raster::{
+    BACKGROUND_PRESETS, CanvasId, ChatMessage, ChecklistItem, LayerLayout, Scene, SceneManager,
+    SourceItem, SourceKind, SourcePreset,
+};
 use crate::ui_windows::MIN_START_FREE_BYTES;
 use arrayvec::ArrayVec;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{
@@ -26,7 +31,11 @@ use gpui_kit::*;
 use ::platform::windows::aac::{AUDIO_SAMPLE_RATE, WindowsAacEncoder};
 use ::platform::windows::audio_capture::WasapiCapture;
 use ::platform::windows::capture::{
-    CaptureRect, CaptureScaleMode, CaptureTransform, DesktopCapture, compute_dst_rect,
+    CaptureRect, CaptureScaleMode, CaptureTransform, DesktopCapture, DisplayRotation,
+    compute_dst_rect,
+};
+use ::platform::windows::compositor::{
+    ImageLayerData, LayerKind, LayerSpec, compute_layer_rect,
 };
 use ::platform::windows::devices::{
     AudioDeviceInfo, AudioFlow, DisplayInfo, enumerate_audio_devices, enumerate_displays,
@@ -39,6 +48,7 @@ use ::platform::windows::preview::PreviewFrameSlot;
 use smallvec::smallvec;
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -48,6 +58,8 @@ use std::time::{Duration, Instant};
 
 const PREVIEW_WIDTH: u32 = 1920;
 const PREVIEW_HEIGHT: u32 = 1080;
+const VERTICAL_PREVIEW_WIDTH: u32 = 1080;
+const VERTICAL_PREVIEW_HEIGHT: u32 = 1920;
 const PREVIEW_POLL_INTERVAL: Duration = Duration::from_millis(16);
 const UI_POLL_INTERVAL: Duration = Duration::from_millis(16);
 const IDLE_CAPTURE_PERIOD: Duration = Duration::from_millis(16);
@@ -322,11 +334,7 @@ pub fn format_gain_db(gain: f32) -> String {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CanvasPreviewMode {
-    Horizontal,
-    Vertical,
-}
+// Dual Horizontal / Vertical toggles use `CanvasId` from `crate::overlay_raster`.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QualityPreset {
@@ -752,7 +760,13 @@ struct EngineSnapshot {
 enum EngineCommand {
     SelectDisplay(u32),
     SetQuality(QualityPreset),
+    #[allow(dead_code)]
     SetCaptureTransform(CaptureTransform),
+    SetLayers {
+        horizontal: Vec<LayerSpec>,
+        vertical_enabled: bool,
+        vertical: Vec<LayerSpec>,
+    },
     SetOutputDir(String),
     SelectSystemDevice(Option<String>),
     SelectMicDevice(Option<String>),
@@ -936,9 +950,13 @@ struct EngineRuntime {
     preview_frame: Arc<Mutex<Option<PreviewBgraFrame>>>,
     preview_target_size: Arc<AtomicU64>,
     preview_wake: Arc<(Mutex<u64>, Condvar)>,
+    preview_v_frame: Arc<Mutex<Option<PreviewBgraFrame>>>,
+    preview_v_target_size: Arc<AtomicU64>,
+    preview_v_wake: Arc<(Mutex<u64>, Condvar)>,
     preview_stop: Arc<AtomicBool>,
     engine_thread: Option<std::thread::JoinHandle<()>>,
     preview_thread: Option<std::thread::JoinHandle<()>>,
+    preview_v_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 fn notify_preview_wake(wake: &(Mutex<u64>, Condvar)) {
@@ -979,8 +997,9 @@ impl EngineRuntime {
         initial_mic_device: Option<String>,
     ) -> Result<(Self, GpuiRecorderState), String> {
         let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCommand>();
-        let (init_tx, init_rx) =
-            mpsc::sync_channel::<Result<(GpuiRecorderState, PreviewFrameSlot), String>>(1);
+        let (init_tx, init_rx) = mpsc::sync_channel::<
+            Result<(GpuiRecorderState, PreviewFrameSlot, PreviewFrameSlot), String>,
+        >(1);
 
         let initial_state = GpuiRecorderState::new(
             "Direct3D 11 GPU".to_string(),
@@ -997,6 +1016,8 @@ impl EngineRuntime {
         let snapshot_engine = Arc::clone(&snapshot);
         let preview_wake = Arc::new((Mutex::new(0u64), Condvar::new()));
         let preview_wake_engine = Arc::clone(&preview_wake);
+        let preview_v_wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let preview_v_wake_engine = Arc::clone(&preview_v_wake);
 
         let engine_thread = std::thread::Builder::new()
             .name("midulive-gpui-engine".to_string())
@@ -1013,11 +1034,12 @@ impl EngineRuntime {
                     init_tx,
                     snapshot_engine,
                     preview_wake_engine,
+                    preview_v_wake_engine,
                 );
             })
             .map_err(|e| format!("Failed to spawn midulive-gpui-engine: {e}"))?;
 
-        let (ready_state, preview_slot) = match init_rx.recv() {
+        let (ready_state, preview_slot, preview_v_slot) = match init_rx.recv() {
             Ok(Ok(bundle)) => bundle,
             Ok(Err(err)) => {
                 let _ = cmd_tx.send(EngineCommand::Shutdown);
@@ -1036,6 +1058,11 @@ impl EngineRuntime {
             PREVIEW_WIDTH,
             PREVIEW_HEIGHT,
         )));
+        let preview_v_frame: Arc<Mutex<Option<PreviewBgraFrame>>> = Arc::new(Mutex::new(None));
+        let preview_v_target_size = Arc::new(AtomicU64::new(pack_preview_size(
+            VERTICAL_PREVIEW_WIDTH,
+            VERTICAL_PREVIEW_HEIGHT,
+        )));
         let preview_stop = Arc::new(AtomicBool::new(false));
         let preview_frame_worker = Arc::clone(&preview_frame);
         let preview_target_worker = Arc::clone(&preview_target_size);
@@ -1047,10 +1074,32 @@ impl EngineRuntime {
             .spawn(move || {
                 preview_readback_loop(
                     preview_slot,
+                    PREVIEW_WIDTH,
+                    PREVIEW_HEIGHT,
                     preview_frame_worker,
                     preview_target_worker,
                     preview_wake_worker,
                     preview_stop_worker,
+                );
+            })
+            .ok();
+
+        let preview_v_frame_worker = Arc::clone(&preview_v_frame);
+        let preview_v_target_worker = Arc::clone(&preview_v_target_size);
+        let preview_v_wake_worker = Arc::clone(&preview_v_wake);
+        let preview_v_stop_worker = Arc::clone(&preview_stop);
+
+        let preview_v_thread = std::thread::Builder::new()
+            .name("midulive-gpui-preview-v".to_string())
+            .spawn(move || {
+                preview_readback_loop(
+                    preview_v_slot,
+                    VERTICAL_PREVIEW_WIDTH,
+                    VERTICAL_PREVIEW_HEIGHT,
+                    preview_v_frame_worker,
+                    preview_v_target_worker,
+                    preview_v_wake_worker,
+                    preview_v_stop_worker,
                 );
             })
             .ok();
@@ -1062,9 +1111,13 @@ impl EngineRuntime {
                 preview_frame,
                 preview_target_size,
                 preview_wake,
+                preview_v_frame,
+                preview_v_target_size,
+                preview_v_wake,
                 preview_stop,
                 engine_thread: Some(engine_thread),
                 preview_thread,
+                preview_v_thread,
             },
             ready_state,
         ))
@@ -1073,8 +1126,12 @@ impl EngineRuntime {
     fn shutdown(&mut self) {
         self.preview_stop.store(true, Ordering::Release);
         notify_preview_wake(&self.preview_wake);
+        notify_preview_wake(&self.preview_v_wake);
         let _ = self.cmd_tx.send(EngineCommand::Shutdown);
         if let Some(handle) = self.preview_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.preview_v_thread.take() {
             let _ = handle.join();
         }
         if let Some(handle) = self.engine_thread.take() {
@@ -1091,12 +1148,14 @@ impl Drop for EngineRuntime {
 
 fn preview_readback_loop(
     preview: PreviewFrameSlot,
+    init_w: u32,
+    init_h: u32,
     out_frame: Arc<Mutex<Option<PreviewBgraFrame>>>,
     target_size: Arc<AtomicU64>,
     wake: Arc<(Mutex<u64>, Condvar)>,
     stop: Arc<AtomicBool>,
 ) {
-    let mut renderer = match preview.create_offscreen_renderer(PREVIEW_WIDTH, PREVIEW_HEIGHT) {
+    let mut renderer = match preview.create_offscreen_renderer(init_w, init_h) {
         Ok(r) => r,
         Err(err) => {
             log::warn!("GPUI preview offscreen renderer failed to initialize: {err}");
@@ -1163,9 +1222,10 @@ fn gpui_engine_loop(
     voice_processing: bool,
     initial_mic_device: Option<String>,
     cmd_rx: Receiver<EngineCommand>,
-    init_tx: mpsc::SyncSender<Result<(GpuiRecorderState, PreviewFrameSlot), String>>,
+    init_tx: mpsc::SyncSender<Result<(GpuiRecorderState, PreviewFrameSlot, PreviewFrameSlot), String>>,
     snapshot: Arc<Mutex<EngineSnapshot>>,
     preview_wake: Arc<(Mutex<u64>, Condvar)>,
+    preview_v_wake: Arc<(Mutex<u64>, Condvar)>,
 ) {
     let gpu = match GpuDevice::new() {
         Ok(g) => g,
@@ -1175,6 +1235,7 @@ fn gpui_engine_loop(
         }
     };
     let preview = PreviewFrameSlot::new(&gpu);
+    let preview_v = PreviewFrameSlot::new(&gpu);
     let displays = enumerate_displays(&gpu).unwrap_or_else(|err| {
         log::warn!("GPUI display enumeration failed: {err}");
         Vec::new()
@@ -1223,20 +1284,31 @@ fn gpui_engine_loop(
 
     let mut last_capture_err: Option<String> = None;
     let mut capture_retry_attempts = 0u32;
+    let mut current_h_layers: Option<Vec<LayerSpec>> = None;
+    let mut current_v_enabled = false;
+    let mut current_v_layers: Vec<LayerSpec> = Vec::new();
     let mut desktop = open_desktop_capture(
         &gpu,
         &preview,
         &preview_wake,
+        &preview_v,
+        &preview_v_wake,
         state.selected_display_index(),
         state.quality,
         state.capture_transform,
+        current_h_layers.as_deref(),
+        current_v_enabled,
+        &current_v_layers,
         &mut last_capture_err,
     );
     if let Some(cap) = desktop.as_ref() {
         state.active_desktop_size = cap.desktop_size();
     }
     publish_snapshot(&snapshot, &state);
-    if init_tx.send(Ok((state.clone(), preview.clone()))).is_err() {
+    if init_tx
+        .send(Ok((state.clone(), preview.clone(), preview_v.clone())))
+        .is_err()
+    {
         return;
     }
 
@@ -1256,6 +1328,7 @@ fn gpui_engine_loop(
         let mut cmd_dirty = false;
         let mut peak_dirty = false;
         let mut pending_transform: Option<CaptureTransform> = None;
+        let mut pending_layers: Option<(Vec<LayerSpec>, bool, Vec<LayerSpec>)> = None;
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 EngineCommand::SelectDisplay(output_idx) => {
@@ -1270,14 +1343,20 @@ fn gpui_engine_loop(
                         last_capture_err = None;
                         capture_retry_attempts = 0;
                         preview.clear();
+                        preview_v.clear();
                         drop(desktop.take());
                         desktop = open_desktop_capture(
                             &gpu,
                             &preview,
                             &preview_wake,
+                            &preview_v,
+                            &preview_v_wake,
                             output_idx,
                             state.quality,
                             state.capture_transform,
+                            current_h_layers.as_deref(),
+                            current_v_enabled,
+                            &current_v_layers,
                             &mut last_capture_err,
                         );
                         if let Some(cap) = desktop.as_ref() {
@@ -1303,14 +1382,20 @@ fn gpui_engine_loop(
                         last_capture_err = None;
                         capture_retry_attempts = 0;
                         preview.clear();
+                        preview_v.clear();
                         drop(desktop.take());
                         desktop = open_desktop_capture(
                             &gpu,
                             &preview,
                             &preview_wake,
+                            &preview_v,
+                            &preview_v_wake,
                             state.selected_display_index(),
                             state.quality,
                             state.capture_transform,
+                            current_h_layers.as_deref(),
+                            current_v_enabled,
+                            &current_v_layers,
                             &mut last_capture_err,
                         );
                         if desktop.is_none() {
@@ -1324,6 +1409,14 @@ fn gpui_engine_loop(
                 EngineCommand::SetCaptureTransform(transform) => {
                     // Coalesce múltiples eventos de ratón al último transform para 0 cola de delay.
                     pending_transform = Some(transform.sanitized());
+                }
+                EngineCommand::SetLayers {
+                    horizontal,
+                    vertical_enabled,
+                    vertical,
+                } => {
+                    // Coalesce actualizaciones rápidas de capas (arrastre/redimensionado a 60 fps).
+                    pending_layers = Some((horizontal, vertical_enabled, vertical));
                 }
                 EngineCommand::SetOutputDir(dir) => {
                     if state.can_change_capture_settings() {
@@ -1435,15 +1528,40 @@ fn gpui_engine_loop(
             break;
         }
 
+        if let Some((h_layers, v_enabled, v_layers)) = pending_layers {
+            current_h_layers = Some(h_layers.clone());
+            current_v_enabled = v_enabled;
+            current_v_layers = v_layers.clone();
+            if !v_enabled {
+                preview_v.clear();
+            }
+            if let Some(cap) = desktop.as_mut() {
+                cap.set_layers(h_layers);
+                cap.set_vertical_layers(v_enabled, v_layers);
+                if cap.recomposite_now().unwrap_or(false) {
+                    if cap.copy_preview_to(&preview).is_ok() {
+                        notify_preview_wake(&preview_wake);
+                    }
+                    if v_enabled && cap.copy_vertical_preview_to(&preview_v).is_ok() {
+                        notify_preview_wake(&preview_v_wake);
+                    }
+                }
+            }
+            cmd_dirty = true;
+        }
+
         if let Some(transform) = pending_transform {
             state.capture_transform = transform;
             if let Some(cap) = desktop.as_mut() {
                 cap.set_transform(transform);
                 // Re-compone y despierta el hilo de preview al instante (< 1 ms) al arrastrar.
-                if cap.recomposite_now().unwrap_or(false)
-                    && cap.copy_preview_to(&preview).is_ok()
-                {
-                    notify_preview_wake(&preview_wake);
+                if cap.recomposite_now().unwrap_or(false) {
+                    if cap.copy_preview_to(&preview).is_ok() {
+                        notify_preview_wake(&preview_wake);
+                    }
+                    if cap.vertical_enabled() && cap.copy_vertical_preview_to(&preview_v).is_ok() {
+                        notify_preview_wake(&preview_v_wake);
+                    }
                 }
             }
             cmd_dirty = true;
@@ -1454,9 +1572,14 @@ fn gpui_engine_loop(
                 &gpu,
                 &preview,
                 &preview_wake,
+                &preview_v,
+                &preview_v_wake,
                 state.selected_display_index(),
                 state.quality,
                 state.capture_transform,
+                current_h_layers.as_deref(),
+                current_v_enabled,
+                &current_v_layers,
                 &mut last_capture_err,
             );
             if let Some(cap) = desktop.as_ref() {
@@ -1484,6 +1607,13 @@ fn gpui_engine_loop(
                         log::warn!("GPUI copy_preview_to failed: {err}");
                     } else {
                         notify_preview_wake(&preview_wake);
+                    }
+                    if cap.vertical_enabled() {
+                        if let Err(err) = cap.copy_vertical_preview_to(&preview_v) {
+                            log::warn!("GPUI copy_vertical_preview_to failed: {err}");
+                        } else {
+                            notify_preview_wake(&preview_v_wake);
+                        }
                     }
                 }
                 Err(err) => {
@@ -1550,13 +1680,19 @@ fn gpui_engine_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_desktop_capture(
     gpu: &GpuDevice,
     preview: &PreviewFrameSlot,
     preview_wake: &(Mutex<u64>, Condvar),
+    preview_v: &PreviewFrameSlot,
+    preview_v_wake: &(Mutex<u64>, Condvar),
     output_index: u32,
     preset: QualityPreset,
     transform: CaptureTransform,
+    h_layers: Option<&[LayerSpec]>,
+    v_enabled: bool,
+    v_layers: &[LayerSpec],
     last_err: &mut Option<String>,
 ) -> Option<DesktopCapture> {
     match DesktopCapture::new_for_output(gpu, output_index, preset.width(), preset.height()) {
@@ -1569,13 +1705,23 @@ fn open_desktop_capture(
                 );
             }
             cap.set_transform(transform);
+            if let Some(layers) = h_layers {
+                cap.set_layers(layers.to_vec());
+            }
+            cap.set_vertical_layers(v_enabled, v_layers.to_vec());
             for _ in 0..5 {
                 if cap.capture_nv12(10).is_err() || cap.has_captured_frame() {
                     break;
                 }
             }
+            if !cap.has_captured_frame() && h_layers.is_some() {
+                let _ = cap.recomposite_now();
+            }
             if cap.copy_preview_to(preview).is_ok() {
                 notify_preview_wake(preview_wake);
+            }
+            if v_enabled && cap.copy_vertical_preview_to(preview_v).is_ok() {
+                notify_preview_wake(preview_v_wake);
             }
             Some(cap)
         }
@@ -1978,12 +2124,291 @@ enum SourceDragKind {
 
 #[derive(Clone, Copy, Debug)]
 struct SourceDrag {
+    canvas: CanvasId,
+    source_id: u64,
     kind: SourceDragKind,
     start_mouse: (f32, f32),
-    start_transform: CaptureTransform,
+    start_layout: LayerLayout,
     start_rect: CaptureRect,
     base_size: (f32, f32),
     anchor: (f32, f32),
+}
+
+struct SourceEditorState {
+    source_id: u64,
+    input_a: Entity<InputState>,
+    input_b: Entity<InputState>,
+}
+
+/// Calcula el tamaño natural (en píxeles) de una fuente para posicionamiento y hit-test.
+fn source_natural_size(
+    src: &SourceItem,
+    desktop_size: (u32, u32),
+    canvas_size: (u32, u32),
+) -> (u32, u32) {
+    match &src.kind {
+        SourceKind::Background(_) => canvas_size,
+        SourceKind::Display { .. } => desktop_size,
+        SourceKind::Logo(_)
+        | SourceKind::Title(_)
+        | SourceKind::Checklist(_)
+        | SourceKind::Chat(_) => src
+            .cached_raster
+            .as_ref()
+            .map(|r| (r.width.max(1), r.height.max(1)))
+            .unwrap_or((320, 180)),
+    }
+}
+
+/// Calcula el rectángulo exacto de una fuente sobre `canvas` usando la misma función
+/// `compute_layer_rect` que emplea el compositor GPU D3D11.
+fn source_rect_on_canvas(
+    src: &SourceItem,
+    canvas: CanvasId,
+    desktop_size: (u32, u32),
+    canvas_size: (u32, u32),
+) -> CaptureRect {
+    let layout = src.layout(canvas).sanitized();
+    let (nat_w, nat_h) = source_natural_size(src, desktop_size, canvas_size);
+    compute_layer_rect(
+        nat_w,
+        nat_h,
+        canvas_size.0,
+        canvas_size.1,
+        layout.mode,
+        false,
+        layout.scale_x,
+        layout.scale_y,
+        layout.offset_x,
+        layout.offset_y,
+    )
+}
+
+/// Hit-test de fuentes visibles y desbloqueadas de frente hacia atrás (`scene.sources` orden UI).
+fn hit_test_scene_source(
+    scene: &Scene,
+    canvas: CanvasId,
+    pos: (f32, f32),
+    desktop_size: (u32, u32),
+    canvas_size: (u32, u32),
+) -> Option<u64> {
+    for src in &scene.sources {
+        if !src.visible || src.locked {
+            continue;
+        }
+        let rect = source_rect_on_canvas(src, canvas, desktop_size, canvas_size);
+        if point_in_capture_rect(pos, rect) {
+            return Some(src.id);
+        }
+    }
+    None
+}
+
+/// Construye la lista ordenada de capas GPU (atrás → adelante) reutilizando `Arc<ImageLayerData>`
+/// cacheados por `(id, version)` para que arrastrar a 60 fps no copie píxeles.
+fn build_layer_specs(
+    scene: &mut Scene,
+    canvas: CanvasId,
+    desktop_rotation: DisplayRotation,
+    cache: &mut HashMap<u64, Arc<ImageLayerData>>,
+) -> Vec<LayerSpec> {
+    for src in &mut scene.sources {
+        src.ensure_raster_fresh();
+        if let Some(buf) = src.cached_raster.as_ref() {
+            let needs_arc = cache
+                .get(&src.id)
+                .is_none_or(|arc| {
+                    arc.version != buf.version
+                        || arc.width != buf.width
+                        || arc.height != buf.height
+                });
+            if needs_arc {
+                cache.insert(
+                    src.id,
+                    Arc::new(ImageLayerData {
+                        id: src.id,
+                        version: buf.version,
+                        width: buf.width,
+                        height: buf.height,
+                        pixels: buf.pixels.clone(),
+                        premultiplied: buf.premultiplied,
+                        is_bgra: buf.is_bgra,
+                    }),
+                );
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(scene.sources.len());
+    for src in scene.draw_order() {
+        let layout = src.layout(canvas).sanitized();
+        let kind = match &src.kind {
+            SourceKind::Background(bg) => LayerKind::SolidOrGradient {
+                top_left: bg.top_left,
+                bottom_right: bg.bottom_right,
+                angle_rad: bg.angle_rad,
+            },
+            SourceKind::Display { .. } => LayerKind::Desktop {
+                rotation: desktop_rotation,
+            },
+            SourceKind::Logo(_)
+            | SourceKind::Title(_)
+            | SourceKind::Checklist(_)
+            | SourceKind::Chat(_) => {
+                let Some(img) = cache.get(&src.id) else {
+                    continue;
+                };
+                LayerKind::ImageRgba(Arc::clone(img))
+            }
+        };
+        out.push(LayerSpec {
+            id: src.id,
+            kind,
+            visible: src.visible,
+            mode: layout.mode,
+            use_native_size: false,
+            scale_x: layout.scale_x,
+            scale_y: layout.scale_y,
+            offset_x: layout.offset_x,
+            offset_y: layout.offset_y,
+            rotation: layout.rotation,
+            corner_radius: layout.corner_radius,
+            opacity: layout.opacity,
+        });
+    }
+    out
+}
+
+/// Desplaza el `LayerLayout` de cualquier fuente con imán suave al centro.
+fn compute_layout_drag_move(
+    start: LayerLayout,
+    delta: (f32, f32),
+    canvas: (f32, f32),
+    snap_px: f32,
+) -> LayerLayout {
+    let half_w = (canvas.0 * 0.5).max(1.0);
+    let half_h = (canvas.1 * 0.5).max(1.0);
+    let mut ox = start.offset_x + delta.0 / half_w;
+    let mut oy = start.offset_y + delta.1 / half_h;
+    if (ox * half_w).abs() <= snap_px {
+        ox = 0.0;
+    }
+    if (oy * half_h).abs() <= snap_px {
+        oy = 0.0;
+    }
+    LayerLayout {
+        offset_x: ox,
+        offset_y: oy,
+        ..start
+    }
+    .sanitized()
+}
+
+/// Redimensiona el `LayerLayout` de cualquier fuente desde sus 8 manijas (Shift = aspecto libre).
+#[allow(clippy::too_many_arguments)]
+fn compute_layout_drag_resize(
+    handle: ResizeHandle,
+    mouse: (f32, f32),
+    anchor: (f32, f32),
+    start_layout: LayerLayout,
+    start_rect: CaptureRect,
+    base_size: (f32, f32),
+    canvas: (f32, f32),
+    free_aspect: bool,
+) -> LayerLayout {
+    let bw = base_size.0.max(1.0);
+    let bh = base_size.1.max(1.0);
+    let half_w = (canvas.0 * 0.5).max(1.0);
+    let half_h = (canvas.1 * 0.5).max(1.0);
+
+    let (scale_x, scale_y, center_x, center_y) = match handle {
+        ResizeHandle::TopLeft
+        | ResizeHandle::TopRight
+        | ResizeHandle::BottomLeft
+        | ResizeHandle::BottomRight => {
+            let (dx_dir, dy_dir) = match handle {
+                ResizeHandle::TopLeft => (-1.0_f32, -1.0_f32),
+                ResizeHandle::TopRight => (1.0_f32, -1.0_f32),
+                ResizeHandle::BottomLeft => (-1.0_f32, 1.0_f32),
+                ResizeHandle::BottomRight => (1.0_f32, 1.0_f32),
+                _ => unreachable!(),
+            };
+            let span_w = (mouse.0 - anchor.0) * dx_dir;
+            let span_h = (mouse.1 - anchor.1) * dy_dir;
+            let (sx, sy) = if free_aspect {
+                (
+                    (span_w / bw).clamp(LayerLayout::MIN_SCALE, LayerLayout::MAX_SCALE),
+                    (span_h / bh).clamp(LayerLayout::MIN_SCALE, LayerLayout::MAX_SCALE),
+                )
+            } else {
+                let s = (span_w / bw)
+                    .max(span_h / bh)
+                    .clamp(LayerLayout::MIN_SCALE, LayerLayout::MAX_SCALE);
+                (s, s)
+            };
+            let cx = anchor.0 + dx_dir * (bw * sx) * 0.5;
+            let cy = anchor.1 + dy_dir * (bh * sy) * 0.5;
+            (sx, sy, cx, cy)
+        }
+        ResizeHandle::Left | ResizeHandle::Right => {
+            let dx_dir = if handle == ResizeHandle::Right { 1.0_f32 } else { -1.0_f32 };
+            let span_w = (mouse.0 - anchor.0) * dx_dir;
+            let sx = (span_w / bw).clamp(LayerLayout::MIN_SCALE, LayerLayout::MAX_SCALE);
+            let cx = anchor.0 + dx_dir * (bw * sx) * 0.5;
+            let cy = (start_rect.top + start_rect.bottom) as f32 * 0.5;
+            (sx, start_layout.scale_y, cx, cy)
+        }
+        ResizeHandle::Top | ResizeHandle::Bottom => {
+            let dy_dir = if handle == ResizeHandle::Bottom { 1.0_f32 } else { -1.0_f32 };
+            let span_h = (mouse.1 - anchor.1) * dy_dir;
+            let sy = (span_h / bh).clamp(LayerLayout::MIN_SCALE, LayerLayout::MAX_SCALE);
+            let cx = (start_rect.left + start_rect.right) as f32 * 0.5;
+            let cy = anchor.1 + dy_dir * (bh * sy) * 0.5;
+            (start_layout.scale_x, sy, cx, cy)
+        }
+    };
+
+    LayerLayout {
+        scale_x,
+        scale_y,
+        offset_x: (center_x - half_w) / half_w,
+        offset_y: (center_y - half_h) / half_h,
+        ..start_layout
+    }
+    .sanitized()
+}
+
+fn source_kind_icon(kind: &SourceKind) -> AppIcon {
+    match kind {
+        SourceKind::Background(_) => AppIcon::Blend,
+        SourceKind::Display { .. } => AppIcon::Monitor,
+        SourceKind::Logo(_) => AppIcon::Image,
+        SourceKind::Title(_) => AppIcon::Type,
+        SourceKind::Checklist(_) => AppIcon::BadgeCheck,
+        SourceKind::Chat(_) => AppIcon::MessagesSquare,
+    }
+}
+
+fn source_preset_label(preset: SourcePreset) -> &'static str {
+    match preset {
+        SourcePreset::Background => tr("Fondo", "Background"),
+        SourcePreset::Display => tr("Editor / Pantalla", "Code editor"),
+        SourcePreset::Logo => "Logo",
+        SourcePreset::Title => tr("Título", "Title"),
+        SourcePreset::Checklist => "Checklist",
+        SourcePreset::Chat => "Chat",
+    }
+}
+
+fn source_preset_icon(preset: SourcePreset) -> AppIcon {
+    match preset {
+        SourcePreset::Background => AppIcon::Blend,
+        SourcePreset::Display => AppIcon::Monitor,
+        SourcePreset::Logo => AppIcon::Image,
+        SourcePreset::Title => AppIcon::Type,
+        SourcePreset::Checklist => AppIcon::BadgeCheck,
+        SourcePreset::Chat => AppIcon::MessagesSquare,
+    }
 }
 
 /// Calcula el sub-rectángulo centrado con relación `aspect_w : aspect_h` dentro de `bounds`
@@ -2162,18 +2587,27 @@ fn compute_drag_resize(
 struct MiduliveWindowsShell {
     state: GpuiRecorderState,
     engine: Option<EngineRuntime>,
+    scenes: SceneManager,
+    image_layer_cache: HashMap<u64, Arc<ImageLayerData>>,
     last_revision: u64,
     last_preview_seq: u64,
+    last_preview_v_seq: u64,
     preview_image: Option<Arc<RenderImage>>,
-    preview_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    source_selected: bool,
+    preview_image_v: Option<Arc<RenderImage>>,
+    preview_bounds_h: Rc<Cell<Option<Bounds<Pixels>>>>,
+    preview_bounds_v: Rc<Cell<Option<Bounds<Pixels>>>>,
+    active_canvas: CanvasId,
     source_drag: Option<SourceDrag>,
     mic_slider: Entity<SliderState>,
     system_slider: Entity<SliderState>,
     meter_db: [f32; 6],
     meter_held: [f32; 6],
     last_meter_tick: Instant,
-    canvas_mode: CanvasPreviewMode,
+    show_horizontal: bool,
+    show_vertical: bool,
+    show_add_source_menu: bool,
+    editing_scene_rename: Option<Entity<InputState>>,
+    editing_source: Option<SourceEditorState>,
     show_settings: bool,
     closing: bool,
     _subs: Vec<Subscription>,
@@ -2278,26 +2712,40 @@ impl MiduliveWindowsShell {
             }
         });
 
-        Self {
+        let mut scenes = SceneManager::default_coding(state.selected_display_index());
+        scenes.ensure_rasters_fresh();
+
+        let mut shell = Self {
             state,
             engine,
+            scenes,
+            image_layer_cache: HashMap::new(),
             last_revision: 0,
             last_preview_seq: 0,
+            last_preview_v_seq: 0,
             preview_image: None,
-            preview_bounds: Rc::new(Cell::new(None)),
-            source_selected: false,
+            preview_image_v: None,
+            preview_bounds_h: Rc::new(Cell::new(None)),
+            preview_bounds_v: Rc::new(Cell::new(None)),
+            active_canvas: CanvasId::Horizontal,
             source_drag: None,
             mic_slider,
             system_slider,
             meter_db: [FLOOR_DB; 6],
             meter_held: [FLOOR_DB; 6],
             last_meter_tick: Instant::now(),
-            canvas_mode: CanvasPreviewMode::Horizontal,
+            show_horizontal: true,
+            show_vertical: false,
+            show_add_source_menu: false,
+            editing_scene_rename: None,
+            editing_source: None,
             show_settings: false,
             closing: false,
             _subs: subs,
             poll_task: Some(poll_task),
-        }
+        };
+        shell.sync_layers_to_engine();
+        shell
     }
 
     fn begin_shutdown(&mut self) {
@@ -2363,10 +2811,52 @@ impl MiduliveWindowsShell {
             changed = true;
         }
 
+        let next_v_frame = engine
+            .preview_v_frame
+            .try_lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(frame) = next_v_frame
+            && frame.seq != self.last_preview_v_seq
+            && let Some(render_img) =
+                bgra_frame_to_render_image(frame.width, frame.height, frame.bytes)
+        {
+            self.last_preview_v_seq = frame.seq;
+            if let Some(old_img) = self.preview_image_v.replace(render_img) {
+                let _ = window.drop_image(old_img);
+            }
+            changed = true;
+        }
+
         if changed {
             cx.notify();
         }
         true
+    }
+
+    fn sync_layers_to_engine(&mut self) {
+        let scene = self.scenes.active_scene_mut();
+        let horizontal = build_layer_specs(
+            scene,
+            CanvasId::Horizontal,
+            DisplayRotation::Identity,
+            &mut self.image_layer_cache,
+        );
+        let vertical = if self.show_vertical {
+            build_layer_specs(
+                scene,
+                CanvasId::Vertical,
+                DisplayRotation::Identity,
+                &mut self.image_layer_cache,
+            )
+        } else {
+            Vec::new()
+        };
+        self.send_cmd(EngineCommand::SetLayers {
+            horizontal,
+            vertical_enabled: self.show_vertical,
+            vertical,
+        });
     }
 
     fn send_cmd(&self, cmd: EngineCommand) {
@@ -2419,34 +2909,57 @@ impl MiduliveWindowsShell {
         cx.notify();
     }
 
-    fn reset_capture_transform(&mut self, cx: &mut Context<Self>) {
-        self.state.reset_capture_transform();
-        self.source_drag = None;
-        self.send_cmd(EngineCommand::SetCaptureTransform(self.state.capture_transform));
-        cx.notify();
+    fn reset_selected_source_layout(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.scenes.selected_source_id
+            && let Some(src) = self.scenes.active_scene_mut().source_mut(id)
+        {
+            if src.locked {
+                return;
+            }
+            let canvas = self.active_canvas;
+            src.layout_mut(canvas).reset();
+            if matches!(src.kind, SourceKind::Display { .. }) {
+                self.state.reset_capture_transform();
+            }
+            self.source_drag = None;
+            self.sync_layers_to_engine();
+            cx.notify();
+        }
     }
 
-    fn canvas_size_f32(&self) -> (f32, f32) {
-        (
-            self.state.quality.width() as f32,
-            self.state.quality.height() as f32,
-        )
+    fn canvas_size_u32(&self, canvas: CanvasId) -> (u32, u32) {
+        match canvas {
+            CanvasId::Horizontal => (self.state.quality.width(), self.state.quality.height()),
+            CanvasId::Vertical => (VERTICAL_PREVIEW_WIDTH, VERTICAL_PREVIEW_HEIGHT),
+        }
     }
 
-    fn current_source_rect(&self) -> CaptureRect {
-        let (src_w, src_h) = self.state.active_desktop_size;
-        compute_dst_rect(
-            src_w,
-            src_h,
-            self.state.quality.width(),
-            self.state.quality.height(),
-            self.state.capture_transform,
-        )
+    fn canvas_size_f32(&self, canvas: CanvasId) -> (f32, f32) {
+        let (w, h) = self.canvas_size_u32(canvas);
+        (w as f32, h as f32)
     }
 
-    fn window_pos_to_canvas(&self, pos: Point<Pixels>) -> Option<((f32, f32), f32)> {
-        let stage_bounds = self.preview_bounds.get()?;
-        let (cw, ch) = self.canvas_size_f32();
+    fn selected_source_rect_on(&self, canvas: CanvasId) -> Option<(u64, bool, CaptureRect)> {
+        let id = self.scenes.selected_source_id?;
+        let src = self.scenes.active_scene().source(id)?;
+        if !src.visible {
+            return None;
+        }
+        let rect = source_rect_on_canvas(
+            src,
+            canvas,
+            self.state.active_desktop_size,
+            self.canvas_size_u32(canvas),
+        );
+        Some((id, src.locked, rect))
+    }
+
+    fn window_pos_to_canvas(&self, canvas: CanvasId, pos: Point<Pixels>) -> Option<((f32, f32), f32)> {
+        let stage_bounds = match canvas {
+            CanvasId::Horizontal => self.preview_bounds_h.get()?,
+            CanvasId::Vertical => self.preview_bounds_v.get()?,
+        };
+        let (cw, ch) = self.canvas_size_f32(canvas);
         let canvas_rect = fit_aspect_rect(stage_bounds, cw, ch);
         let rw = f32::from(canvas_rect.size.width);
         let rh = f32::from(canvas_rect.size.height);
@@ -2459,32 +2972,44 @@ impl MiduliveWindowsShell {
         Some(((x, y), scale))
     }
 
-    fn preview_mouse_down(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
-        let Some((pos, scale)) = self.window_pos_to_canvas(ev.position) else {
+    fn preview_mouse_down(&mut self, canvas: CanvasId, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        let Some((pos, scale)) = self.window_pos_to_canvas(canvas, ev.position) else {
             return;
         };
+        self.active_canvas = canvas;
+        let canvas_u32 = self.canvas_size_u32(canvas);
+        let desktop_size = self.state.active_desktop_size;
+
         if ev.click_count >= 2 {
-            self.source_selected = true;
-            self.reset_capture_transform(cx);
+            self.reset_selected_source_layout(cx);
             return;
         }
 
-        let rect = self.current_source_rect();
-        if self.source_selected
+        // 1. Si hay fuente seleccionada visible y desbloqueada, priorizar sus 8 manijas.
+        if let Some((sel_id, false, rect)) = self.selected_source_rect_on(canvas)
             && let Some(handle) = hit_test_handle(pos, rect, HANDLE_HIT_RADIUS * scale)
+            && let Some(src) = self.scenes.active_scene().source(sel_id)
         {
-            let (src_w, src_h) = self.state.active_desktop_size;
-            let base_rect = compute_dst_rect(
-                src_w,
-                src_h,
-                self.state.quality.width(),
-                self.state.quality.height(),
-                CaptureTransform::default(),
+            let layout = src.layout(canvas).sanitized();
+            let (nat_w, nat_h) = source_natural_size(src, desktop_size, canvas_u32);
+            let base_rect = compute_layer_rect(
+                nat_w,
+                nat_h,
+                canvas_u32.0,
+                canvas_u32.1,
+                layout.mode,
+                false,
+                1.0,
+                1.0,
+                0.0,
+                0.0,
             );
             self.source_drag = Some(SourceDrag {
+                canvas,
+                source_id: sel_id,
                 kind: SourceDragKind::Resize(handle),
                 start_mouse: pos,
-                start_transform: self.state.capture_transform,
+                start_layout: layout,
                 start_rect: rect,
                 base_size: (base_rect.width() as f32, base_rect.height() as f32),
                 anchor: opposite_handle_anchor(handle, rect),
@@ -2493,63 +3018,279 @@ impl MiduliveWindowsShell {
             return;
         }
 
-        if point_in_capture_rect(pos, rect) {
-            self.source_selected = true;
+        // 2. Hit-test de cualquier fuente visible y desbloqueada en orden Z (frente → fondo).
+        if let Some(hit_id) =
+            hit_test_scene_source(self.scenes.active_scene(), canvas, pos, desktop_size, canvas_u32)
+            && let Some(src) = self.scenes.active_scene().source(hit_id)
+        {
+            let layout = src.layout(canvas).sanitized();
+            let rect = source_rect_on_canvas(src, canvas, desktop_size, canvas_u32);
+            self.scenes.selected_source_id = Some(hit_id);
             self.source_drag = Some(SourceDrag {
+                canvas,
+                source_id: hit_id,
                 kind: SourceDragKind::Move,
                 start_mouse: pos,
-                start_transform: self.state.capture_transform,
+                start_layout: layout,
                 start_rect: rect,
                 base_size: (rect.width() as f32, rect.height() as f32),
                 anchor: (0.0, 0.0),
             });
             cx.notify();
-        } else if self.source_selected {
-            self.source_selected = false;
+        } else if self.scenes.selected_source_id.is_some() {
+            self.scenes.selected_source_id = None;
             self.source_drag = None;
             cx.notify();
         }
     }
 
-    fn preview_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+    fn preview_mouse_move(&mut self, canvas: CanvasId, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
         if ev.pressed_button != Some(MouseButton::Left) {
             return;
         }
         let Some(drag) = self.source_drag else {
             return;
         };
-        let Some((pos, scale)) = self.window_pos_to_canvas(ev.position) else {
+        if drag.canvas != canvas {
+            return;
+        }
+        let Some((pos, scale)) = self.window_pos_to_canvas(canvas, ev.position) else {
             return;
         };
-        let canvas = self.canvas_size_f32();
+        let canvas_f32 = self.canvas_size_f32(canvas);
         let free_aspect = ev.modifiers.shift;
         let next = match drag.kind {
-            SourceDragKind::Move => compute_drag_move(
-                drag.start_transform,
+            SourceDragKind::Move => compute_layout_drag_move(
+                drag.start_layout,
                 (pos.0 - drag.start_mouse.0, pos.1 - drag.start_mouse.1),
-                canvas,
+                canvas_f32,
                 CENTER_SNAP_PX * scale,
             ),
-            SourceDragKind::Resize(handle) => compute_drag_resize(
+            SourceDragKind::Resize(handle) => compute_layout_drag_resize(
                 handle,
                 pos,
                 drag.anchor,
-                drag.start_transform,
+                drag.start_layout,
                 drag.start_rect,
                 drag.base_size,
-                canvas,
+                canvas_f32,
                 free_aspect,
             ),
         };
-        if self.state.capture_transform != next {
-            self.state.capture_transform = next;
-            self.send_cmd(EngineCommand::SetCaptureTransform(next));
+        if let Some(layout_mut) = self.scenes.layout_mut(drag.source_id, canvas)
+            && *layout_mut != next
+        {
+            *layout_mut = next;
+            self.sync_layers_to_engine();
             cx.notify();
         }
     }
 
     fn preview_mouse_up(&mut self) {
         self.source_drag = None;
+    }
+
+    // --- Gestión de Escenas ---
+
+    fn select_scene(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.scenes.select_scene(index) {
+            self.source_drag = None;
+            self.editing_source = None;
+            self.sync_layers_to_engine();
+            cx.notify();
+        }
+    }
+
+    fn create_scene(&mut self, cx: &mut Context<Self>) {
+        let name = format!("{} {}", tr("Escena", "Scene"), self.scenes.scenes.len() + 1);
+        self.scenes.create_scene(name, self.state.selected_display_index());
+        self.source_drag = None;
+        self.editing_source = None;
+        self.sync_layers_to_engine();
+        cx.notify();
+    }
+
+    fn duplicate_scene(&mut self, cx: &mut Context<Self>) {
+        self.scenes.duplicate_active_scene();
+        self.source_drag = None;
+        self.editing_source = None;
+        self.sync_layers_to_engine();
+        cx.notify();
+    }
+
+    fn delete_scene(&mut self, cx: &mut Context<Self>) {
+        if self.scenes.delete_active_scene() {
+            self.source_drag = None;
+            self.editing_source = None;
+            self.sync_layers_to_engine();
+            cx.notify();
+        }
+    }
+
+    fn open_rename_scene(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.scenes.active_scene().name.clone();
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(current)
+                .placeholder(tr("Nombre de la escena", "Scene name"))
+        });
+        self.editing_scene_rename = Some(input);
+        cx.notify();
+    }
+
+    fn confirm_rename_scene(&mut self, cx: &mut Context<Self>) {
+        if let Some(input) = self.editing_scene_rename.take() {
+            let next_name = input.read(cx).value().to_string();
+            let _ = self.scenes.rename_active_scene(next_name);
+            cx.notify();
+        }
+    }
+
+    // --- Gestión de Fuentes ---
+
+    fn select_source(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.scenes.selected_source_id = Some(id);
+        self.source_drag = None;
+        cx.notify();
+    }
+
+    fn add_source(&mut self, preset: SourcePreset, cx: &mut Context<Self>) {
+        self.scenes.add_source(preset, self.state.selected_display_index());
+        self.show_add_source_menu = false;
+        self.sync_layers_to_engine();
+        cx.notify();
+    }
+
+    fn remove_source(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.scenes.remove_source(id) {
+            if self.editing_source.as_ref().is_some_and(|e| e.source_id == id) {
+                self.editing_source = None;
+            }
+            self.image_layer_cache.remove(&id);
+            self.sync_layers_to_engine();
+            cx.notify();
+        }
+    }
+
+    fn toggle_source_visible(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.scenes.toggle_source_visible(id) {
+            self.sync_layers_to_engine();
+            cx.notify();
+        }
+    }
+
+    fn toggle_source_locked(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.scenes.toggle_source_locked(id) {
+            if self.source_drag.is_some_and(|d| d.source_id == id) {
+                self.source_drag = None;
+            }
+            cx.notify();
+        }
+    }
+
+    fn move_source_up(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.scenes.move_source_up(id) {
+            self.sync_layers_to_engine();
+            cx.notify();
+        }
+    }
+
+    fn move_source_down(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.scenes.move_source_down(id) {
+            self.sync_layers_to_engine();
+            cx.notify();
+        }
+    }
+
+    fn open_source_editor(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(src) = self.scenes.active_scene().source(id) else {
+            return;
+        };
+        let (val_a, ph_a, val_b, ph_b) = match &src.kind {
+            SourceKind::Title(cfg) => (
+                cfg.heading.clone(),
+                tr("Título del banner", "Banner heading"),
+                cfg.subtitle.clone(),
+                tr("Subtítulo", "Subtitle"),
+            ),
+            SourceKind::Checklist(cfg) => (
+                cfg.heading.clone(),
+                tr("Cabecera (ej. TODAY'S STREAM)", "Header (e.g. TODAY'S STREAM)"),
+                String::new(),
+                tr("Nuevo ítem de checklist...", "New checklist item..."),
+            ),
+            SourceKind::Chat(_) => (
+                "midudev".to_string(),
+                tr("Usuario", "Author"),
+                String::new(),
+                tr("Mensaje de chat...", "Chat message..."),
+            ),
+            _ => (String::new(), "", String::new(), ""),
+        };
+        let input_a = cx.new(|cx| InputState::new(window, cx).default_value(val_a).placeholder(ph_a));
+        let input_b = cx.new(|cx| InputState::new(window, cx).default_value(val_b).placeholder(ph_b));
+        self.scenes.selected_source_id = Some(id);
+        self.editing_source = Some(SourceEditorState {
+            source_id: id,
+            input_a,
+            input_b,
+        });
+        cx.notify();
+    }
+
+    fn browse_logo_file(&mut self, source_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(tr("Seleccionar logo (PNG, JPG, SVG)", "Select logo (PNG, JPG, SVG)").into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |shell, cx| {
+                    if let Some(src) = shell.scenes.active_scene_mut().source_mut(source_id)
+                        && let SourceKind::Logo(cfg) = &mut src.kind
+                    {
+                        cfg.path = Some(path);
+                        src.mark_dirty();
+                        shell.sync_layers_to_engine();
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn toggle_horizontal_canvas(&mut self, cx: &mut Context<Self>) {
+        if self.show_horizontal && !self.show_vertical {
+            return;
+        }
+        self.show_horizontal = !self.show_horizontal;
+        if !self.show_horizontal {
+            self.active_canvas = CanvasId::Vertical;
+        } else {
+            self.active_canvas = CanvasId::Horizontal;
+        }
+        cx.notify();
+    }
+
+    fn toggle_vertical_canvas(&mut self, cx: &mut Context<Self>) {
+        if self.show_vertical && !self.show_horizontal {
+            return;
+        }
+        self.show_vertical = !self.show_vertical;
+        if self.show_vertical {
+            self.active_canvas = CanvasId::Vertical;
+        } else {
+            self.active_canvas = CanvasId::Horizontal;
+            self.preview_image_v = None;
+            self.last_preview_v_seq = 0;
+        }
+        self.sync_layers_to_engine();
+        cx.notify();
     }
 
     fn toggle_voice_processing(&mut self, cx: &mut Context<Self>) {
@@ -2608,13 +3349,6 @@ impl MiduliveWindowsShell {
             }
         })
         .detach();
-    }
-
-    fn set_canvas_mode(&mut self, mode: CanvasPreviewMode, cx: &mut Context<Self>) {
-        if self.canvas_mode != mode {
-            self.canvas_mode = mode;
-            cx.notify();
-        }
     }
 
     fn toggle_settings(&mut self, cx: &mut Context<Self>) {
@@ -2744,11 +3478,14 @@ impl Render for MiduliveWindowsShell {
         let duration_text = format_duration_hms(self.state.elapsed_secs);
         let size_text = format_megabytes(self.state.bytes_written);
         let fps_text = format!("{:.1} fps", self.state.fps);
-        let scene_name = tr("Escritorio", "Desktop");
+        let scene_name = self.scenes.active_scene().name.clone();
 
         // --- Barra superior ---
-        let canvas_pill = |mode: CanvasPreviewMode, id: &'static str, icon: AppIcon, label: &'static str| {
-            let active = self.canvas_mode == mode;
+        let canvas_pill = |active: bool,
+                           id: &'static str,
+                           icon: AppIcon,
+                           label: &'static str,
+                           canvas: CanvasId| {
             h_flex()
                 .id(id)
                 .h(px(22.))
@@ -2760,7 +3497,9 @@ impl Render for MiduliveWindowsShell {
                 .cursor_pointer()
                 .map(|el| {
                     if active {
-                        el.bg(theme.secondary_active)
+                        el.bg(palette::row_selected())
+                            .border_1()
+                            .border_color(palette::accent().opacity(0.65))
                             .text_color(theme.foreground)
                             .shadow(vec![BoxShadow {
                                 color: hsla(0., 0., 0., 0.35),
@@ -2776,7 +3515,10 @@ impl Render for MiduliveWindowsShell {
                 })
                 .child(icon.icon().small())
                 .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| this.set_canvas_mode(mode, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| match canvas {
+                    CanvasId::Horizontal => this.toggle_horizontal_canvas(cx),
+                    CanvasId::Vertical => this.toggle_vertical_canvas(cx),
+                }))
         };
 
         let top_bar = TitleBar::new()
@@ -2838,16 +3580,18 @@ impl Render for MiduliveWindowsShell {
                                     .border_1()
                                     .border_color(theme.border)
                                     .child(canvas_pill(
-                                        CanvasPreviewMode::Horizontal,
+                                        self.show_horizontal,
                                         "canvas-horizontal",
                                         AppIcon::Monitor,
                                         tr("Horizontal", "Horizontal"),
+                                        CanvasId::Horizontal,
                                     ))
                                     .child(canvas_pill(
-                                        CanvasPreviewMode::Vertical,
+                                        self.show_vertical,
                                         "canvas-vertical",
                                         AppIcon::Smartphone,
                                         tr("Vertical", "Vertical"),
+                                        CanvasId::Vertical,
                                     )),
                             )
                             .child(
@@ -2861,207 +3605,269 @@ impl Render for MiduliveWindowsShell {
                     ),
             );
 
-        // --- Preview / Stage ---
-        let preview_badge = h_flex()
-            .absolute()
-            .top(px(12.))
-            .left(px(12.))
-            .gap_1p5()
-            .px_2p5()
-            .py_1()
-            .rounded(px(6.))
-            .bg(rgba(0x0E0F13CC))
-            .border_1()
-            .border_color(if is_recording { palette::live() } else { theme.border })
-            .text_xs()
-            .font_features(tabular_figures())
-            .text_color(if is_recording { palette::live() } else { theme.foreground })
-            .child(
-                if is_recording {
+        // --- Preview / Stage (Horizontal 16:9, Vertical 9:16 o ambos lado a lado) ---
+        let build_canvas_pane = |canvas_id: CanvasId, cx: &mut Context<Self>| -> Div {
+            let is_vert = canvas_id == CanvasId::Vertical;
+            let preview_img_opt = if is_vert {
+                self.preview_image_v.clone()
+            } else {
+                self.preview_image.clone()
+            };
+            let bounds_cell = if is_vert {
+                self.preview_bounds_v.clone()
+            } else {
+                self.preview_bounds_h.clone()
+            };
+            let target_size_atomic = self.engine.as_ref().map(|e| {
+                if is_vert {
+                    Arc::clone(&e.preview_v_target_size)
+                } else {
+                    Arc::clone(&e.preview_target_size)
+                }
+            });
+            let (canvas_w, canvas_h) = self.canvas_size_f32(canvas_id);
+            let (max_w, max_h) = if is_vert {
+                (VERTICAL_PREVIEW_WIDTH, VERTICAL_PREVIEW_HEIGHT)
+            } else {
+                (PREVIEW_WIDTH, PREVIEW_HEIGHT)
+            };
+            let selected_overlay = self.selected_source_rect_on(canvas_id);
+            let accent = palette::accent();
+            let locked_color = palette::warn();
+            let canvas_border = if self.active_canvas == canvas_id && self.show_horizontal && self.show_vertical {
+                palette::accent().opacity(0.75)
+            } else {
+                theme.border
+            };
+
+            let badge = h_flex()
+                .absolute()
+                .top(px(10.))
+                .left(px(10.))
+                .gap_1p5()
+                .px_2p5()
+                .py_1()
+                .rounded(px(6.))
+                .bg(rgba(0x0E0F13CC))
+                .border_1()
+                .border_color(if !is_vert && is_recording {
+                    palette::live()
+                } else {
+                    theme.border
+                })
+                .text_xs()
+                .font_features(tabular_figures())
+                .text_color(if !is_vert && is_recording {
+                    palette::live()
+                } else {
+                    theme.foreground
+                })
+                .child(if !is_vert && is_recording {
                     AppIcon::Record.icon().xsmall().text_color(palette::live())
+                } else if is_vert {
+                    AppIcon::Smartphone.icon().xsmall().text_color(palette::accent())
                 } else {
                     AppIcon::Monitor.icon().xsmall().text_color(theme.muted_foreground)
-                },
-            )
-            .child(if is_recording {
-                format!("REC {duration_text} · {size_text} · {fps_text}")
-            } else {
-                format!("{active_display} · {}", self.state.quality.short_name())
-            });
-
-        let preview_content = if let Some(preview_img) = self.preview_image.as_ref() {
-            let preview_img_paint = preview_img.clone();
-            let bounds_cell = self.preview_bounds.clone();
-            let target_size_atomic = self
-                .engine
-                .as_ref()
-                .map(|e| Arc::clone(&e.preview_target_size));
-            let (canvas_w, canvas_h) = self.canvas_size_f32();
-            let source_selected = self.source_selected;
-            let source_rect = self.current_source_rect();
-            let accent = palette::accent();
-            let canvas_border = theme.border;
-
-            let interactive_canvas = div()
-                .id("preview-interactive-canvas")
-                .relative()
-                .size_full()
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, ev: &MouseDownEvent, _, cx| this.preview_mouse_down(ev, cx)),
-                )
-                .on_mouse_move(
-                    cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.preview_mouse_move(ev, cx)),
-                )
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(|this, _: &MouseUpEvent, _, _| this.preview_mouse_up()),
-                )
-                .on_mouse_up_out(
-                    MouseButton::Left,
-                    cx.listener(|this, _: &MouseUpEvent, _, _| this.preview_mouse_up()),
-                )
-                .child(
-                    canvas(
-                        move |bounds, window, _| {
-                            bounds_cell.set(Some(bounds));
-                            let canvas_rect = fit_aspect_rect(bounds, canvas_w, canvas_h);
-                            if let Some(target_atomic) = target_size_atomic.as_ref() {
-                                let sf = window.scale_factor();
-                                let pw = ((f32::from(canvas_rect.size.width) * sf).round() as u32)
-                                    .clamp(320, PREVIEW_WIDTH)
-                                    & !1;
-                                let ph = ((f32::from(canvas_rect.size.height) * sf).round() as u32)
-                                    .clamp(180, PREVIEW_HEIGHT)
-                                    & !1;
-                                target_atomic
-                                    .store(pack_preview_size(pw.max(2), ph.max(2)), Ordering::Relaxed);
-                            }
-                            canvas_rect
-                        },
-                        move |_, canvas_rect, window, _| {
-                            let quad = |x: Pixels, y: Pixels, w: Pixels, h: Pixels| Bounds {
-                                origin: point(x, y),
-                                size: size(w, h),
-                            };
-                            // Pinta la imagen del preview en el MISMO `canvas_rect` 16:9 exacto
-                            // que usa la caja de selección (0 px de desfase ni estiramiento).
-                            let _ = window.paint_image(
-                                canvas_rect,
-                                canvas_rect,
-                                Corners::default(),
-                                preview_img_paint.clone(),
-                                0,
-                                false,
-                            );
-                            // Contorno sutil del lienzo 16:9 de grabación.
-                            let ct = px(1.0);
-                            let cl = canvas_rect.origin.x;
-                            let cr_top = canvas_rect.origin.y;
-                            let cw_px = canvas_rect.size.width;
-                            let ch_px = canvas_rect.size.height;
-                            for edge in [
-                                quad(cl, cr_top, cw_px, ct),
-                                quad(cl, cr_top + ch_px - ct, cw_px, ct),
-                                quad(cl, cr_top, ct, ch_px),
-                                quad(cl + cw_px - ct, cr_top, ct, ch_px),
-                            ] {
-                                window.paint_quad(fill(edge, canvas_border));
-                            }
-                            if !source_selected {
-                                return;
-                            }
-                            let k = f32::from(canvas_rect.size.width) / canvas_w.max(1.0);
-                            let left = canvas_rect.origin.x + px(source_rect.left as f32 * k);
-                            let top = canvas_rect.origin.y + px(source_rect.top as f32 * k);
-                            let bw = px(source_rect.width() as f32 * k);
-                            let bh = px(source_rect.height() as f32 * k);
-                            let border_t = px(2.0);
-                            // Borde de selección morado (idéntico a Midulive original).
-                            for edge in [
-                                quad(left, top, bw, border_t),
-                                quad(left, top + bh - border_t, bw, border_t),
-                                quad(left, top, border_t, bh),
-                                quad(left + bw - border_t, top, border_t, bh),
-                            ] {
-                                window.paint_quad(fill(edge, accent));
-                            }
-                            // 8 manijas (esquinas cuadradas + laterales alargados, idéntico a Midulive original).
-                            let hs = px(HANDLE_SIZE);
-                            let inset = px(1.5);
-                            for (handle, (cx_px, cy_px)) in handle_points(source_rect) {
-                                let (hw, hh) = if handle.is_corner() {
-                                    (hs, hs)
-                                } else if matches!(handle, ResizeHandle::Top | ResizeHandle::Bottom) {
-                                    (hs * 1.6, hs * 0.7)
-                                } else {
-                                    (hs * 0.7, hs * 1.6)
-                                };
-                                let hx = canvas_rect.origin.x + px(cx_px * k);
-                                let hy = canvas_rect.origin.y + px(cy_px * k);
-                                let outer = quad(hx - hw / 2., hy - hh / 2., hw, hh);
-                                let inner = quad(
-                                    hx - hw / 2. + inset,
-                                    hy - hh / 2. + inset,
-                                    hw - inset * 2.,
-                                    hh - inset * 2.,
-                                );
-                                window.paint_quad(fill(outer, gpui_kit::white()));
-                                window.paint_quad(fill(inner, accent));
-                            }
-                        },
-                    )
-                    .absolute()
-                    .inset_0()
-                    .size_full(),
-                );
-
-            div()
-                .relative()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(palette::stage())
-                .child(match self.canvas_mode {
-                    CanvasPreviewMode::Horizontal => div().size_full().child(interactive_canvas),
-                    CanvasPreviewMode::Vertical => div()
-                        .h_full()
-                        .w(px(300.))
-                        .my_2()
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(palette::accent().opacity(0.65))
-                        .bg(rgb(0x050608))
-                        .overflow_hidden()
-                        .child(interactive_canvas),
                 })
-                .child(preview_badge)
-        } else {
-            v_flex()
+                .child(if !is_vert && is_recording {
+                    format!("REC {duration_text} · {size_text} · {fps_text}")
+                } else if is_vert {
+                    "Vertical · 9:16 (1080×1920)".to_string()
+                } else {
+                    format!("{active_display} · {}", self.state.quality.short_name())
+                });
+
+            let pane_id = if is_vert {
+                "preview-interactive-canvas-v"
+            } else {
+                "preview-interactive-canvas-h"
+            };
+
+            if let Some(preview_img_paint) = preview_img_opt {
+                let interactive_canvas = div()
+                    .id(pane_id)
+                    .relative()
+                    .size_full()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            this.preview_mouse_down(canvas_id, ev, cx);
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                        this.preview_mouse_move(canvas_id, ev, cx);
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseUpEvent, _, _| this.preview_mouse_up()),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseUpEvent, _, _| this.preview_mouse_up()),
+                    )
+                    .child(
+                        canvas(
+                            move |bounds, window, _| {
+                                bounds_cell.set(Some(bounds));
+                                let canvas_rect = fit_aspect_rect(bounds, canvas_w, canvas_h);
+                                if let Some(target_atomic) = target_size_atomic.as_ref() {
+                                    let sf = window.scale_factor();
+                                    let pw = ((f32::from(canvas_rect.size.width) * sf).round() as u32)
+                                        .clamp(180, max_w)
+                                        & !1;
+                                    let ph = ((f32::from(canvas_rect.size.height) * sf).round() as u32)
+                                        .clamp(180, max_h)
+                                        & !1;
+                                    target_atomic.store(
+                                        pack_preview_size(pw.max(2), ph.max(2)),
+                                        Ordering::Relaxed,
+                                    );
+                                }
+                                canvas_rect
+                            },
+                            move |_, canvas_rect, window, _| {
+                                let quad = |x: Pixels, y: Pixels, w: Pixels, h: Pixels| Bounds {
+                                    origin: point(x, y),
+                                    size: size(w, h),
+                                };
+                                let _ = window.paint_image(
+                                    canvas_rect,
+                                    canvas_rect,
+                                    Corners::default(),
+                                    preview_img_paint.clone(),
+                                    0,
+                                    false,
+                                );
+                                let ct = px(1.0);
+                                let cl = canvas_rect.origin.x;
+                                let cr_top = canvas_rect.origin.y;
+                                let cw_px = canvas_rect.size.width;
+                                let ch_px = canvas_rect.size.height;
+                                for edge in [
+                                    quad(cl, cr_top, cw_px, ct),
+                                    quad(cl, cr_top + ch_px - ct, cw_px, ct),
+                                    quad(cl, cr_top, ct, ch_px),
+                                    quad(cl + cw_px - ct, cr_top, ct, ch_px),
+                                ] {
+                                    window.paint_quad(fill(edge, canvas_border));
+                                }
+                                let Some((_, is_locked, source_rect)) = selected_overlay else {
+                                    return;
+                                };
+                                let k = f32::from(canvas_rect.size.width) / canvas_w.max(1.0);
+                                let left = canvas_rect.origin.x + px(source_rect.left as f32 * k);
+                                let top = canvas_rect.origin.y + px(source_rect.top as f32 * k);
+                                let bw = px(source_rect.width() as f32 * k);
+                                let bh = px(source_rect.height() as f32 * k);
+                                let border_t = px(2.0);
+                                let sel_color = if is_locked { locked_color } else { accent };
+                                for edge in [
+                                    quad(left, top, bw, border_t),
+                                    quad(left, top + bh - border_t, bw, border_t),
+                                    quad(left, top, border_t, bh),
+                                    quad(left + bw - border_t, top, border_t, bh),
+                                ] {
+                                    window.paint_quad(fill(edge, sel_color));
+                                }
+                                if is_locked {
+                                    return;
+                                }
+                                let hs = px(HANDLE_SIZE);
+                                let inset = px(1.5);
+                                for (handle, (cx_px, cy_px)) in handle_points(source_rect) {
+                                    let (hw, hh) = if handle.is_corner() {
+                                        (hs, hs)
+                                    } else if matches!(handle, ResizeHandle::Top | ResizeHandle::Bottom) {
+                                        (hs * 1.6, hs * 0.7)
+                                    } else {
+                                        (hs * 0.7, hs * 1.6)
+                                    };
+                                    let hx = canvas_rect.origin.x + px(cx_px * k);
+                                    let hy = canvas_rect.origin.y + px(cy_px * k);
+                                    let outer = quad(hx - hw / 2., hy - hh / 2., hw, hh);
+                                    let inner = quad(
+                                        hx - hw / 2. + inset,
+                                        hy - hh / 2. + inset,
+                                        hw - inset * 2.,
+                                        hh - inset * 2.,
+                                    );
+                                    window.paint_quad(fill(outer, gpui_kit::white()));
+                                    window.paint_quad(fill(inner, accent));
+                                }
+                            },
+                        )
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                    );
+
+                div()
+                    .relative()
+                    .size_full()
+                    .bg(palette::stage())
+                    .child(interactive_canvas)
+                    .child(badge)
+            } else {
+                v_flex()
+                    .relative()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .bg(palette::stage())
+                    .child(
+                        if is_vert {
+                            AppIcon::Smartphone.icon()
+                        } else {
+                            AppIcon::Monitor.icon()
+                        }
+                        .size(px(28.))
+                        .text_color(theme.muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(theme.foreground)
+                            .child(if is_vert {
+                                "Preview GPU · Vertical 9:16".to_string()
+                            } else {
+                                format!("Preview GPU · {active_display}")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(tr(
+                                "Componiendo primer frame GPU...",
+                                "Compositing first GPU frame...",
+                            )),
+                    )
+                    .child(badge)
+            }
+        };
+
+        let preview_content = if self.show_horizontal && self.show_vertical {
+            h_flex()
                 .size_full()
-                .items_center()
-                .justify_center()
-                .gap_2()
+                .gap_3()
+                .p_2()
                 .bg(palette::stage())
-                .child(AppIcon::Monitor.icon().size(px(28.)).text_color(theme.muted_foreground))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_semibold()
-                        .text_color(theme.foreground)
-                        .child(format!("Preview GPU · {active_display}")),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(tr(
-                            "Esperando primer frame DXGI del escritorio...",
-                            "Waiting for first DXGI desktop frame...",
-                        )),
-                )
+                .child(div().flex_1().h_full().min_w_0().child(build_canvas_pane(CanvasId::Horizontal, cx)))
+                .child(div().w(px(340.)).h_full().flex_none().child(build_canvas_pane(CanvasId::Vertical, cx)))
+        } else if self.show_vertical {
+            div()
+                .size_full()
+                .p_2()
+                .bg(palette::stage())
+                .child(build_canvas_pane(CanvasId::Vertical, cx))
+        } else {
+            div()
+                .size_full()
+                .bg(palette::stage())
+                .child(build_canvas_pane(CanvasId::Horizontal, cx))
         };
 
         let settings_modal = self.show_settings.then(|| {
@@ -3506,6 +4312,60 @@ impl Render for MiduliveWindowsShell {
         });
 
         // --- Columna 1: ESCENAS ---
+        let can_delete_scene = self.scenes.scenes.len() > 1;
+        let scene_rows: Vec<Div> = self
+            .scenes
+            .scenes
+            .iter()
+            .enumerate()
+            .map(|(idx, sc)| {
+                let active = idx == self.scenes.active_scene;
+                let src_count = sc.sources.len();
+                h_flex()
+                    .id(SharedString::from(format!("scene-row-{}", sc.id)))
+                    .h(px(30.))
+                    .px_2()
+                    .gap_2()
+                    .items_center()
+                    .rounded(theme.radius)
+                    .cursor_pointer()
+                    .bg(if active {
+                        palette::row_selected()
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .when(!active, |el| el.hover(|s| s.bg(palette::row_hover())))
+                    .child(div().size(px(6.)).rounded_full().bg(if active {
+                        palette::accent()
+                    } else {
+                        theme.muted_foreground.opacity(0.35)
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .text_color(if active {
+                                theme.foreground
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child(sc.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .font_features(tabular_figures())
+                            .child(format!("{src_count}")),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.select_scene(idx, cx)))
+                    .into_any_element()
+            })
+            .map(|el| div().child(el))
+            .collect();
+
         let scenes_panel = dock_panel(
             "Escenas",
             "Scenes",
@@ -3516,150 +4376,265 @@ impl Render for MiduliveWindowsShell {
                         .ghost()
                         .xsmall()
                         .icon(IconName::Plus)
-                        .disabled(true)
-                        .tooltip(tr(
-                            "Próximamente: múltiples escenas (Fase 4)",
-                            "Coming soon: multiple scenes (Phase 4)",
-                        )),
-                ),
-            v_flex()
-                .size_full()
-                .p_1p5()
-                .gap_1()
+                        .tooltip(tr("Nueva escena", "New scene"))
+                        .on_click(cx.listener(|this, _, _, cx| this.create_scene(cx))),
+                )
                 .child(
-                    h_flex()
-                        .h(px(30.))
-                        .px_2()
-                        .gap_2()
-                        .items_center()
-                        .rounded(theme.radius)
-                        .bg(palette::row_selected())
-                        .child(div().size(px(6.)).rounded_full().bg(palette::accent()))
-                        .child(div().flex_1().min_w_0().truncate().text_sm().text_color(theme.foreground).child(scene_name))
-                        .child(AppIcon::Layers.icon().xsmall().text_color(theme.muted_foreground)),
+                    Button::new("scene-dup")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Copy)
+                        .tooltip(tr("Duplicar escena", "Duplicate scene"))
+                        .on_click(cx.listener(|this, _, _, cx| this.duplicate_scene(cx))),
+                )
+                .child(
+                    Button::new("scene-rename")
+                        .ghost()
+                        .xsmall()
+                        .icon(AppIcon::Pencil.icon())
+                        .tooltip(tr("Renombrar escena", "Rename scene"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_rename_scene(window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("scene-delete")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Delete)
+                        .disabled(!can_delete_scene)
+                        .tooltip(tr("Eliminar escena", "Delete scene"))
+                        .on_click(cx.listener(|this, _, _, cx| this.delete_scene(cx))),
                 ),
-            &theme,
-        );
-
-        // --- Columna 2: FUENTES ---
-        let transform = self.state.capture_transform;
-        let scale_x_pct = (transform.scale_x * 100.0).round() as i32;
-        let scale_y_pct = (transform.scale_y * 100.0).round() as i32;
-        let scale_summary = if scale_x_pct == scale_y_pct {
-            format!("{scale_x_pct}%")
-        } else {
-            format!("{scale_x_pct}%×{scale_y_pct}%")
-        };
-        let transform_is_default = transform.is_default();
-
-        let sources_panel = dock_panel(
-            "Fuentes",
-            "Sources",
-            h_flex().gap_0p5().child(
-                Button::new("cycle-display-top")
-                    .ghost()
-                    .xsmall()
-                    .icon(AppIcon::Monitor.icon())
-                    .disabled(locked || self.state.displays.len() <= 1)
-                    .tooltip(tr("Cambiar monitor", "Switch display"))
-                    .on_click(cx.listener(|this, _, _, cx| this.cycle_display(cx))),
-            ),
             v_flex()
                 .size_full()
                 .overflow_y_scrollbar()
                 .p_1p5()
-                .gap_1p5()
-                .child(
+                .gap_1()
+                .children(scene_rows),
+            &theme,
+        );
+
+        // --- Columna 2: FUENTES ---
+        let selected_source_id = self.scenes.selected_source_id;
+        let source_count = self.scenes.active_scene().sources.len();
+        let source_rows: Vec<Div> = self
+            .scenes
+            .active_scene()
+            .sources
+            .iter()
+            .enumerate()
+            .map(|(idx, src)| {
+                let id = src.id;
+                let selected = selected_source_id == Some(id);
+                let visible = src.visible;
+                let locked_src = src.locked;
+                let icon = source_kind_icon(&src.kind);
+                let name = src.name.clone();
+                let can_up = idx > 0;
+                let can_down = idx + 1 < source_count;
+
+                div().child(
                     h_flex()
-                        .id("active-display-source")
-                        .h(px(30.))
-                        .px_2()
-                        .gap_2()
+                        .id(SharedString::from(format!("source-row-{id}")))
+                        .h(px(28.))
+                        .px_1p5()
+                        .gap_1()
                         .items_center()
                         .rounded(theme.radius)
                         .border_1()
-                        .border_color(if self.source_selected {
+                        .border_color(if selected {
+                            palette::accent().opacity(0.85)
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .bg(if selected {
+                            palette::row_selected()
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .when(!selected, |el| el.hover(|s| s.bg(palette::row_hover())))
+                        .when(!visible, |el| el.opacity(0.5))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| this.select_source(id, cx)))
+                        .child(icon.icon().xsmall().text_color(if selected {
                             palette::accent()
                         } else {
-                            theme.border
-                        })
-                        .bg(palette::row_selected())
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.source_selected = !this.source_selected;
-                            cx.notify();
+                            theme.muted_foreground
                         }))
-                        .child(AppIcon::Monitor.icon().small().text_color(palette::accent()))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_sm()
+                                .text_xs()
                                 .text_color(theme.foreground)
-                                .child(active_display.clone()),
+                                .child(name),
                         )
-                        .child(Icon::new(IconName::Eye).xsmall().text_color(theme.muted_foreground)),
+                        .child(
+                            Button::new(SharedString::from(format!("src-up-{id}")))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::ChevronUp)
+                                .disabled(!can_up)
+                                .tooltip(tr("Subir capa", "Move layer up"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.move_source_up(id, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("src-down-{id}")))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::ChevronDown)
+                                .disabled(!can_down)
+                                .tooltip(tr("Bajar capa", "Move layer down"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.move_source_down(id, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("src-edit-{id}")))
+                                .ghost()
+                                .xsmall()
+                                .icon(AppIcon::Pencil.icon())
+                                .tooltip(tr("Editar fuente", "Edit source"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_source_editor(id, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("src-lock-{id}")))
+                                .ghost()
+                                .xsmall()
+                                .icon(if locked_src {
+                                    AppIcon::Lock.icon()
+                                } else {
+                                    AppIcon::Unlock.icon()
+                                })
+                                .when(locked_src, |b| b.text_color(palette::warn()))
+                                .tooltip(if locked_src {
+                                    tr("Desbloquear", "Unlock")
+                                } else {
+                                    tr("Bloquear", "Lock")
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_source_locked(id, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("src-vis-{id}")))
+                                .ghost()
+                                .xsmall()
+                                .icon(if visible {
+                                    Icon::new(IconName::Eye)
+                                } else {
+                                    Icon::new(IconName::EyeOff)
+                                })
+                                .tooltip(if visible {
+                                    tr("Ocultar", "Hide")
+                                } else {
+                                    tr("Mostrar", "Show")
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_source_visible(id, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("src-del-{id}")))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .tooltip(tr("Eliminar fuente", "Remove source"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.remove_source(id, cx);
+                                })),
+                        ),
                 )
-                .when(self.state.displays.len() > 1, |el| {
-                    el.child(
-                        Button::new("cycle-display")
-                            .outline()
-                            .xsmall()
-                            .w_full()
-                            .icon(AppIcon::MonitorUp.icon())
-                            .disabled(locked)
-                            .label(tr("Cambiar monitor", "Switch display"))
-                            .on_click(cx.listener(|this, _, _, cx| this.cycle_display(cx))),
-                    )
-                })
+            })
+            .collect();
+
+        let add_source_bar = self.show_add_source_menu.then(|| {
+            let presets = [
+                SourcePreset::Background,
+                SourcePreset::Display,
+                SourcePreset::Logo,
+                SourcePreset::Title,
+                SourcePreset::Checklist,
+                SourcePreset::Chat,
+            ];
+            v_flex()
+                .p_1p5()
+                .gap_1()
+                .rounded(theme.radius)
+                .bg(theme.muted)
+                .border_1()
+                .border_color(palette::accent().opacity(0.5))
                 .child(
-                    Button::new("reset-capture-transform")
-                        .outline()
-                        .xsmall()
-                        .w_full()
-                        .disabled(transform_is_default)
-                        .icon(AppIcon::RotateCcw.icon())
-                        .label(if transform_is_default {
-                            tr("Encuadre ajustado (100%)", "Framing fitted (100%)").to_string()
-                        } else {
-                            format!(
-                                "{} ({scale_summary})",
-                                tr("Restablecer encuadre", "Reset framing")
-                            )
-                        })
-                        .tooltip(tr(
-                            "Restablecer posición y escala (también doble clic en el lienzo)",
-                            "Reset position and scale (or double-click canvas)",
-                        ))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.reset_capture_transform(cx);
-                        })),
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme.muted_foreground)
+                        .child(tr("Añadir fuente:", "Add source:")),
                 )
                 .child(
                     div()
-                        .px_1p5()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(tr(
-                            "Arrastra para mover · esquinas (Shift = libre) · lados para estirar · doble clic para ajustar",
-                            "Drag to move · corners (Shift = free) · sides to stretch · double-click to fit",
-                        )),
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .children(presets.into_iter().map(|preset| {
+                            Button::new(SharedString::from(format!("add-preset-{preset:?}")))
+                                .outline()
+                                .xsmall()
+                                .icon(source_preset_icon(preset).icon())
+                                .label(source_preset_label(preset))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.add_source(preset, cx);
+                                }))
+                        })),
+                )
+        });
+
+        let sources_panel = dock_panel(
+            "Fuentes",
+            "Sources",
+            h_flex()
+                .gap_0p5()
+                .child(
+                    Button::new("source-add-toggle")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Plus)
+                        .tooltip(tr("Añadir fuente", "Add source"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_add_source_menu = !this.show_add_source_menu;
+                            cx.notify();
+                        })),
                 )
                 .child(
-                    h_flex()
-                        .px_2()
-                        .gap_1p5()
-                        .items_center()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(div().size(px(5.)).rounded_full().bg(palette::ok()))
-                        .child(format!(
-                            "{}: {} (DXGI)",
-                            tr("Monitores", "Displays"),
-                            self.state.displays.len().max(1)
-                        )),
+                    Button::new("source-reset-layout")
+                        .ghost()
+                        .xsmall()
+                        .icon(AppIcon::RotateCcw.icon())
+                        .disabled(selected_source_id.is_none())
+                        .tooltip(tr("Restablecer posición/escala", "Reset position/scale"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.reset_selected_source_layout(cx);
+                        })),
                 ),
+            v_flex()
+                .size_full()
+                .overflow_y_scrollbar()
+                .p_1p5()
+                .gap_1()
+                .children(add_source_bar)
+                .children(source_rows),
             &theme,
         );
 
@@ -4105,6 +5080,657 @@ impl Render for MiduliveWindowsShell {
                 theme.muted_foreground,
             ));
 
+        // --- Modal: Renombrar Escena ---
+        let rename_scene_modal = self.editing_scene_rename.as_ref().map(|input_entity| {
+            let input_ref = input_entity.clone();
+            div()
+                .id("rename-scene-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x050609B8))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_6()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.editing_scene_rename = None;
+                    cx.notify();
+                }))
+                .child(
+                    v_flex()
+                        .id("rename-scene-card")
+                        .w(px(360.))
+                        .p_4()
+                        .gap_3()
+                        .rounded(theme.radius_lg)
+                        .bg(theme.popover)
+                        .border_1()
+                        .border_color(theme.border)
+                        .shadow_lg()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(theme.foreground)
+                                .child(tr("Renombrar escena", "Rename scene")),
+                        )
+                        .child(Input::new(&input_ref))
+                        .child(
+                            h_flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    Button::new("rename-cancel")
+                                        .ghost()
+                                        .small()
+                                        .label(tr("Cancelar", "Cancel"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.editing_scene_rename = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("rename-save")
+                                        .primary()
+                                        .small()
+                                        .label(tr("Guardar", "Save"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirm_rename_scene(cx);
+                                        })),
+                                ),
+                        ),
+                )
+        });
+
+        // --- Modal: Editor rápido de Fuente ---
+        let source_editor_modal = self.editing_source.as_ref().and_then(|ed| {
+            let src = self.scenes.active_scene().source(ed.source_id)?.clone();
+            let src_id = src.id;
+            let input_a = ed.input_a.clone();
+            let input_b = ed.input_b.clone();
+
+            let body: Div = match &src.kind {
+                SourceKind::Background(bg) => {
+                    let cur_idx = bg.preset_index;
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(theme.muted_foreground)
+                                .child(tr("COLOR / GRADIENTE", "COLOR / GRADIENT")),
+                        )
+                        .child(
+                            v_flex().gap_1p5().children(BACKGROUND_PRESETS.iter().enumerate().map(
+                                |(p_idx, preset)| {
+                                    let selected = cur_idx == p_idx;
+                                    let c0 = rgba(
+                                        ((preset.top_left[0] * 255.0) as u32) << 24
+                                            | ((preset.top_left[1] * 255.0) as u32) << 16
+                                            | ((preset.top_left[2] * 255.0) as u32) << 8
+                                            | 0xFF,
+                                    );
+                                    h_flex()
+                                        .id(SharedString::from(format!("bg-preset-{p_idx}")))
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .gap_2()
+                                        .items_center()
+                                        .rounded(theme.radius)
+                                        .border_1()
+                                        .border_color(if selected {
+                                            palette::accent()
+                                        } else {
+                                            theme.border
+                                        })
+                                        .bg(if selected {
+                                            palette::row_selected()
+                                        } else {
+                                            theme.muted
+                                        })
+                                        .cursor_pointer()
+                                        .child(
+                                            div()
+                                                .size(px(16.))
+                                                .rounded(px(4.))
+                                                .bg(c0)
+                                                .border_1()
+                                                .border_color(theme.border),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .text_xs()
+                                                .text_color(theme.foreground)
+                                                .child(preset.name),
+                                        )
+                                        .when(selected, |el| {
+                                            el.child(
+                                                Icon::new(IconName::Check)
+                                                    .xsmall()
+                                                    .text_color(palette::accent()),
+                                            )
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(s) =
+                                                this.scenes.active_scene_mut().source_mut(src_id)
+                                                && let SourceKind::Background(b) = &mut s.kind
+                                            {
+                                                *b = crate::overlay_raster::BackgroundStyle::from_preset(p_idx);
+                                                this.sync_layers_to_engine();
+                                                cx.notify();
+                                            }
+                                        }))
+                                },
+                            )),
+                        )
+                }
+                SourceKind::Display { .. } => {
+                    let cur_layout = src.layout(self.active_canvas);
+                    let is_fill = cur_layout.mode == CaptureScaleMode::Fill;
+                    v_flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!(
+                                    "{}: {}",
+                                    tr("Monitor activo", "Active display"),
+                                    active_display
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("ed-switch-display")
+                                        .outline()
+                                        .small()
+                                        .disabled(locked || self.state.displays.len() <= 1)
+                                        .icon(AppIcon::MonitorUp.icon())
+                                        .label(tr("Cambiar monitor", "Switch display"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cycle_display(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("ed-toggle-fit-fill")
+                                        .outline()
+                                        .small()
+                                        .label(if is_fill { "Fill" } else { "Fit" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let canvas = this.active_canvas;
+                                            if let Some(layout) =
+                                                this.scenes.layout_mut(src_id, canvas)
+                                            {
+                                                layout.mode = if layout.mode == CaptureScaleMode::Fill
+                                                {
+                                                    CaptureScaleMode::Fit
+                                                } else {
+                                                    CaptureScaleMode::Fill
+                                                };
+                                                this.sync_layers_to_engine();
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        )
+                }
+                SourceKind::Logo(cfg) => {
+                    let path_label = cfg
+                        .path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| {
+                            tr("Icono Midulive por defecto (SVG)", "Default Midulive icon (SVG)")
+                                .to_string()
+                        });
+                    v_flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(theme.radius)
+                                .bg(theme.muted)
+                                .border_1()
+                                .border_color(theme.border)
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .truncate()
+                                .child(path_label),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("ed-logo-browse")
+                                        .primary()
+                                        .small()
+                                        .icon(AppIcon::Image.icon())
+                                        .label(tr("Elegir PNG / JPG / SVG...", "Choose PNG / JPG / SVG..."))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.browse_logo_file(src_id, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("ed-logo-default")
+                                        .outline()
+                                        .small()
+                                        .label(tr("Usar icono Midulive", "Use Midulive icon"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(s) =
+                                                this.scenes.active_scene_mut().source_mut(src_id)
+                                                && let SourceKind::Logo(l) = &mut s.kind
+                                            {
+                                                l.path = None;
+                                                s.mark_dirty();
+                                                this.sync_layers_to_engine();
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        )
+                }
+                SourceKind::Title(cfg) => {
+                    let live_on = cfg.show_live_badge;
+                    let ia = input_a.clone();
+                    let ib = input_b.clone();
+                    v_flex()
+                        .gap_2p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(tr("Título", "Heading")),
+                        )
+                        .child(Input::new(&input_a))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(tr("Subtítulo", "Subtitle")),
+                        )
+                        .child(Input::new(&input_b))
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    Button::new("ed-title-live")
+                                        .small()
+                                        .map(|b| if live_on { b.danger() } else { b.outline() })
+                                        .label(if live_on {
+                                            "● LIVE: ON"
+                                        } else {
+                                            "● LIVE: OFF"
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(s) =
+                                                this.scenes.active_scene_mut().source_mut(src_id)
+                                                && let SourceKind::Title(t) = &mut s.kind
+                                            {
+                                                t.show_live_badge = !t.show_live_badge;
+                                                s.mark_dirty();
+                                                this.sync_layers_to_engine();
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    Button::new("ed-title-apply")
+                                        .primary()
+                                        .small()
+                                        .label(tr("Aplicar texto", "Apply text"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let h = ia.read(cx).value().to_string();
+                                            let sub = ib.read(cx).value().to_string();
+                                            if let Some(s) =
+                                                this.scenes.active_scene_mut().source_mut(src_id)
+                                                && let SourceKind::Title(t) = &mut s.kind
+                                            {
+                                                t.heading = h;
+                                                t.subtitle = sub;
+                                                s.mark_dirty();
+                                                this.sync_layers_to_engine();
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        )
+                }
+                SourceKind::Checklist(cfg) => {
+                    let ia = input_a.clone();
+                    let ib = input_b.clone();
+                    let item_rows = cfg.items.iter().enumerate().map(|(i, item)| {
+                        let done = item.done;
+                        let text = item.text.clone();
+                        h_flex()
+                            .id(SharedString::from(format!("chk-item-{i}")))
+                            .px_2()
+                            .py_1()
+                            .gap_2()
+                            .items_center()
+                            .rounded(theme.radius)
+                            .bg(theme.muted)
+                            .border_1()
+                            .border_color(theme.border)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(s) = this.scenes.active_scene_mut().source_mut(src_id)
+                                    && let SourceKind::Checklist(c) = &mut s.kind
+                                    && let Some(it) = c.items.get_mut(i)
+                                {
+                                    it.done = !it.done;
+                                    s.mark_dirty();
+                                    this.sync_layers_to_engine();
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .size(px(14.))
+                                    .rounded(px(3.))
+                                    .border_1()
+                                    .border_color(if done {
+                                        palette::ok()
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .bg(if done {
+                                        palette::ok()
+                                    } else {
+                                        gpui_kit::transparent_black()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(done, |el| {
+                                        el.child(
+                                            Icon::new(IconName::Check)
+                                                .xsmall()
+                                                .text_color(gpui_kit::black()),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(if done {
+                                        theme.muted_foreground
+                                    } else {
+                                        theme.foreground
+                                    })
+                                    .child(text),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("chk-del-{i}")))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(s) =
+                                            this.scenes.active_scene_mut().source_mut(src_id)
+                                            && let SourceKind::Checklist(c) = &mut s.kind
+                                            && i < c.items.len()
+                                        {
+                                            c.items.remove(i);
+                                            s.mark_dirty();
+                                            this.sync_layers_to_engine();
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                    });
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(div().flex_1().child(Input::new(&input_a)))
+                                .child(
+                                    Button::new("chk-hdr-save")
+                                        .outline()
+                                        .small()
+                                        .label(tr("Cabecera", "Header"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let h = ia.read(cx).value().to_string();
+                                            if let Some(s) =
+                                                this.scenes.active_scene_mut().source_mut(src_id)
+                                                && let SourceKind::Checklist(c) = &mut s.kind
+                                                && !h.trim().is_empty()
+                                            {
+                                                c.heading = h;
+                                                s.mark_dirty();
+                                                this.sync_layers_to_engine();
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        )
+                        .child(v_flex().gap_1().children(item_rows))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(div().flex_1().child(Input::new(&input_b)))
+                                .child(
+                                    Button::new("chk-item-add")
+                                        .primary()
+                                        .small()
+                                        .icon(IconName::Plus)
+                                        .label(tr("Añadir", "Add"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let txt = ib.read(cx).value().trim().to_string();
+                                            if !txt.is_empty()
+                                                && let Some(s) = this
+                                                    .scenes
+                                                    .active_scene_mut()
+                                                    .source_mut(src_id)
+                                                && let SourceKind::Checklist(c) = &mut s.kind
+                                            {
+                                                c.items.push(ChecklistItem {
+                                                    text: txt,
+                                                    done: false,
+                                                });
+                                                s.mark_dirty();
+                                                this.sync_layers_to_engine();
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        )
+                }
+                SourceKind::Chat(cfg) => {
+                    let ia = input_a.clone();
+                    let ib = input_b.clone();
+                    let msg_rows = cfg.messages.iter().enumerate().map(|(i, m)| {
+                        h_flex()
+                            .px_2()
+                            .py_1()
+                            .gap_2()
+                            .items_center()
+                            .rounded(theme.radius)
+                            .bg(theme.muted)
+                            .border_1()
+                            .border_color(theme.border)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(palette::accent())
+                                    .child(format!("{}:", m.author)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .child(m.text.clone()),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("chat-del-{i}")))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(s) =
+                                            this.scenes.active_scene_mut().source_mut(src_id)
+                                            && let SourceKind::Chat(c) = &mut s.kind
+                                            && i < c.messages.len()
+                                        {
+                                            c.messages.remove(i);
+                                            s.mark_dirty();
+                                            this.sync_layers_to_engine();
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                    });
+                    v_flex()
+                        .gap_2()
+                        .child(v_flex().gap_1().children(msg_rows))
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .child(div().w(px(110.)).child(Input::new(&input_a)))
+                                .child(div().flex_1().child(Input::new(&input_b)))
+                                .child(
+                                    Button::new("chat-msg-add")
+                                        .primary()
+                                        .small()
+                                        .icon(IconName::Plus)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let author = ia.read(cx).value().trim().to_string();
+                                            let text = ib.read(cx).value().trim().to_string();
+                                            if !text.is_empty()
+                                                && let Some(s) = this
+                                                    .scenes
+                                                    .active_scene_mut()
+                                                    .source_mut(src_id)
+                                                && let SourceKind::Chat(c) = &mut s.kind
+                                            {
+                                                c.messages.push(ChatMessage {
+                                                    author: if author.is_empty() {
+                                                        "viewer".to_string()
+                                                    } else {
+                                                        author
+                                                    },
+                                                    color: [167, 139, 250, 255],
+                                                    text,
+                                                });
+                                                s.mark_dirty();
+                                                this.sync_layers_to_engine();
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        )
+                }
+            };
+
+            Some(
+                div()
+                    .id("source-editor-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(0x050609B8))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p_6()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.editing_source = None;
+                        cx.notify();
+                    }))
+                    .child(
+                        v_flex()
+                            .id("source-editor-card")
+                            .w(px(460.))
+                            .max_h(px(560.))
+                            .rounded(theme.radius_lg)
+                            .bg(theme.popover)
+                            .border_1()
+                            .border_color(theme.border)
+                            .shadow_lg()
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(
+                                h_flex()
+                                    .flex_none()
+                                    .px_4()
+                                    .py_3()
+                                    .justify_between()
+                                    .items_center()
+                                    .border_b_1()
+                                    .border_color(theme.border)
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                source_kind_icon(&src.kind)
+                                                    .icon()
+                                                    .small()
+                                                    .text_color(palette::accent()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .text_color(theme.foreground)
+                                                    .child(src.name.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new("close-source-editor")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Close)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.editing_source = None;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scrollbar()
+                                    .p_4()
+                                    .child(body),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_none()
+                                    .px_4()
+                                    .py_2p5()
+                                    .justify_end()
+                                    .border_t_1()
+                                    .border_color(theme.border)
+                                    .child(
+                                        Button::new("source-editor-done")
+                                            .primary()
+                                            .small()
+                                            .label(tr("Listo", "Done"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.editing_source = None;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+        });
+
         // --- Composición raíz ---
         v_flex()
             .relative()
@@ -4179,6 +5805,8 @@ impl Render for MiduliveWindowsShell {
             )
             .child(status_bar)
             .children(settings_modal)
+            .children(rename_scene_modal)
+            .children(source_editor_modal)
     }
 }
 
@@ -4712,5 +6340,144 @@ mod tests {
         assert_eq!(capture_retry_backoff(0), Duration::from_millis(100));
         assert_eq!(capture_retry_backoff(5), Duration::from_millis(250));
         assert_eq!(capture_retry_backoff(10), Duration::from_millis(500));
+    }
+
+    #[test]
+    fn scene_layer_builder_caches_images_and_hit_tests_front_to_back_on_dual_canvases() {
+        use super::{
+            CanvasId, DisplayRotation, HashMap, LayerKind, ResizeHandle, SceneManager, SourceKind,
+            build_layer_specs, compute_layout_drag_move, compute_layout_drag_resize,
+            hit_test_scene_source, opposite_handle_anchor, source_rect_on_canvas,
+        };
+        use std::sync::Arc;
+
+        let mut mgr = SceneManager::default_coding(0);
+        let mut cache = HashMap::new();
+
+        // 1. Build Horizontal 16:9 layer specs: 6 layers back-to-front (Background first, Chat last).
+        let h_layers = build_layer_specs(
+            mgr.active_scene_mut(),
+            CanvasId::Horizontal,
+            DisplayRotation::Identity,
+            &mut cache,
+        );
+        assert_eq!(h_layers.len(), 6);
+        assert!(matches!(h_layers[0].kind, LayerKind::SolidOrGradient { .. }));
+        assert!(matches!(h_layers[1].kind, LayerKind::Desktop { .. }));
+        assert!(matches!(h_layers[2].kind, LayerKind::ImageRgba(_)));
+        assert!(matches!(h_layers[3].kind, LayerKind::ImageRgba(_)));
+        assert!(matches!(h_layers[4].kind, LayerKind::ImageRgba(_)));
+        assert!(matches!(h_layers[5].kind, LayerKind::ImageRgba(_)));
+
+        // Re-building for Vertical 9:16 reuses exact same Arc<ImageLayerData> pointers (zero pixel copy).
+        let v_layers = build_layer_specs(
+            mgr.active_scene_mut(),
+            CanvasId::Vertical,
+            DisplayRotation::Identity,
+            &mut cache,
+        );
+        assert_eq!(v_layers.len(), 6);
+        let (LayerKind::ImageRgba(h_chat), LayerKind::ImageRgba(v_chat)) =
+            (&h_layers[5].kind, &v_layers[5].kind)
+        else {
+            panic!("Chat layer should be ImageRgba");
+        };
+        assert!(Arc::ptr_eq(h_chat, v_chat));
+        // Independent Horizontal vs Vertical layouts.
+        assert_ne!(
+            (h_layers[5].offset_x, h_layers[5].offset_y),
+            (v_layers[5].offset_x, v_layers[5].offset_y)
+        );
+
+        // Mutating Title & marking dirty invalidates only Title's Arc version.
+        let title_id = mgr
+            .active_scene()
+            .sources
+            .iter()
+            .find(|s| matches!(s.kind, SourceKind::Title(_)))
+            .expect("Title source")
+            .id;
+        if let Some(src) = mgr.active_scene_mut().source_mut(title_id) {
+            if let SourceKind::Title(t) = &mut src.kind {
+                t.heading = "Updated Live Banner".to_string();
+                t.show_live_badge = false;
+            }
+            src.mark_dirty();
+        }
+        let h_layers_after = build_layer_specs(
+            mgr.active_scene_mut(),
+            CanvasId::Horizontal,
+            DisplayRotation::Identity,
+            &mut cache,
+        );
+        let LayerKind::ImageRgba(old_title) = &h_layers[3].kind else {
+            panic!("expected Title ImageRgba");
+        };
+        let LayerKind::ImageRgba(new_title) = &h_layers_after[3].kind else {
+            panic!("expected Title ImageRgba");
+        };
+        assert!(!Arc::ptr_eq(old_title, new_title));
+        assert!(new_title.version > old_title.version);
+
+        // 2. Hit-test prefers frontmost unlocked visible source (Logo over Code editor / Background).
+        let logo_src = mgr
+            .active_scene()
+            .sources
+            .iter()
+            .find(|s| matches!(s.kind, SourceKind::Logo(_)))
+            .expect("Logo source");
+        let logo_id = logo_src.id;
+        let logo_rect = source_rect_on_canvas(logo_src, CanvasId::Horizontal, (1920, 1080), (1920, 1080));
+        let logo_center = (
+            (logo_rect.left + logo_rect.right) as f32 * 0.5,
+            (logo_rect.top + logo_rect.bottom) as f32 * 0.5,
+        );
+        assert_eq!(
+            hit_test_scene_source(
+                mgr.active_scene(),
+                CanvasId::Horizontal,
+                logo_center,
+                (1920, 1080),
+                (1920, 1080),
+            ),
+            Some(logo_id)
+        );
+
+        // Locking Logo skips it in hit-test so click falls through to layer behind it.
+        assert!(mgr.toggle_source_locked(logo_id));
+        let behind = hit_test_scene_source(
+            mgr.active_scene(),
+            CanvasId::Horizontal,
+            logo_center,
+            (1920, 1080),
+            (1920, 1080),
+        );
+        assert_ne!(behind, Some(logo_id));
+
+        // 3. Layout drag move & resize work on Vertical 9:16 canvas too.
+        let start = mgr.active_scene().source(title_id).unwrap().layout(CanvasId::Vertical);
+        let moved = compute_layout_drag_move(start, (54.0, -96.0), (1080.0, 1920.0), 8.0);
+        assert!((moved.offset_x - (start.offset_x + 0.1)).abs() < 1e-4);
+        assert!((moved.offset_y - (start.offset_y - 0.1)).abs() < 1e-4);
+
+        let rect_v = source_rect_on_canvas(
+            mgr.active_scene().source(title_id).unwrap(),
+            CanvasId::Vertical,
+            (1920, 1080),
+            (1080, 1920),
+        );
+        let anchor = opposite_handle_anchor(ResizeHandle::BottomRight, rect_v);
+        let resized = compute_layout_drag_resize(
+            ResizeHandle::BottomRight,
+            (rect_v.right as f32 + 40.0, rect_v.bottom as f32 + 40.0),
+            anchor,
+            start,
+            rect_v,
+            (1080.0, 152.0),
+            (1080.0, 1920.0),
+            true,
+        );
+        assert!(resized.scale_x > start.scale_x);
+        assert!(resized.scale_y > start.scale_y);
     }
 }

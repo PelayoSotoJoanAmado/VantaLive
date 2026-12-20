@@ -203,7 +203,11 @@ impl PreviewFrameSlot {
 
     pub fn frame_size(&self) -> Option<(u32, u32)> {
         let guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.has_frame { guard.tex_size } else { None }
+        if guard.has_frame {
+            guard.tex_size.or(guard.bgra_size)
+        } else {
+            None
+        }
     }
 
     pub fn clear(&self) {
@@ -395,6 +399,71 @@ impl PreviewFrameSlot {
                 self.inner.context.CopyResource(dst, bgra_src);
             }
         }
+        guard.has_frame = true;
+        self.inner.frame_seq.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    /// Copia `bgra_src` (`DXGI_FORMAT_B8G8R8A8_UNORM`) a `guard.bgra_texture` en VRAM,
+    /// marca `has_frame = true` e incrementa `frame_seq` (útil para lienzos BGRA como el vertical 9:16).
+    pub fn update_from_bgra(&self, bgra_src: &ID3D11Texture2D) -> Result<(), String> {
+        let mut bgra_desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: `bgra_src` es una textura D3D11 válida y `bgra_desc` es memoria escribible.
+        unsafe {
+            bgra_src.GetDesc(&mut bgra_desc);
+        }
+        if bgra_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+            return Err(format!(
+                "PreviewFrameSlot::update_from_bgra expected DXGI_FORMAT_B8G8R8A8_UNORM, got {:?}",
+                bgra_desc.Format
+            ));
+        }
+        if bgra_desc.Width < 2 || bgra_desc.Height < 2 {
+            return Err(format!(
+                "PreviewFrameSlot::update_from_bgra invalid dimensions {}x{}",
+                bgra_desc.Width, bgra_desc.Height
+            ));
+        }
+
+        let bgra_dims = (bgra_desc.Width, bgra_desc.Height);
+        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+
+        if guard.bgra_texture.is_none() || guard.bgra_size != Some(bgra_dims) {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: bgra_desc.Width,
+                Height: bgra_desc.Height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut dst: Option<ID3D11Texture2D> = None;
+            // SAFETY: `self.inner.device` es COM válido; `desc` describe una textura BGRA en VRAM.
+            unsafe {
+                self.inner
+                    .device
+                    .CreateTexture2D(&desc, None, Some(&mut dst))
+                    .map_err(|e| format!("CreateTexture2D(PreviewFrameSlot BGRA) failed: {e}"))?;
+            }
+            guard.bgra_texture = Some(
+                dst.ok_or_else(|| "CreateTexture2D(PreviewFrameSlot BGRA) returned null".to_string())?,
+            );
+            guard.bgra_size = Some(bgra_dims);
+        }
+
+        if let Some(dst) = guard.bgra_texture.as_ref() {
+            // SAFETY: Ambas texturas pertenecen al mismo `ID3D11Device`, tienen formato BGRA y
+            // dimensiones idénticas, y el contexto está protegido por `ID3D11Multithread` + `Mutex`.
+            unsafe {
+                self.inner.context.CopyResource(dst, bgra_src);
+            }
+        }
+        guard.texture = None;
+        guard.tex_size = None;
         guard.has_frame = true;
         self.inner.frame_seq.fetch_add(1, Ordering::Release);
         Ok(())

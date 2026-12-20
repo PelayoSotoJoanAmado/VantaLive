@@ -2,29 +2,21 @@
 //! Captura de pantalla zero-copy en Windows con DXGI Desktop Duplication
 //! y conversión BGRA → NV12 + escalado en GPU mediante `ID3D11VideoProcessor`.
 
+use super::compositor::{CanvasCompositor, LayerSpec};
 use super::gpu::GpuDevice;
-use std::ffi::c_void;
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::{
-    D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob,
-};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
-    D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_CULL_NONE, D3D11_FILL_SOLID,
-    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_RASTERIZER_DESC, D3D11_SAMPLER_DESC,
-    D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE_ADDRESS_CLAMP,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
-    D3D11_VIDEO_USAGE_OPTIMAL_QUALITY, D3D11_VIEWPORT, D3D11_VPIV_DIMENSION_TEXTURE2D,
-    D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
-    ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
-    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader, ID3D11VideoContext,
-    ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
-    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
+    D3D11_VIDEO_USAGE_OPTIMAL_QUALITY, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView,
+    ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor,
+    ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
+    ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_MODE_ROTATION,
@@ -35,410 +27,10 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter, IDXGIDevice, IDXGIOutput1,
     IDXGIOutputDuplication, IDXGIResource,
 };
-use windows::core::{Interface, PCSTR};
+use windows::core::Interface;
 
-/// Shader HLSL compositor GPU determinista: limpia el lienzo a `#0D0F14`, aplica rotación
-/// (0°/90°/180°/270°), encuadre exacto (`CaptureTransform`) y filtrado Catmull-Rom bicúbico
-/// nítido (o copia 1:1 bit-exacta cuando origen y destino coinciden al píxel).
-const COMPOSITOR_HLSL: &str = r#"
-Texture2D<float4> src_tex : register(t0);
-SamplerState lin_sampler : register(s0);
-
-cbuffer CompositorParams : register(b0) {
-    float4 uv_rect;   // (u0, v0, u1, v1) en coordenadas ya orientadas
-    float4 src_size;  // (raw_w, raw_h, 1/raw_w, 1/raw_h)
-    uint4  params;    // x = rotation (0..3), y = exact_1to1 (0|1)
-};
-
-struct VsOut {
-    float4 pos : SV_Position;
-    float2 uv  : TEXCOORD0;
-};
-
-VsOut vs_main(uint vid : SV_VertexID) {
-    VsOut o;
-    float2 p = float2((vid << 1) & 2, vid & 2);
-    o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0);
-    o.uv = float2(p.x, 1.0 - p.y);
-    return o;
-}
-
-float4 sample_catmull_rom(float2 uv) {
-    float2 tex_size = src_size.xy;
-    float2 inv_size = src_size.zw;
-    float2 sample_pos = uv * tex_size;
-    float2 tex_pos1 = floor(sample_pos - 0.5) + 0.5;
-    float2 f = sample_pos - tex_pos1;
-
-    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
-    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
-    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
-    float2 w3 = f * f * (-0.5 + 0.5 * f);
-
-    float2 w12 = w1 + w2;
-    float2 offset12 = w2 / max(w12, float2(1e-5, 1e-5));
-
-    float2 tc0 = (tex_pos1 - 1.0) * inv_size;
-    float2 tc3 = (tex_pos1 + 2.0) * inv_size;
-    float2 tc12 = (tex_pos1 + offset12) * inv_size;
-
-    float4 result = 0.0;
-    result += src_tex.SampleLevel(lin_sampler, float2(tc12.x, tc0.y), 0) * (w12.x * w0.y);
-    result += src_tex.SampleLevel(lin_sampler, float2(tc0.x, tc12.y), 0) * (w0.x * w12.y);
-    result += src_tex.SampleLevel(lin_sampler, float2(tc12.x, tc12.y), 0) * (w12.x * w12.y);
-    result += src_tex.SampleLevel(lin_sampler, float2(tc3.x, tc12.y), 0) * (w3.x * w12.y);
-    result += src_tex.SampleLevel(lin_sampler, float2(tc12.x, tc3.y), 0) * (w12.x * w3.y);
-
-    float weight_sum = (w12.x * w0.y) + (w0.x * w12.y) + (w12.x * w12.y)
-                     + (w3.x * w12.y) + (w12.x * w3.y);
-    return result / max(weight_sum, 1e-5);
-}
-
-float4 ps_main(VsOut i) : SV_Target {
-    float2 u = lerp(uv_rect.xy, uv_rect.zw, i.uv);
-    float2 raw_uv;
-    if (params.x == 1u) {
-        raw_uv = float2(u.y, 1.0 - u.x);
-    } else if (params.x == 2u) {
-        raw_uv = float2(1.0 - u.x, 1.0 - u.y);
-    } else if (params.x == 3u) {
-        raw_uv = float2(1.0 - u.y, u.x);
-    } else {
-        raw_uv = u;
-    }
-
-    float4 c = (params.y != 0u)
-        ? src_tex.SampleLevel(lin_sampler, raw_uv, 0)
-        : sample_catmull_rom(raw_uv);
-    return float4(saturate(c.rgb), 1.0);
-}
-"#;
-
-#[repr(C, align(16))]
-#[derive(Clone, Copy)]
-struct CompositorCbData {
-    uv_rect: [f32; 4],
-    src_size: [f32; 4],
-    params: [u32; 4],
-}
-
-/// Compositor GPU D3D11 que dibuja cualquier textura DXGI (BGRA, sRGB, HDR/10-bit) sobre
-/// el lienzo BGRA con fondo `#0D0F14`, rotación exacta y filtrado Catmull-Rom bicúbico.
-struct CanvasCompositor {
-    vs: ID3D11VertexShader,
-    ps: ID3D11PixelShader,
-    rasterizer: ID3D11RasterizerState,
-    sampler: ID3D11SamplerState,
-    cb: ID3D11Buffer,
-    cached_srv: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
-}
-
-impl CanvasCompositor {
-    fn new(device: &ID3D11Device) -> Result<Self, String> {
-        let compile = |entry: PCSTR, target: PCSTR| -> Result<ID3DBlob, String> {
-            let mut code: Option<ID3DBlob> = None;
-            let mut errors: Option<ID3DBlob> = None;
-            let src = COMPOSITOR_HLSL.as_bytes();
-            // SAFETY: `src` es UTF-8 válido en memoria y `entry`/`target` son literales terminados en nulo.
-            let res = unsafe {
-                D3DCompile(
-                    src.as_ptr().cast::<c_void>(),
-                    src.len(),
-                    PCSTR(c"compositor.hlsl".as_ptr().cast::<u8>()),
-                    None,
-                    None,
-                    entry,
-                    target,
-                    0,
-                    0,
-                    &mut code,
-                    Some(&mut errors),
-                )
-            };
-            if let Err(err) = res {
-                return Err(format!("D3DCompile(compositor) failed: {err}"));
-            }
-            code.ok_or_else(|| "D3DCompile(compositor) returned null blob".to_string())
-        };
-
-        let vs_blob = compile(
-            PCSTR(c"vs_main".as_ptr().cast::<u8>()),
-            PCSTR(c"vs_5_0".as_ptr().cast::<u8>()),
-        )?;
-        let ps_blob = compile(
-            PCSTR(c"ps_main".as_ptr().cast::<u8>()),
-            PCSTR(c"ps_5_0".as_ptr().cast::<u8>()),
-        )?;
-        // SAFETY: `vs_blob` es bytecode DXBC válido devuelto por `D3DCompile`.
-        let vs_bytes = unsafe {
-            std::slice::from_raw_parts(
-                vs_blob.GetBufferPointer().cast::<u8>(),
-                vs_blob.GetBufferSize(),
-            )
-        };
-        let mut vs: Option<ID3D11VertexShader> = None;
-        // SAFETY: `device` es COM válido y `vs_bytes` es bytecode `vs_5_0` válido.
-        unsafe {
-            device
-                .CreateVertexShader(vs_bytes, None, Some(&mut vs))
-                .map_err(|e| format!("CreateVertexShader(compositor) failed: {e}"))?;
-        }
-        let vs = vs.ok_or_else(|| "CreateVertexShader(compositor) returned null".to_string())?;
-
-        // SAFETY: `ps_blob` es bytecode DXBC válido devuelto por `D3DCompile`.
-        let ps_bytes = unsafe {
-            std::slice::from_raw_parts(
-                ps_blob.GetBufferPointer().cast::<u8>(),
-                ps_blob.GetBufferSize(),
-            )
-        };
-        let mut ps: Option<ID3D11PixelShader> = None;
-        // SAFETY: `device` es COM válido y `ps_bytes` es bytecode `ps_5_0` válido.
-        unsafe {
-            device
-                .CreatePixelShader(ps_bytes, None, Some(&mut ps))
-                .map_err(|e| format!("CreatePixelShader(compositor) failed: {e}"))?;
-        }
-        let ps = ps.ok_or_else(|| "CreatePixelShader(compositor) returned null".to_string())?;
-
-        let rast_desc = D3D11_RASTERIZER_DESC {
-            FillMode: D3D11_FILL_SOLID,
-            CullMode: D3D11_CULL_NONE,
-            FrontCounterClockwise: false.into(),
-            DepthBias: 0,
-            DepthBiasClamp: 0.0,
-            SlopeScaledDepthBias: 0.0,
-            DepthClipEnable: true.into(),
-            ScissorEnable: false.into(),
-            MultisampleEnable: false.into(),
-            AntialiasedLineEnable: false.into(),
-        };
-        let mut rasterizer: Option<ID3D11RasterizerState> = None;
-        // SAFETY: `device` es COM válido y `rast_desc` es POD válido.
-        unsafe {
-            device
-                .CreateRasterizerState(&rast_desc, Some(&mut rasterizer))
-                .map_err(|e| format!("CreateRasterizerState(compositor) failed: {e}"))?;
-        }
-        let rasterizer =
-            rasterizer.ok_or_else(|| "CreateRasterizerState(compositor) returned null".to_string())?;
-
-        let samp_desc = D3D11_SAMPLER_DESC {
-            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
-            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
-            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
-            MipLODBias: 0.0,
-            MaxAnisotropy: 1,
-            ComparisonFunc: D3D11_COMPARISON_NEVER,
-            BorderColor: [0.0; 4],
-            MinLOD: 0.0,
-            MaxLOD: f32::MAX,
-        };
-        let mut sampler: Option<ID3D11SamplerState> = None;
-        // SAFETY: `device` es COM válido y `samp_desc` es POD válido.
-        unsafe {
-            device
-                .CreateSamplerState(&samp_desc, Some(&mut sampler))
-                .map_err(|e| format!("CreateSamplerState(compositor) failed: {e}"))?;
-        }
-        let sampler =
-            sampler.ok_or_else(|| "CreateSamplerState(compositor) returned null".to_string())?;
-
-        let init_cb = CompositorCbData {
-            uv_rect: [0.0, 0.0, 1.0, 1.0],
-            src_size: [1920.0, 1080.0, 1.0 / 1920.0, 1.0 / 1080.0],
-            params: [0, 1, 0, 0],
-        };
-        let cb_desc = D3D11_BUFFER_DESC {
-            ByteWidth: std::mem::size_of::<CompositorCbData>() as u32,
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
-            StructureByteStride: 0,
-        };
-        let cb_init = D3D11_SUBRESOURCE_DATA {
-            pSysMem: (&init_cb as *const CompositorCbData).cast::<c_void>(),
-            SysMemPitch: 0,
-            SysMemSlicePitch: 0,
-        };
-        let mut cb: Option<ID3D11Buffer> = None;
-        // SAFETY: `cb_desc.ByteWidth` es múltiplo de 16 y `init_cb` es válido durante la llamada.
-        unsafe {
-            device
-                .CreateBuffer(&cb_desc, Some(&cb_init), Some(&mut cb))
-                .map_err(|e| format!("CreateBuffer(compositor cb) failed: {e}"))?;
-        }
-        let cb = cb.ok_or_else(|| "CreateBuffer(compositor cb) returned null".to_string())?;
-
-        Ok(Self {
-            vs,
-            ps,
-            rasterizer,
-            sampler,
-            cb,
-            cached_srv: None,
-        })
-    }
-
-    fn blit_1to1(
-        &mut self,
-        device: &ID3D11Device,
-        context: &ID3D11DeviceContext,
-        src: &ID3D11Texture2D,
-        dst_rtv: &ID3D11RenderTargetView,
-        width: u32,
-        height: u32,
-    ) -> Result<(), String> {
-        self.composite(
-            device,
-            context,
-            src,
-            dst_rtv,
-            width,
-            height,
-            DisplayRotation::Identity,
-            width,
-            height,
-            CaptureTransform::default(),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn composite(
-        &mut self,
-        device: &ID3D11Device,
-        context: &ID3D11DeviceContext,
-        src: &ID3D11Texture2D,
-        dst_rtv: &ID3D11RenderTargetView,
-        raw_width: u32,
-        raw_height: u32,
-        rotation: DisplayRotation,
-        out_width: u32,
-        out_height: u32,
-        transform: CaptureTransform,
-    ) -> Result<(), String> {
-        // 1. Limpia siempre todo el lienzo BGRA al color de letterbox `#0D0F14`.
-        // SAFETY: `dst_rtv` es un `ID3D11RenderTargetView` válido del `device`.
-        unsafe {
-            context.ClearRenderTargetView(dst_rtv, &LETTERBOX_BG_RGBA);
-        }
-
-        let unclipped = compute_dst_rect_for_rotation(
-            raw_width,
-            raw_height,
-            rotation,
-            out_width,
-            out_height,
-            transform,
-        );
-        let dst_w = unclipped.width();
-        let dst_h = unclipped.height();
-        if dst_w <= 0 || dst_h <= 0 {
-            return Ok(());
-        }
-
-        let out_w_i = out_width as i32;
-        let out_h_i = out_height as i32;
-        let clip_left = unclipped.left.clamp(0, out_w_i);
-        let clip_top = unclipped.top.clamp(0, out_h_i);
-        let clip_right = unclipped.right.clamp(0, out_w_i);
-        let clip_bottom = unclipped.bottom.clamp(0, out_h_i);
-        if clip_left >= clip_right || clip_top >= clip_bottom {
-            return Ok(());
-        }
-
-        let u0 = ((clip_left - unclipped.left) as f32 / dst_w as f32).clamp(0.0, 1.0);
-        let u1 = ((clip_right - unclipped.left) as f32 / dst_w as f32).clamp(0.0, 1.0);
-        let v0 = ((clip_top - unclipped.top) as f32 / dst_h as f32).clamp(0.0, 1.0);
-        let v1 = ((clip_bottom - unclipped.top) as f32 / dst_h as f32).clamp(0.0, 1.0);
-
-        let (upright_w, upright_h) = rotation.upright_size(raw_width, raw_height);
-        let exact_1to1 = u32::from(dst_w as u32 == upright_w && dst_h as u32 == upright_h);
-        let rot_code = match rotation {
-            DisplayRotation::Identity => 0u32,
-            DisplayRotation::Rotate90 => 1u32,
-            DisplayRotation::Rotate180 => 2u32,
-            DisplayRotation::Rotate270 => 3u32,
-        };
-
-        let cb_data = CompositorCbData {
-            uv_rect: [u0, v0, u1, v1],
-            src_size: [
-                raw_width.max(1) as f32,
-                raw_height.max(1) as f32,
-                1.0 / raw_width.max(1) as f32,
-                1.0 / raw_height.max(1) as f32,
-            ],
-            params: [rot_code, exact_1to1, 0, 0],
-        };
-        // SAFETY: `self.cb` tiene tamaño exacto `size_of::<CompositorCbData>()` y `cb_data` es POD válido.
-        unsafe {
-            context.UpdateSubresource(
-                &self.cb,
-                0,
-                None,
-                (&cb_data as *const CompositorCbData).cast::<c_void>(),
-                0,
-                0,
-            );
-        }
-
-        let cache_hit = self
-            .cached_srv
-            .as_ref()
-            .is_some_and(|(cached_tex, _)| cached_tex == src);
-        if !cache_hit {
-            let mut srv: Option<ID3D11ShaderResourceView> = None;
-            // SAFETY: `device` y `src` son COM válidos; `None` crea la SRV con el formato nativo de `src`.
-            unsafe {
-                device
-                    .CreateShaderResourceView(src, None, Some(&mut srv))
-                    .map_err(|e| format!("CreateShaderResourceView(compositor) failed: {e}"))?;
-            }
-            let srv = srv.ok_or_else(|| "CreateShaderResourceView(compositor) returned null".to_string())?;
-            self.cached_srv = Some((src.clone(), srv));
-        }
-        let (_, srv) = self
-            .cached_srv
-            .as_ref()
-            .expect("cached_srv initialized immediately above");
-
-        let viewport = D3D11_VIEWPORT {
-            TopLeftX: clip_left as f32,
-            TopLeftY: clip_top as f32,
-            Width: (clip_right - clip_left) as f32,
-            Height: (clip_bottom - clip_top) as f32,
-            MinDepth: 0.0,
-            MaxDepth: 1.0,
-        };
-        let rtvs = [Some(dst_rtv.clone())];
-        let srvs = [Some(srv.clone())];
-        let cbs = [Some(self.cb.clone())];
-        let samplers = [Some(self.sampler.clone())];
-        // SAFETY: Todos los objetos D3D11 pertenecen a `device` y permanecen vivos durante `Draw(3, 0)`.
-        unsafe {
-            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            context.IASetInputLayout(None);
-            context.RSSetState(&self.rasterizer);
-            context.RSSetViewports(Some(&[viewport]));
-            context.OMSetRenderTargets(Some(&rtvs), None);
-            context.VSSetShader(&self.vs, None);
-            context.PSSetShader(&self.ps, None);
-            context.PSSetConstantBuffers(0, Some(&cbs));
-            context.PSSetSamplers(0, Some(&samplers));
-            context.PSSetShaderResources(0, Some(&srvs));
-            context.Draw(3, 0);
-            context.PSSetShaderResources(0, Some(&[None]));
-            context.OMSetRenderTargets(None, None);
-        }
-        Ok(())
-    }
-}
-
-/// Color de fondo oscuro (`#0D0F14`) para el letterbox limpio del `ID3D11VideoProcessor`.
-const LETTERBOX_BG_RGBA: [f32; 4] = [13.0 / 255.0, 15.0 / 255.0, 20.0 / 255.0, 1.0];
+const VERTICAL_WIDTH: u32 = 1080;
+const VERTICAL_HEIGHT: u32 = 1920;
 
 /// Rotación reportada por `DXGI_OUTDUPL_DESC.Rotation` para un monitor físico.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -736,6 +328,12 @@ pub struct DesktopCapture {
     out_height: u32,
     transform: CaptureTransform,
     transform_dirty: bool,
+    custom_layers: Option<Vec<LayerSpec>>,
+    layers_dirty: bool,
+    vertical_enabled: bool,
+    vertical_layers: Vec<LayerSpec>,
+    vertical_bgra_output: Option<ID3D11Texture2D>,
+    vertical_bgra_rtv: Option<ID3D11RenderTargetView>,
     logged_desktop_desc: bool,
     has_frame: bool,
 }
@@ -980,6 +578,12 @@ impl DesktopCapture {
             out_height,
             transform: CaptureTransform::default(),
             transform_dirty: false,
+            custom_layers: None,
+            layers_dirty: false,
+            vertical_enabled: false,
+            vertical_layers: Vec::new(),
+            vertical_bgra_output: None,
+            vertical_bgra_rtv: None,
             logged_desktop_desc: false,
             has_frame: false,
         })
@@ -1020,17 +624,106 @@ impl DesktopCapture {
         self.transform_dirty = true;
     }
 
-    /// Re-compone inmediatamente el último frame en VRAM con el `CaptureTransform` actual sin
+    /// Configura la lista multicapa del lienzo horizontal y marca `layers_dirty = true`.
+    pub fn set_layers(&mut self, layers: Vec<LayerSpec>) {
+        self.custom_layers = Some(layers);
+        self.layers_dirty = true;
+    }
+
+    /// Configura el lienzo vertical secundario (1080×1920), reservando perezosamente su
+    /// textura BGRA + RTV cuando `enabled == true`.
+    pub fn set_vertical_layers(&mut self, enabled: bool, layers: Vec<LayerSpec>) {
+        self.vertical_enabled = enabled;
+        self.vertical_layers = layers;
+        self.layers_dirty = true;
+        if enabled
+            && self.vertical_bgra_output.is_none()
+            && let Err(err) = self.ensure_vertical_target()
+        {
+            log::error!("DesktopCapture::set_vertical_layers target alloc failed: {err}");
+        }
+    }
+
+    pub fn vertical_enabled(&self) -> bool {
+        self.vertical_enabled
+    }
+
+    pub fn vertical_size(&self) -> (u32, u32) {
+        (VERTICAL_WIDTH, VERTICAL_HEIGHT)
+    }
+
+    pub fn vertical_bgra_texture(&self) -> Option<&ID3D11Texture2D> {
+        self.vertical_bgra_output.as_ref()
+    }
+
+    /// Copia el último lienzo vertical BGRA (1080×1920) en VRAM hacia `slot` (no-op si no está activo o `!has_frame`).
+    pub fn copy_vertical_preview_to(
+        &self,
+        slot: &super::preview::PreviewFrameSlot,
+    ) -> Result<(), String> {
+        if !self.has_frame || !self.vertical_enabled {
+            return Ok(());
+        }
+        if let Some(tex) = self.vertical_bgra_output.as_ref() {
+            slot.update_from_bgra(tex)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_vertical_target(&mut self) -> Result<(), String> {
+        if self.vertical_bgra_output.is_some() && self.vertical_bgra_rtv.is_some() {
+            return Ok(());
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: VERTICAL_WIDTH,
+            Height: VERTICAL_HEIGHT,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut tex: Option<ID3D11Texture2D> = None;
+        // SAFETY: `self.device` es COM válido; crea textura BGRA 1080×1920 en VRAM.
+        unsafe {
+            self.device
+                .CreateTexture2D(&desc, None, Some(&mut tex))
+                .map_err(|e| format!("CreateTexture2D(vertical BGRA output) failed: {e}"))?;
+        }
+        let tex = tex
+            .ok_or_else(|| "CreateTexture2D(vertical BGRA output) returned null".to_string())?;
+        let mut rtv: Option<ID3D11RenderTargetView> = None;
+        // SAFETY: `tex` tiene `D3D11_BIND_RENDER_TARGET`.
+        unsafe {
+            self.device
+                .CreateRenderTargetView(&tex, None, Some(&mut rtv))
+                .map_err(|e| format!("CreateRenderTargetView(vertical BGRA output) failed: {e}"))?;
+        }
+        let rtv = rtv.ok_or_else(|| {
+            "CreateRenderTargetView(vertical BGRA output) returned null".to_string()
+        })?;
+        self.vertical_bgra_output = Some(tex);
+        self.vertical_bgra_rtv = Some(rtv);
+        Ok(())
+    }
+
+    /// Re-compone inmediatamente el último frame en VRAM con las capas/transformación actuales sin
     /// esperar a `AcquireNextFrame` (latencia mínima al arrastrar/redimensionar en la UI).
     pub fn recomposite_now(&mut self) -> Result<bool, String> {
-        if !self.transform_dirty {
+        if !self.transform_dirty && !self.layers_dirty {
             return Ok(false);
         }
-        let Some(cached) = self.last_desktop_tex.clone() else {
+        let cached = self.last_desktop_tex.clone();
+        if cached.is_none() && self.custom_layers.is_none() {
             return Ok(false);
-        };
-        self.blit_desktop_texture(&cached)?;
+        }
+        self.composite_all(cached.as_ref())?;
+        self.has_frame = true;
         self.transform_dirty = false;
+        self.layers_dirty = false;
         Ok(true)
     }
 
@@ -1051,21 +744,58 @@ impl DesktopCapture {
         (self.out_width, self.out_height)
     }
 
-    /// Compone `clean_tex` → `bgra_output` con `CanvasCompositor` (fondo `#0D0F14`, rotación,
-    /// `CaptureTransform` exacto y Catmull-Rom) y convierte `bgra_output` → `nv12_output` 1:1 en GPU.
-    fn blit_desktop_texture(&mut self, clean_tex: &ID3D11Texture2D) -> Result<(), String> {
-        self.compositor.composite(
-            &self.device,
-            &self.context,
-            clean_tex,
-            &self.bgra_rtv,
-            self.src_width,
-            self.src_height,
-            self.rotation,
-            self.out_width,
-            self.out_height,
-            self.transform,
-        )?;
+    /// Compone el lienzo horizontal (multicapa o `Desktop` clásico) → `bgra_output`, convierte
+    /// `bgra_output` → `nv12_output` 1:1 en GPU y, si `vertical_enabled`, compone también el
+    /// lienzo vertical 1080×1920 con la misma textura de escritorio.
+    fn composite_all(&mut self, clean_tex: Option<&ID3D11Texture2D>) -> Result<(), String> {
+        if self.vertical_enabled {
+            self.ensure_vertical_target()?;
+        }
+
+        let desktop = clean_tex.map(|t| (t, self.src_width, self.src_height));
+        let default_layers;
+        let horiz_layers: &[LayerSpec] = match self.custom_layers.as_deref() {
+            Some(layers) => layers,
+            None => {
+                default_layers = [LayerSpec::desktop(0, self.rotation, self.transform)];
+                &default_layers
+            }
+        };
+
+        if self.vertical_enabled {
+            self.compositor.composite_layers_no_prune(
+                &self.device,
+                &self.context,
+                desktop,
+                &self.bgra_rtv,
+                self.out_width,
+                self.out_height,
+                horiz_layers,
+            )?;
+            if let Some(vert_rtv) = self.vertical_bgra_rtv.as_ref() {
+                self.compositor.composite_layers_no_prune(
+                    &self.device,
+                    &self.context,
+                    desktop,
+                    vert_rtv,
+                    VERTICAL_WIDTH,
+                    VERTICAL_HEIGHT,
+                    &self.vertical_layers,
+                )?;
+            }
+            self.compositor
+                .prune_unused_images(&[horiz_layers, &self.vertical_layers]);
+        } else {
+            self.compositor.composite_layers(
+                &self.device,
+                &self.context,
+                desktop,
+                &self.bgra_rtv,
+                self.out_width,
+                self.out_height,
+                horiz_layers,
+            )?;
+        }
 
         let stream = D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
@@ -1229,9 +959,10 @@ impl DesktopCapture {
                         .map_err(|e| format!("IDXGIResource -> ID3D11Texture2D failed: {e}"))?;
 
                     let clean_tex = self.prepare_clean_input_texture(&desktop_tex)?;
-                    self.blit_desktop_texture(&clean_tex)?;
+                    self.composite_all(Some(&clean_tex))?;
                     self.has_frame = true;
                     self.transform_dirty = false;
+                    self.layers_dirty = false;
                     Ok(())
                 })();
 
@@ -1243,11 +974,14 @@ impl DesktopCapture {
                 Ok(&self.nv12_output)
             }
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                if self.transform_dirty
-                    && let Some(cached) = self.last_desktop_tex.clone()
-                {
-                    self.blit_desktop_texture(&cached)?;
-                    self.transform_dirty = false;
+                if self.transform_dirty || self.layers_dirty {
+                    let cached = self.last_desktop_tex.clone();
+                    if cached.is_some() || self.custom_layers.is_some() {
+                        self.composite_all(cached.as_ref())?;
+                        self.has_frame = true;
+                        self.transform_dirty = false;
+                        self.layers_dirty = false;
+                    }
                 }
                 Ok(&self.nv12_output)
             }

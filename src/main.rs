@@ -24,6 +24,8 @@ mod youtube;
 #[cfg(target_os = "macos")]
 mod ui;
 #[cfg(target_os = "windows")]
+mod overlay_raster;
+#[cfg(target_os = "windows")]
 mod ui_gpui_windows;
 #[cfg(target_os = "windows")]
 mod ui_windows;
