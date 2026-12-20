@@ -537,6 +537,7 @@ impl VideoOutputConfig {
         self.audio_bitrate_kbps.saturating_mul(1000)
     }
 
+    #[allow(dead_code)]
     pub fn short_tag(self) -> String {
         format!("{}×{} · {} fps", self.width, self.height, self.fps)
     }
@@ -2784,11 +2785,14 @@ fn source_preset_icon(preset: SourcePreset) -> AppIcon {
     }
 }
 
-/// Calcula el sub-rectángulo centrado con relación `aspect_w : aspect_h` dentro de `bounds`
-/// (equivalente exacto a `ObjectFit::Contain`).
+const CANVAS_LABEL_HEIGHT: f32 = 24.0;
+
+/// Calcula el sub-rectángulo centrado con relación `aspect_w : aspect_h` dentro de `bounds`,
+/// reservando `CANVAS_LABEL_HEIGHT` encima para la etiqueta (`● Horizontal` / `Vertical`)
+/// igual que en `src/ui/main_view.rs`.
 fn fit_aspect_rect(bounds: Bounds<Pixels>, aspect_w: f32, aspect_h: f32) -> Bounds<Pixels> {
     let bw = f32::from(bounds.size.width).max(1.0);
-    let bh = f32::from(bounds.size.height).max(1.0);
+    let bh = (f32::from(bounds.size.height) - CANVAS_LABEL_HEIGHT).max(1.0);
     let aw = aspect_w.max(1.0);
     let ah = aspect_h.max(1.0);
     let scale = (bw / aw).min(bh / ah);
@@ -2797,10 +2801,53 @@ fn fit_aspect_rect(bounds: Bounds<Pixels>, aspect_w: f32, aspect_h: f32) -> Boun
     Bounds {
         origin: point(
             bounds.origin.x + px((bw - rw) * 0.5),
-            bounds.origin.y + px((bh - rh) * 0.5),
+            bounds.origin.y + px(CANVAS_LABEL_HEIGHT + (bh - rh) * 0.5),
         ),
         size: size(px(rw), px(rh)),
     }
+}
+
+/// Pinta la etiqueta discreta del lienzo (`● Horizontal` / `Vertical`) alineada con su
+/// borde superior izquierdo, exactamente como `paint_canvas_label` en `src/ui/main_view.rs`.
+fn paint_canvas_label(
+    label: &'static str,
+    rect: Bounds<Pixels>,
+    active: bool,
+    foreground: Hsla,
+    muted: Hsla,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let mut font = window.text_style().font();
+    if active {
+        font.weight = FontWeight::SEMIBOLD;
+    }
+    let text: SharedString = label.into();
+    let run = TextRun {
+        len: text.len(),
+        font,
+        color: if active { foreground } else { muted },
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let line_height = px(16.);
+    let top =
+        rect.origin.y - px(CANVAS_LABEL_HEIGHT) + (px(CANVAS_LABEL_HEIGHT - 4.) - line_height) / 2.;
+    let mut x = rect.origin.x;
+    if active {
+        let dot = px(6.);
+        let bounds = Bounds {
+            origin: point(x, top + (line_height - dot) / 2.),
+            size: size(dot, dot),
+        };
+        window.paint_quad(fill(bounds, palette::accent()).corner_radii(dot / 2.));
+        x += dot + px(6.);
+    }
+    let line = window
+        .text_system()
+        .shape_line(text, px(12.5), &[run], None);
+    let _ = line.paint(point(x, top), line_height, TextAlign::Left, None, window, cx);
 }
 
 /// 8 manijas (4 esquinas primero para prioridad de hit-test + 4 laterales, estilo OBS / Midulive).
@@ -4142,17 +4189,41 @@ impl Render for MiduliveWindowsShell {
         let fps_text = format!("{:.1} fps", self.state.fps);
         let scene_name = self.scenes.active_scene().name.clone();
 
-        // --- Barra superior ---
-        let canvas_pill = |active: bool,
-                           id: &'static str,
-                           icon: AppIcon,
-                           label: &'static str,
-                           canvas: CanvasId| {
-            Button::new(id)
-                .xsmall()
-                .map(|b| if active { b.primary() } else { b.ghost() })
-                .icon(icon.icon())
-                .label(label)
+        // --- Barra superior (acabado 1:1 con `src/ui/main_view.rs`) ---
+        let canvas_segment = |active: bool,
+                              id: &'static str,
+                              icon: AppIcon,
+                              label: &'static str,
+                              canvas: CanvasId| {
+            let last_shown = active && (self.show_horizontal != self.show_vertical);
+            h_flex()
+                .id(id)
+                .h(px(24.))
+                .px_2p5()
+                .gap_1p5()
+                .items_center()
+                .rounded(px(5.))
+                .text_xs()
+                .font_medium()
+                .map(|el| {
+                    if active {
+                        el.bg(theme.secondary_active)
+                            .text_color(theme.foreground)
+                            .shadow(vec![BoxShadow {
+                                color: hsla(0., 0., 0., 0.35),
+                                offset: point(px(0.), px(1.)),
+                                blur_radius: px(2.),
+                                spread_radius: px(0.),
+                                inset: false,
+                            }])
+                    } else {
+                        el.text_color(theme.muted_foreground)
+                            .hover(|s| s.bg(theme.secondary_hover).text_color(theme.foreground))
+                    }
+                })
+                .when(!last_shown, |el| el.cursor_pointer())
+                .child(icon.icon().small())
+                .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| match canvas {
                     CanvasId::Horizontal => this.toggle_horizontal_canvas(cx),
                     CanvasId::Vertical => this.toggle_vertical_canvas(cx),
@@ -4167,7 +4238,8 @@ impl Render for MiduliveWindowsShell {
             .child(
                 h_flex()
                     .w_full()
-                    .px_3()
+                    .pl_3()
+                    .pr_2()
                     .items_center()
                     .justify_between()
                     .child(
@@ -4176,17 +4248,18 @@ impl Render for MiduliveWindowsShell {
                             .items_center()
                             .child(
                                 div()
-                                    .size(px(20.))
-                                    .rounded(px(5.))
-                                    .bg(palette::accent().opacity(0.18))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(AppIcon::Radio.icon().xsmall().text_color(palette::accent())),
+                                    .font_semibold()
+                                    .text_sm()
+                                    .text_color(theme.foreground)
+                                    .child("Midulive"),
                             )
-                            .child(div().font_bold().text_sm().text_color(theme.foreground).child("Midulive"))
                             .child(div().text_xs().text_color(theme.muted_foreground).child("/"))
-                            .child(div().text_sm().text_color(theme.muted_foreground).child(scene_name)),
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child(scene_name),
+                            ),
                     )
                     .child(
                         h_flex()
@@ -4220,18 +4293,18 @@ impl Render for MiduliveWindowsShell {
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
-                                    .child(canvas_pill(
+                                    .child(canvas_segment(
                                         self.show_horizontal,
                                         "canvas-horizontal",
                                         AppIcon::Monitor,
-                                        tr("Horizontal", "Horizontal"),
+                                        "Horizontal",
                                         CanvasId::Horizontal,
                                     ))
-                                    .child(canvas_pill(
+                                    .child(canvas_segment(
                                         self.show_vertical,
                                         "canvas-vertical",
                                         AppIcon::Smartphone,
-                                        tr("Vertical", "Vertical"),
+                                        "Vertical",
                                         CanvasId::Vertical,
                                     )),
                             )
@@ -4275,48 +4348,17 @@ impl Render for MiduliveWindowsShell {
             let selected_overlay = self.selected_source_rect_on(canvas_id);
             let accent = palette::accent();
             let locked_color = palette::warn();
-            let canvas_border = if self.active_canvas == canvas_id && self.show_horizontal && self.show_vertical {
-                palette::accent().opacity(0.75)
+            let canvas_active = self.active_canvas == canvas_id;
+            let canvas_label = if is_vert { "Vertical" } else { "Horizontal" };
+            let fg_color = theme.foreground;
+            let muted_color = theme.muted_foreground;
+            let canvas_border = if !is_vert && is_recording {
+                palette::live().opacity(0.85)
+            } else if canvas_active && self.show_horizontal && self.show_vertical {
+                palette::accent().opacity(0.65)
             } else {
-                theme.border
+                theme.border.opacity(0.7)
             };
-
-            let badge = h_flex()
-                .absolute()
-                .top(px(10.))
-                .left(px(10.))
-                .gap_1p5()
-                .px_2p5()
-                .py_1()
-                .rounded(px(6.))
-                .bg(rgba(0x0E0F13CC))
-                .border_1()
-                .border_color(if !is_vert && is_recording {
-                    palette::live()
-                } else {
-                    theme.border
-                })
-                .text_xs()
-                .font_features(tabular_figures())
-                .text_color(if !is_vert && is_recording {
-                    palette::live()
-                } else {
-                    theme.foreground
-                })
-                .child(if !is_vert && is_recording {
-                    AppIcon::Record.icon().xsmall().text_color(palette::live())
-                } else if is_vert {
-                    AppIcon::Smartphone.icon().xsmall().text_color(palette::accent())
-                } else {
-                    AppIcon::Monitor.icon().xsmall().text_color(theme.muted_foreground)
-                })
-                .child(if !is_vert && is_recording {
-                    format!("REC {duration_text} · {size_text} · {fps_text}")
-                } else if is_vert {
-                    "Vertical · 9:16 (1080×1920)".to_string()
-                } else {
-                    format!("{active_display} · {}", self.state.video.short_tag())
-                });
 
             let pane_id = if is_vert {
                 "preview-interactive-canvas-v"
@@ -4367,7 +4409,16 @@ impl Render for MiduliveWindowsShell {
                                 }
                                 canvas_rect
                             },
-                            move |_, canvas_rect, window, _| {
+                            move |_, canvas_rect, window, cx| {
+                                paint_canvas_label(
+                                    canvas_label,
+                                    canvas_rect,
+                                    canvas_active,
+                                    fg_color,
+                                    muted_color,
+                                    window,
+                                    cx,
+                                );
                                 let quad = |x: Pixels, y: Pixels, w: Pixels, h: Pixels| Bounds {
                                     origin: point(x, y),
                                     size: size(w, h),
@@ -4448,7 +4499,6 @@ impl Render for MiduliveWindowsShell {
                     .size_full()
                     .bg(palette::stage())
                     .child(interactive_canvas)
-                    .child(badge)
                     .when(self.preview_paused_for_gaming, |el| {
                         el.child(
                             div()
@@ -4524,9 +4574,9 @@ impl Render for MiduliveWindowsShell {
                             .font_semibold()
                             .text_color(theme.foreground)
                             .child(if is_vert {
-                                "Preview GPU · Vertical 9:16".to_string()
+                                "Vertical · 9:16".to_string()
                             } else {
-                                format!("Preview GPU · {active_display}")
+                                format!("Horizontal · {active_display}")
                             }),
                     )
                     .child(
@@ -4538,22 +4588,19 @@ impl Render for MiduliveWindowsShell {
                                 "Compositing first GPU frame...",
                             )),
                     )
-                    .child(badge)
             }
         };
 
         let preview_content = if self.show_horizontal && self.show_vertical {
             h_flex()
                 .size_full()
-                .gap_3()
-                .p_2()
+                .gap_4()
                 .bg(palette::stage())
                 .child(div().flex_1().h_full().min_w_0().child(build_canvas_pane(CanvasId::Horizontal, cx)))
                 .child(div().w(px(340.)).h_full().flex_none().child(build_canvas_pane(CanvasId::Vertical, cx)))
         } else if self.show_vertical {
             div()
                 .size_full()
-                .p_2()
                 .bg(palette::stage())
                 .child(build_canvas_pane(CanvasId::Vertical, cx))
         } else {
@@ -7374,21 +7421,14 @@ impl Render for MiduliveWindowsShell {
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .p_4()
+                    .px_6()
+                    .py_3()
+                    .bg(palette::stage())
                     .flex()
                     .items_center()
                     .justify_center()
                     .overflow_hidden()
-                    .child(
-                        div()
-                            .size_full()
-                            .rounded(theme.radius_lg)
-                            .bg(palette::stage())
-                            .border_1()
-                            .border_color(if is_recording { palette::live() } else { theme.border })
-                            .overflow_hidden()
-                            .child(preview_content),
-                    ),
+                    .child(preview_content),
             )
             .child(
                 h_flex()
