@@ -11,22 +11,32 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer, IMFActivate, IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType,
-    IMFSample, IMFShutdown, IMFTransform, METransformDrainComplete, METransformHaveOutput,
-    METransformNeedInput, MF_EVENT_FLAG_NONE, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
-    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
-    MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFMediaType_Video, MFTEnumEx, MFT_CATEGORY_VIDEO_ENCODER,
+    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
+    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVGOPSize, ICodecAPI, IMF2DBuffer,
+    IMFActivate, IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType, IMFSample,
+    IMFShutdown, IMFTransform, METransformDrainComplete, METransformHaveOutput, METransformNeedInput,
+    MF_EVENT_FLAG_NONE, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
+    MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
+    MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MFCreateDXGIDeviceManager,
+    MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFMediaType_Video, MFNominalRange_16_235, MFTEnumEx, MFT_CATEGORY_VIDEO_ENCODER,
     MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
     MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
     MFT_REGISTER_TYPE_INFO, MFSampleExtension_CleanPoint, MFVideoFormat_H264, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive,
+    MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
+    MFVideoTransferMatrix_BT709, eAVEncCommonRateControlMode_CBR,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_UI4};
 use windows::core::{IUnknown, Interface};
+
+/// Perfil H.264 High (`eAVEncH264VProfile_High`).
+const H264_PROFILE_HIGH: u32 = 100;
+/// Perfil H.264 Main (`eAVEncH264VProfile_Main`), usado como fallback.
+const H264_PROFILE_MAIN: u32 = 77;
 
 /// Configuración del codificador H.264 de Windows.
 #[derive(Clone, Copy, Debug)]
@@ -160,21 +170,30 @@ impl WindowsH264Encoder {
             dxgi_manager = Some(mgr);
         }
 
-        // 1. Configurar tipo de salida (H.264 Main Profile, CBR/ABR).
-        let out_type = build_h264_output_type(cfg)?;
-        // SAFETY: `mft` y `out_type` son COM válidos; stream 0 es la salida principal.
-        unsafe {
-            mft.SetOutputType(0, &out_type, 0)
-                .map_err(|e| format!("SetOutputType(H264) failed: {e}"))?;
+        // 1. Configurar tipo de salida (H.264 High Profile con fallback a Main Profile).
+        let high_type = build_h264_output_type(cfg, H264_PROFILE_HIGH)?;
+        // SAFETY: `mft` y `high_type` son COM válidos; stream 0 es la salida principal.
+        let out_res = unsafe { mft.SetOutputType(0, &high_type, 0) };
+        if let Err(high_err) = out_res {
+            log::debug!("SetOutputType(H264 High) rejected ({high_err}); falling back to Main");
+            let main_type = build_h264_output_type(cfg, H264_PROFILE_MAIN)?;
+            // SAFETY: `mft` y `main_type` son COM válidos; fallback estándar a perfil Main.
+            unsafe {
+                mft.SetOutputType(0, &main_type, 0)
+                    .map_err(|e| format!("SetOutputType(H264) failed: {e}"))?;
+            }
         }
 
-        // 2. Configurar tipo de entrada (NV12).
+        // 2. Configurar tipo de entrada (NV12 BT.709 limited range).
         let in_type = build_nv12_input_type(cfg)?;
         // SAFETY: `mft` y `in_type` son COM válidos; stream 0 es la entrada principal.
         unsafe {
             mft.SetInputType(0, &in_type, 0)
                 .map_err(|e| format!("SetInputType(NV12) failed: {e}"))?;
         }
+
+        // 2b. Configurar control de tasa, GOP y calidad vía `ICodecAPI` si el MFT lo soporta.
+        configure_codec_api(&mft, cfg);
 
         // Consultar si el MFT asigna sus propios samples de salida.
         // SAFETY: `GetOutputStreamInfo` devuelve una estructura POD para stream 0.
@@ -578,7 +597,56 @@ fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
     (u64::from(hi) << 32) | u64::from(lo)
 }
 
-fn build_h264_output_type(cfg: H264EncoderConfig) -> Result<IMFMediaType, String> {
+fn variant_u32(value: u32) -> VARIANT {
+    VARIANT {
+        Anonymous: VARIANT_0 {
+            Anonymous: std::mem::ManuallyDrop::new(VARIANT_0_0 {
+                vt: VT_UI4,
+                wReserved1: 0,
+                wReserved2: 0,
+                wReserved3: 0,
+                Anonymous: VARIANT_0_0_0 { ulVal: value },
+            }),
+        },
+    }
+}
+
+fn configure_codec_api(mft: &IMFTransform, cfg: H264EncoderConfig) {
+    let Ok(codec_api) = mft.cast::<ICodecAPI>() else {
+        return;
+    };
+    let gop_size = cfg.fps.max(1).saturating_mul(2);
+    let props = [
+        (
+            &CODECAPI_AVEncCommonRateControlMode,
+            eAVEncCommonRateControlMode_CBR.0 as u32,
+            "RateControlMode(CBR)",
+        ),
+        (&CODECAPI_AVEncCommonMeanBitRate, cfg.bitrate_bps, "MeanBitRate"),
+        (&CODECAPI_AVEncMPVGOPSize, gop_size, "GOPSize"),
+        (&CODECAPI_AVEncCommonQuality, 85u32, "Quality"),
+    ];
+    for (guid, val, name) in props {
+        let var = variant_u32(val);
+        // SAFETY: `codec_api` es un `ICodecAPI` válido; `guid` y `var` (VT_UI4 escalar sin
+        // asignaciones en heap) permanecen válidos durante la llamada síncrona a `SetValue`.
+        if let Err(err) = unsafe { codec_api.SetValue(guid, &var) } {
+            log::debug!("ICodecAPI::SetValue({name}={val}) skipped: {err}");
+        }
+    }
+}
+
+fn apply_bt709_color_metadata(mt: &IMFMediaType) {
+    // SAFETY: `mt` es un `IMFMediaType` válido; fijamos metadatos estándar BT.709 video-range.
+    unsafe {
+        let _ = mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+        let _ = mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+        let _ = mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+        let _ = mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+    }
+}
+
+fn build_h264_output_type(cfg: H264EncoderConfig, profile: u32) -> Result<IMFMediaType, String> {
     // SAFETY: `MFCreateMediaType` crea un `IMFMediaType` vacío.
     let mt = unsafe { MFCreateMediaType().map_err(|e| format!("MFCreateMediaType failed: {e}"))? };
     // SAFETY: Atributos estándar H.264 sobre `mt` recién creado.
@@ -597,9 +665,9 @@ fn build_h264_output_type(cfg: H264EncoderConfig) -> Result<IMFMediaType, String
             .map_err(|e| format!("SetUINT64(frame_rate) failed: {e}"))?;
         mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))
             .map_err(|e| format!("SetUINT64(par) failed: {e}"))?;
-        // 77 = eAVEncH264VProfile_Main
-        let _ = mt.SetUINT32(&MF_MT_MPEG2_PROFILE, 77);
+        let _ = mt.SetUINT32(&MF_MT_MPEG2_PROFILE, profile);
     }
+    apply_bt709_color_metadata(&mt);
     Ok(mt)
 }
 
@@ -621,6 +689,7 @@ fn build_nv12_input_type(cfg: H264EncoderConfig) -> Result<IMFMediaType, String>
         mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))
             .map_err(|e| format!("SetUINT64(par) failed: {e}"))?;
     }
+    apply_bt709_color_metadata(&mt);
     Ok(mt)
 }
 

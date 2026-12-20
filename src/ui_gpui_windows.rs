@@ -42,8 +42,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const PREVIEW_WIDTH: u32 = 800;
-const PREVIEW_HEIGHT: u32 = 450;
+const PREVIEW_WIDTH: u32 = 1280;
+const PREVIEW_HEIGHT: u32 = 720;
 const PREVIEW_POLL_INTERVAL: Duration = Duration::from_millis(33);
 const UI_POLL_INTERVAL: Duration = Duration::from_millis(33);
 const IDLE_CAPTURE_PERIOD: Duration = Duration::from_millis(33);
@@ -429,6 +429,10 @@ pub struct GpuiRecorderState {
     pub gpu_name: String,
     pub displays: Vec<DisplayInfo>,
     pub selected_display: usize,
+    pub system_devices: Vec<AudioDeviceInfo>,
+    pub mic_devices: Vec<AudioDeviceInfo>,
+    pub selected_system_device_id: Option<String>,
+    pub selected_mic_device_id: Option<String>,
     pub quality: QualityPreset,
     pub phase: RecordingPhase,
     pub system_audio_enabled: bool,
@@ -466,6 +470,10 @@ impl GpuiRecorderState {
             gpu_name,
             displays,
             selected_display,
+            system_devices: Vec::new(),
+            mic_devices: Vec::new(),
+            selected_system_device_id: None,
+            selected_mic_device_id: None,
             quality: QualityPreset::P1080_60,
             phase: RecordingPhase::Idle,
             system_audio_enabled,
@@ -483,6 +491,43 @@ impl GpuiRecorderState {
             last_mp4_path: None,
             last_error: None,
         }
+    }
+
+    pub fn selected_system_device_label(&self) -> String {
+        if let Some(id) = self.selected_system_device_id.as_deref()
+            && let Some(dev) = self.system_devices.iter().find(|d| d.id == id)
+        {
+            return dev.name.clone();
+        }
+        self.system_devices
+            .iter()
+            .find(|d| d.is_default)
+            .map(|d| format!("{} ({})", tr("Predeterminado", "Default"), d.name))
+            .unwrap_or_else(|| tr("Predeterminado del sistema", "System default").to_string())
+    }
+
+    pub fn selected_mic_device_label(&self) -> String {
+        if let Some(id) = self.selected_mic_device_id.as_deref()
+            && let Some(dev) = self.mic_devices.iter().find(|d| d.id == id)
+        {
+            return dev.name.clone();
+        }
+        self.mic_devices
+            .iter()
+            .find(|d| d.is_default)
+            .map(|d| format!("{} ({})", tr("Predeterminado", "Default"), d.name))
+            .unwrap_or_else(|| tr("Predeterminado del sistema", "System default").to_string())
+    }
+
+    pub fn set_output_dir(&mut self, dir: String, free_space_bytes: Option<u64>) -> bool {
+        let trimmed = dir.trim();
+        if trimmed.is_empty() || !self.can_change_capture_settings() {
+            return false;
+        }
+        self.output_dir = trimmed.to_string();
+        self.free_space_bytes = free_space_bytes;
+        self.last_error = None;
+        true
     }
 
     pub fn can_change_capture_settings(&self) -> bool {
@@ -638,6 +683,21 @@ pub fn peak_ratio(peak: f32) -> f32 {
     }
 }
 
+/// Calcula los 6 picos de vúmetro (`[mic L, mic R, sys L, sys R, master L, master R]`)
+/// respetando el estado de silencio y los sliders de ganancia tanto en reposo como al grabar.
+pub fn compute_meter_peaks(state: &GpuiRecorderState) -> [f32; 6] {
+    let mic_scale = if state.mic_enabled { state.mic_gain } else { 0.0 };
+    let sys_scale = if state.system_audio_enabled { state.system_gain } else { 0.0 };
+    [
+        state.peaks.mic[0] * mic_scale,
+        state.peaks.mic[1] * mic_scale,
+        state.peaks.system[0] * sys_scale,
+        state.peaks.system[1] * sys_scale,
+        state.peaks.master[0],
+        state.peaks.master[1],
+    ]
+}
+
 #[derive(Clone, Debug)]
 struct EngineSnapshot {
     revision: u64,
@@ -647,6 +707,10 @@ struct EngineSnapshot {
 enum EngineCommand {
     SelectDisplay(u32),
     SetQuality(QualityPreset),
+    SetOutputDir(String),
+    SelectSystemDevice(Option<String>),
+    SelectMicDevice(Option<String>),
+    RefreshAudioDevices,
     SetSystemAudioEnabled(bool),
     SetMicEnabled(bool),
     SetSystemGain(f32),
@@ -664,18 +728,148 @@ struct PreviewBgraFrame {
     bytes: Vec<u8>,
 }
 
-struct ActiveRecording {
-    preset: QualityPreset,
-    encoder: WindowsH264Encoder,
+/// Captura y monitoreo WASAPI siempre activos (sistema + micrófono) para que los vúmetros
+/// reaccionen en tiempo real desde que se abre la app y sin cortes al iniciar/detener grabación.
+struct AudioMonitor {
     wasapi_sys: Option<WasapiCapture>,
     wasapi_mic: Option<WasapiCapture>,
-    aac_encoder: Option<WindowsAacEncoder>,
     mixer: WindowsAudioMixer,
     voice_chain: VoiceChain,
     voice_processing: bool,
     clip_detector: ClipDetector,
-    limiter: Limiter,
     clip_warned: bool,
+    sys_f32: Vec<[f32; 2]>,
+    mic_f32: Vec<[f32; 2]>,
+    mix_f32: Vec<[f32; 2]>,
+}
+
+impl AudioMonitor {
+    fn open(
+        system_devices: &[AudioDeviceInfo],
+        selected_sys_id: Option<&str>,
+        selected_mic_id: Option<&str>,
+        system_enabled: bool,
+        mic_enabled: bool,
+        system_gain: f32,
+        mic_gain: f32,
+        voice_processing: bool,
+    ) -> Self {
+        let wasapi_sys = open_system_loopback_selected(system_devices, selected_sys_id);
+        let wasapi_mic = open_mic_selected(selected_mic_id);
+        let mixer = WindowsAudioMixer::new(MixerConfig {
+            system_gain,
+            mic_gain,
+            system_muted: !system_enabled,
+            mic_muted: !mic_enabled,
+            ..MixerConfig::default()
+        });
+        Self {
+            wasapi_sys,
+            wasapi_mic,
+            mixer,
+            voice_chain: VoiceChain::default(),
+            voice_processing,
+            clip_detector: ClipDetector::default(),
+            clip_warned: false,
+            sys_f32: Vec::with_capacity(4096),
+            mic_f32: Vec::with_capacity(4096),
+            mix_f32: Vec::with_capacity(4096),
+        }
+    }
+
+    fn has_any_source(&self) -> bool {
+        self.wasapi_sys.is_some() || self.wasapi_mic.is_some()
+    }
+
+    fn reopen_system(&mut self, system_devices: &[AudioDeviceInfo], device_id: Option<&str>) {
+        self.wasapi_sys = None;
+        self.wasapi_sys = open_system_loopback_selected(system_devices, device_id);
+    }
+
+    fn reopen_mic(&mut self, device_id: Option<&str>) {
+        self.wasapi_mic = None;
+        self.wasapi_mic = open_mic_selected(device_id);
+        self.clip_warned = false;
+    }
+
+    fn pump_inputs(&mut self, state: &mut GpuiRecorderState) {
+        if let Some(sys) = self.wasapi_sys.as_mut() {
+            self.sys_f32.clear();
+            match sys.drain_f32_into(&mut self.sys_f32) {
+                Ok(_) => self.mixer.push_system(&self.sys_f32),
+                Err(err) => {
+                    log::warn!("WASAPI loopback capture error ({err}); disabling loopback");
+                    self.wasapi_sys = None;
+                }
+            }
+        }
+        let mut mic_clipped = false;
+        if let Some(mic) = self.wasapi_mic.as_mut() {
+            self.mic_f32.clear();
+            match mic.drain_f32_into(&mut self.mic_f32) {
+                Ok(_) => {
+                    if !self.mic_f32.is_empty() {
+                        let clipped = self.clip_detector.scan(&self.mic_f32) > 0;
+                        mic_clipped = clipped;
+                        if clipped && !self.clip_warned {
+                            log::warn!("Microphone input clipping detected");
+                            self.clip_warned = true;
+                        }
+                        if self.voice_processing {
+                            self.voice_chain.process(&mut self.mic_f32);
+                        }
+                        self.mixer.push_mic(&self.mic_f32);
+                    }
+                }
+                Err(err) => {
+                    log::warn!("WASAPI microphone capture error ({err}); disabling mic");
+                    self.wasapi_mic = None;
+                }
+            }
+        }
+        state.mic_clipping = mic_clipped;
+    }
+
+    fn drain_idle_peaks(&mut self, state: &mut GpuiRecorderState) {
+        self.mix_f32.clear();
+        self.mixer.mix_available_f32(None, &mut self.mix_f32);
+        state.peaks = self.mixer.take_peaks();
+    }
+
+    fn flush_for_recording(
+        &mut self,
+        system_devices: &[AudioDeviceInfo],
+        selected_sys_id: Option<&str>,
+        selected_mic_id: Option<&str>,
+    ) {
+        if self.wasapi_sys.is_none() {
+            self.reopen_system(system_devices, selected_sys_id);
+        }
+        if self.wasapi_mic.is_none() {
+            self.reopen_mic(selected_mic_id);
+        }
+        if let Some(sys) = self.wasapi_sys.as_mut() {
+            self.sys_f32.clear();
+            let _ = sys.drain_f32_into(&mut self.sys_f32);
+        }
+        if let Some(mic) = self.wasapi_mic.as_mut() {
+            self.mic_f32.clear();
+            let _ = mic.drain_f32_into(&mut self.mic_f32);
+        }
+        self.mix_f32.clear();
+        self.mixer.mix_available_f32(None, &mut self.mix_f32);
+        let _ = self.mixer.take_peaks();
+        self.voice_chain = VoiceChain::default();
+        self.clip_detector = ClipDetector::default();
+        self.clip_warned = false;
+    }
+}
+
+struct ActiveRecording {
+    preset: QualityPreset,
+    encoder: WindowsH264Encoder,
+    aac_encoder: Option<WindowsAacEncoder>,
+    limiter: Limiter,
     workers: OutputWorkers,
     recorder: Option<Recorder>,
     mp4_path: PathBuf,
@@ -687,9 +881,6 @@ struct ActiveRecording {
     encoded_audio_packets: u32,
     emitted_audio_frames: usize,
     limiter_discarded: usize,
-    sys_f32: Vec<[f32; 2]>,
-    mic_f32: Vec<[f32; 2]>,
-    mix_f32: Vec<[f32; 2]>,
     pcm_buf: Vec<i16>,
 }
 
@@ -710,6 +901,7 @@ impl EngineRuntime {
         system_gain: f32,
         mic_gain: f32,
         voice_processing: bool,
+        initial_mic_device: Option<String>,
     ) -> Result<(Self, GpuiRecorderState), String> {
         let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCommand>();
         let (init_tx, init_rx) =
@@ -739,6 +931,7 @@ impl EngineRuntime {
                     system_gain,
                     mic_gain,
                     voice_processing,
+                    initial_mic_device,
                     cmd_rx,
                     init_tx,
                     snapshot_engine,
@@ -852,9 +1045,10 @@ fn gpui_engine_loop(
     output_dir: String,
     system_audio_enabled: bool,
     mic_enabled: bool,
-    mut system_gain: f32,
-    mut mic_gain: f32,
-    mut voice_processing: bool,
+    system_gain: f32,
+    mic_gain: f32,
+    voice_processing: bool,
+    initial_mic_device: Option<String>,
     cmd_rx: Receiver<EngineCommand>,
     init_tx: mpsc::SyncSender<Result<(GpuiRecorderState, PreviewFrameSlot), String>>,
     snapshot: Arc<Mutex<EngineSnapshot>>,
@@ -875,6 +1069,10 @@ fn gpui_engine_loop(
         log::warn!("GPUI WASAPI output enumeration failed: {err}");
         Vec::new()
     });
+    let mic_devices = enumerate_audio_devices(AudioFlow::Input).unwrap_or_else(|err| {
+        log::warn!("GPUI WASAPI input enumeration failed: {err}");
+        Vec::new()
+    });
 
     let free_bytes = free_space_bytes(Path::new(&output_dir));
     let mut state = GpuiRecorderState::new(
@@ -885,9 +1083,29 @@ fn gpui_engine_loop(
         system_audio_enabled,
         mic_enabled,
     );
+    state.system_devices = system_devices;
+    state.mic_devices = mic_devices;
+    if let Some(id) = initial_mic_device
+        && state.mic_devices.iter().any(|d| d.id == id)
+    {
+        state.selected_mic_device_id = Some(id);
+    }
     state.set_system_gain(system_gain);
     state.set_mic_gain(mic_gain);
     state.voice_processing = voice_processing;
+
+    // Abre WASAPI (loopback del sistema + micrófono seleccionado) al arrancar el motor
+    // para que los vúmetros se muevan en tiempo real desde que se abre la app.
+    let mut audio_monitor = AudioMonitor::open(
+        &state.system_devices,
+        state.selected_system_device_id.as_deref(),
+        state.selected_mic_device_id.as_deref(),
+        state.system_audio_enabled,
+        state.mic_enabled,
+        state.system_gain,
+        state.mic_gain,
+        state.voice_processing,
+    );
 
     let mut desktop = open_desktop_capture(&gpu, &preview, state.selected_display_index(), state.quality);
     publish_snapshot(&snapshot, &state);
@@ -906,7 +1124,8 @@ fn gpui_engine_loop(
     let mut shutdown = false;
 
     while !shutdown {
-        let mut dirty = false;
+        let mut cmd_dirty = false;
+        let mut peak_dirty = false;
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 EngineCommand::SelectDisplay(output_idx) => {
@@ -921,7 +1140,7 @@ fn gpui_engine_loop(
                         if desktop.is_none() {
                             next_capture_retry = Instant::now() + CAPTURE_RECOVERY_BACKOFF;
                         }
-                        dirty = true;
+                        cmd_dirty = true;
                     }
                 }
                 EngineCommand::SetQuality(preset) => {
@@ -939,46 +1158,77 @@ fn gpui_engine_loop(
                         if desktop.is_none() {
                             next_capture_retry = Instant::now() + CAPTURE_RECOVERY_BACKOFF;
                         }
-                        dirty = true;
+                        cmd_dirty = true;
                     }
+                }
+                EngineCommand::SetOutputDir(dir) => {
+                    if state.can_change_capture_settings() {
+                        let _ = std::fs::create_dir_all(&dir);
+                        let free = free_space_bytes(Path::new(&dir));
+                        if state.set_output_dir(dir, free) {
+                            cmd_dirty = true;
+                        }
+                    }
+                }
+                EngineCommand::SelectSystemDevice(device_id) => {
+                    state.selected_system_device_id = device_id;
+                    audio_monitor.reopen_system(
+                        &state.system_devices,
+                        state.selected_system_device_id.as_deref(),
+                    );
+                    cmd_dirty = true;
+                }
+                EngineCommand::SelectMicDevice(device_id) => {
+                    state.selected_mic_device_id = device_id;
+                    audio_monitor.reopen_mic(state.selected_mic_device_id.as_deref());
+                    cmd_dirty = true;
+                }
+                EngineCommand::RefreshAudioDevices => {
+                    if let Ok(outputs) = enumerate_audio_devices(AudioFlow::Output) {
+                        state.system_devices = outputs;
+                        if let Some(id) = state.selected_system_device_id.as_deref()
+                            && !state.system_devices.iter().any(|d| d.id == id)
+                        {
+                            state.selected_system_device_id = None;
+                            audio_monitor.reopen_system(&state.system_devices, None);
+                        }
+                    }
+                    if let Ok(inputs) = enumerate_audio_devices(AudioFlow::Input) {
+                        state.mic_devices = inputs;
+                        if let Some(id) = state.selected_mic_device_id.as_deref()
+                            && !state.mic_devices.iter().any(|d| d.id == id)
+                        {
+                            state.selected_mic_device_id = None;
+                            audio_monitor.reopen_mic(None);
+                        }
+                    }
+                    state.free_space_bytes = free_space_bytes(Path::new(&state.output_dir));
+                    cmd_dirty = true;
                 }
                 EngineCommand::SetSystemAudioEnabled(enabled) => {
                     state.set_system_audio_enabled(enabled);
-                    if let Some(rec) = active.as_mut() {
-                        rec.mixer.set_system_muted(!enabled);
-                    }
-                    dirty = true;
+                    audio_monitor.mixer.set_system_muted(!enabled);
+                    cmd_dirty = true;
                 }
                 EngineCommand::SetMicEnabled(enabled) => {
                     state.set_mic_enabled(enabled);
-                    if let Some(rec) = active.as_mut() {
-                        rec.mixer.set_mic_muted(!enabled);
-                    }
-                    dirty = true;
+                    audio_monitor.mixer.set_mic_muted(!enabled);
+                    cmd_dirty = true;
                 }
                 EngineCommand::SetSystemGain(gain) => {
                     state.set_system_gain(gain);
-                    system_gain = state.system_gain;
-                    if let Some(rec) = active.as_mut() {
-                        rec.mixer.set_system_gain(system_gain);
-                    }
-                    dirty = true;
+                    audio_monitor.mixer.set_system_gain(state.system_gain);
+                    cmd_dirty = true;
                 }
                 EngineCommand::SetMicGain(gain) => {
                     state.set_mic_gain(gain);
-                    mic_gain = state.mic_gain;
-                    if let Some(rec) = active.as_mut() {
-                        rec.mixer.set_mic_gain(mic_gain);
-                    }
-                    dirty = true;
+                    audio_monitor.mixer.set_mic_gain(state.mic_gain);
+                    cmd_dirty = true;
                 }
                 EngineCommand::SetVoiceProcessing(enabled) => {
-                    voice_processing = enabled;
                     state.voice_processing = enabled;
-                    if let Some(rec) = active.as_mut() {
-                        rec.voice_processing = enabled;
-                    }
-                    dirty = true;
+                    audio_monitor.voice_processing = enabled;
+                    cmd_dirty = true;
                 }
                 EngineCommand::StartRecording => {
                     if active.is_none() {
@@ -987,20 +1237,17 @@ fn gpui_engine_loop(
                             &gpu,
                             &mut state,
                             desktop.as_mut(),
-                            &system_devices,
-                            system_gain,
-                            mic_gain,
-                            voice_processing,
+                            &mut audio_monitor,
                         ) {
                             Ok(rec) => {
                                 active = Some(rec);
                                 next_tick = Instant::now();
-                                dirty = true;
+                                cmd_dirty = true;
                             }
                             Err(err) => {
                                 log::error!("GPUI failed to start recording: {err}");
                                 state.fail_to_idle(err);
-                                dirty = true;
+                                cmd_dirty = true;
                             }
                         }
                     }
@@ -1008,7 +1255,7 @@ fn gpui_engine_loop(
                 EngineCommand::StopRecording => {
                     if let Some(rec) = active.take() {
                         stop_recording_session(rec, &mut state, &snapshot);
-                        dirty = true;
+                        cmd_dirty = true;
                     }
                 }
                 EngineCommand::Shutdown => {
@@ -1056,9 +1303,12 @@ fn gpui_engine_loop(
             next_capture_retry = Instant::now() + CAPTURE_RECOVERY_BACKOFF;
         }
 
+        // Drena siempre WASAPI (sistema + micrófono) para vúmetros en vivo y grabación.
+        audio_monitor.pump_inputs(&mut state);
+
         if let Some(rec) = active.as_mut() {
             let step_res = if let Some(cap) = desktop.as_ref() {
-                step_recording_frame(rec, cap, &mut state)
+                step_recording_frame(rec, cap, &mut audio_monitor, &mut state)
             } else {
                 Err("Desktop capture lost during recording".to_string())
             };
@@ -1070,21 +1320,23 @@ fn gpui_engine_loop(
                     let _ = finalize_recording_pipeline(rec_owned);
                 }
                 state.fail_to_idle(err);
-                dirty = true;
+                cmd_dirty = true;
             } else if let Some(err) = async_rec_err {
                 log::error!("GPUI recorder background writer error: {err}");
                 if let Some(rec_owned) = active.take() {
                     let _ = finalize_recording_pipeline(rec_owned);
                 }
                 state.fail_to_idle(err);
-                dirty = true;
+                cmd_dirty = true;
             } else {
-                dirty = true;
+                peak_dirty = true;
             }
+        } else {
+            audio_monitor.drain_idle_peaks(&mut state);
+            peak_dirty = true;
         }
 
-        if dirty && (active.is_none() || last_snapshot_push.elapsed() >= Duration::from_millis(40))
-        {
+        if cmd_dirty || (peak_dirty && last_snapshot_push.elapsed() >= Duration::from_millis(40)) {
             publish_snapshot(&snapshot, &state);
             last_snapshot_push = Instant::now();
         }
@@ -1130,7 +1382,18 @@ fn open_desktop_capture(
     }
 }
 
-fn open_system_loopback_with_fallback(system_devices: &[AudioDeviceInfo]) -> Option<WasapiCapture> {
+fn open_system_loopback_selected(
+    system_devices: &[AudioDeviceInfo],
+    selected_id: Option<&str>,
+) -> Option<WasapiCapture> {
+    if let Some(id) = selected_id {
+        match WasapiCapture::system_loopback_device(Some(id)) {
+            Ok(cap) => return Some(cap),
+            Err(err) => {
+                log::warn!("WASAPI loopback failed on selected device '{id}' ({err}); trying default");
+            }
+        }
+    }
     match WasapiCapture::system_loopback_device(None) {
         Ok(cap) => return Some(cap),
         Err(err) => {
@@ -1151,14 +1414,29 @@ fn open_system_loopback_with_fallback(system_devices: &[AudioDeviceInfo]) -> Opt
     None
 }
 
+fn open_mic_selected(selected_id: Option<&str>) -> Option<WasapiCapture> {
+    if let Some(id) = selected_id {
+        match WasapiCapture::microphone_device(Some(id)) {
+            Ok(cap) => return Some(cap),
+            Err(err) => {
+                log::warn!("WASAPI microphone failed on selected device '{id}' ({err}); trying default");
+            }
+        }
+    }
+    match WasapiCapture::microphone_device(None) {
+        Ok(cap) => Some(cap),
+        Err(err) => {
+            log::warn!("WASAPI default microphone unavailable ({err})");
+            None
+        }
+    }
+}
+
 fn start_recording_session(
     gpu: &GpuDevice,
     state: &mut GpuiRecorderState,
     desktop: Option<&mut DesktopCapture>,
-    system_devices: &[AudioDeviceInfo],
-    system_gain: f32,
-    mic_gain: f32,
-    voice_processing: bool,
+    audio_monitor: &mut AudioMonitor,
 ) -> Result<ActiveRecording, String> {
     state.begin_recording()?;
 
@@ -1183,18 +1461,13 @@ fn start_recording_session(
     }
 
     let preset = state.quality;
-    let mut wasapi_sys = open_system_loopback_with_fallback(system_devices);
-    let mut wasapi_mic = match WasapiCapture::microphone_device(None) {
-        Ok(cap) => Some(cap),
-        Err(err) => {
-            if state.mic_enabled {
-                log::warn!("WASAPI default microphone unavailable ({err}); continuing without mic");
-            }
-            None
-        }
-    };
+    audio_monitor.flush_for_recording(
+        &state.system_devices,
+        state.selected_system_device_id.as_deref(),
+        state.selected_mic_device_id.as_deref(),
+    );
 
-    let aac_encoder = if wasapi_sys.is_some() || wasapi_mic.is_some() {
+    let aac_encoder = if audio_monitor.has_any_source() {
         Some(WindowsAacEncoder::new(preset.audio_bitrate_kbps() * 1000)?)
     } else {
         log::warn!("No WASAPI audio devices opened; recording video only");
@@ -1235,36 +1508,11 @@ fn start_recording_session(
     let recorder_error = Arc::clone(&recorder.error);
     let recorder_bytes = Arc::clone(&recorder.bytes);
 
-    let mut scratch = Vec::with_capacity(4096);
-    if let Some(sys) = wasapi_sys.as_mut() {
-        scratch.clear();
-        let _ = sys.drain_f32_into(&mut scratch);
-    }
-    if let Some(mic) = wasapi_mic.as_mut() {
-        scratch.clear();
-        let _ = mic.drain_f32_into(&mut scratch);
-    }
-
-    let mixer = WindowsAudioMixer::new(MixerConfig {
-        system_gain,
-        mic_gain,
-        system_muted: !state.system_audio_enabled,
-        mic_muted: !state.mic_enabled,
-        ..MixerConfig::default()
-    });
-
     Ok(ActiveRecording {
         preset,
         encoder,
-        wasapi_sys,
-        wasapi_mic,
         aac_encoder,
-        mixer,
-        voice_chain: VoiceChain::default(),
-        voice_processing,
-        clip_detector: ClipDetector::default(),
         limiter: Limiter::default(),
-        clip_warned: false,
         workers,
         recorder: Some(recorder),
         mp4_path,
@@ -1276,9 +1524,6 @@ fn start_recording_session(
         encoded_audio_packets: 0,
         emitted_audio_frames: 0,
         limiter_discarded: 0,
-        sys_f32: Vec::with_capacity(4096),
-        mic_f32: Vec::with_capacity(4096),
-        mix_f32: Vec::with_capacity(4096),
         pcm_buf: Vec::with_capacity(AUDIO_SAMPLE_RATE as usize / 10),
     })
 }
@@ -1314,6 +1559,7 @@ fn push_encoded_frames(
 fn step_recording_frame(
     rec: &mut ActiveRecording,
     cap: &DesktopCapture,
+    audio_monitor: &mut AudioMonitor,
     state: &mut GpuiRecorderState,
 ) -> Result<(), String> {
     let fps = u64::from(rec.preset.fps().max(1));
@@ -1324,40 +1570,6 @@ fn step_recording_frame(
         push_encoded_frames(recorder, frames, &mut rec.encoded_video_frames);
     }
 
-    if let Some(sys) = rec.wasapi_sys.as_mut() {
-        rec.sys_f32.clear();
-        match sys.drain_f32_into(&mut rec.sys_f32) {
-            Ok(_) => rec.mixer.push_system(&rec.sys_f32),
-            Err(err) => {
-                log::warn!("WASAPI loopback capture error ({err}); disabling loopback");
-                rec.wasapi_sys = None;
-            }
-        }
-    }
-    if let Some(mic) = rec.wasapi_mic.as_mut() {
-        rec.mic_f32.clear();
-        match mic.drain_f32_into(&mut rec.mic_f32) {
-            Ok(_) => {
-                if !rec.mic_f32.is_empty() {
-                    let clipped = rec.clip_detector.scan(&rec.mic_f32) > 0;
-                    state.mic_clipping = clipped;
-                    if clipped && !rec.clip_warned {
-                        log::warn!("Microphone input clipping detected");
-                        rec.clip_warned = true;
-                    }
-                    if rec.voice_processing {
-                        rec.voice_chain.process(&mut rec.mic_f32);
-                    }
-                    rec.mixer.push_mic(&rec.mic_f32);
-                }
-            }
-            Err(err) => {
-                log::warn!("WASAPI microphone capture error ({err}); disabling mic");
-                rec.wasapi_mic = None;
-            }
-        }
-    }
-
     if let Some(aac) = rec.aac_encoder.as_mut() {
         let target_total =
             ((u64::from(rec.frame_idx) + 1) * u64::from(AUDIO_SAMPLE_RATE) / fps) as usize;
@@ -1365,13 +1577,13 @@ fn step_recording_frame(
         let lookahead_rem = LIMITER_LOOKAHEAD.saturating_sub(rec.limiter_discarded);
         let pull = needed + lookahead_rem;
 
-        rec.mix_f32.clear();
-        rec.mixer.mix_exact_f32(pull, &mut rec.mix_f32);
-        rec.limiter.process(&mut rec.mix_f32);
+        audio_monitor.mix_f32.clear();
+        audio_monitor.mixer.mix_exact_f32(pull, &mut audio_monitor.mix_f32);
+        rec.limiter.process(&mut audio_monitor.mix_f32);
 
-        let skip = lookahead_rem.min(rec.mix_f32.len());
+        let skip = lookahead_rem.min(audio_monitor.mix_f32.len());
         rec.limiter_discarded += skip;
-        let emit_slice = &rec.mix_f32[skip..];
+        let emit_slice = &audio_monitor.mix_f32[skip..];
         rec.pcm_buf.clear();
         mixer::f32_stereo_to_i16(emit_slice, &mut rec.pcm_buf);
         rec.emitted_audio_frames += emit_slice.len();
@@ -1394,7 +1606,7 @@ fn step_recording_frame(
     } else {
         rec.preset.fps() as f32
     };
-    state.peaks = rec.mixer.take_peaks();
+    state.peaks = audio_monitor.mixer.take_peaks();
     Ok(())
 }
 
@@ -1487,10 +1699,38 @@ fn stop_recording_session(
     publish_snapshot(snapshot, state);
 }
 
+/// Envuelve los bytes `DXGI_FORMAT_B8G8R8A8_UNORM` producidos por `PreviewRenderer`
+/// (BT.709 limited-range 16..235 / 16..240) en un `RenderImage` de GPUI.
+/// Nota: GPUI (`vendor/gpui-pre/src/platform.rs`) espera orden BGRA en el buffer de
+/// `image::RgbaImage` sin intercambiar canales R/B.
 fn bgra_frame_to_render_image(width: u32, height: u32, bytes: Vec<u8>) -> Option<Arc<RenderImage>> {
     let img_buf = image::RgbaImage::from_raw(width, height, bytes)?;
     let frame = image::Frame::new(img_buf);
     Some(Arc::new(RenderImage::new(smallvec![frame])))
+}
+
+fn persist_shell_config(state: &GpuiRecorderState) {
+    let mut cfg = Config::load();
+    cfg.output.record_dir = state.output_dir.clone();
+    cfg.audio.system_muted = !state.system_audio_enabled;
+    cfg.audio.mic_muted = !state.mic_enabled;
+    cfg.audio.system_volume = state.system_gain;
+    cfg.audio.mic_volume = state.mic_gain;
+    cfg.audio.voice_processing = state.voice_processing;
+    cfg.audio.mic_device = state.selected_mic_device_id.clone();
+    if let Err(err) = cfg.save() {
+        log::warn!("Could not save Midulive config: {err}");
+    }
+}
+
+fn open_folder_in_explorer(path: &str) {
+    if path.trim().is_empty() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(path);
+    if let Err(err) = std::process::Command::new("explorer.exe").arg(path).spawn() {
+        log::warn!("Could not open folder '{path}' in Explorer: {err}");
+    }
 }
 
 struct MiduliveWindowsShell {
@@ -1522,6 +1762,7 @@ impl MiduliveWindowsShell {
         let mic_enabled = force_mic || !cfg.audio.mic_muted;
         let initial_sys_gain = cfg.audio.system_volume.clamp(0.0, 1.5);
         let initial_mic_gain = cfg.audio.mic_volume.clamp(0.0, 1.5);
+        let initial_mic_device = cfg.audio.mic_device.clone();
 
         let (engine, state) = match EngineRuntime::start(
             output_dir.clone(),
@@ -1530,6 +1771,7 @@ impl MiduliveWindowsShell {
             initial_sys_gain,
             initial_mic_gain,
             cfg.audio.voice_processing,
+            initial_mic_device,
         ) {
             Ok((rt, st)) => (Some(rt), st),
             Err(err) => {
@@ -1632,18 +1874,7 @@ impl MiduliveWindowsShell {
             .min(0.1);
         self.last_meter_tick = now;
 
-        let raw_peaks = if self.state.phase == RecordingPhase::Recording {
-            [
-                if self.state.mic_enabled { self.state.peaks.mic[0] } else { 0.0 },
-                if self.state.mic_enabled { self.state.peaks.mic[1] } else { 0.0 },
-                if self.state.system_audio_enabled { self.state.peaks.system[0] } else { 0.0 },
-                if self.state.system_audio_enabled { self.state.peaks.system[1] } else { 0.0 },
-                self.state.peaks.master[0],
-                self.state.peaks.master[1],
-            ]
-        } else {
-            [0.0; 6]
-        };
+        let raw_peaks = compute_meter_peaks(&self.state);
 
         for i in 0..6 {
             let prev = self.meter_db[i];
@@ -1703,6 +1934,7 @@ impl MiduliveWindowsShell {
         let next = !self.state.system_audio_enabled;
         self.state.set_system_audio_enabled(next);
         self.send_cmd(EngineCommand::SetSystemAudioEnabled(next));
+        persist_shell_config(&self.state);
         cx.notify();
     }
 
@@ -1710,18 +1942,21 @@ impl MiduliveWindowsShell {
         let next = !self.state.mic_enabled;
         self.state.set_mic_enabled(next);
         self.send_cmd(EngineCommand::SetMicEnabled(next));
+        persist_shell_config(&self.state);
         cx.notify();
     }
 
     fn set_system_gain(&mut self, gain: f32, cx: &mut Context<Self>) {
         self.state.set_system_gain(gain);
         self.send_cmd(EngineCommand::SetSystemGain(self.state.system_gain));
+        persist_shell_config(&self.state);
         cx.notify();
     }
 
     fn set_mic_gain(&mut self, gain: f32, cx: &mut Context<Self>) {
         self.state.set_mic_gain(gain);
         self.send_cmd(EngineCommand::SetMicGain(self.state.mic_gain));
+        persist_shell_config(&self.state);
         cx.notify();
     }
 
@@ -1729,7 +1964,58 @@ impl MiduliveWindowsShell {
         let next = !self.state.voice_processing;
         self.state.voice_processing = next;
         self.send_cmd(EngineCommand::SetVoiceProcessing(next));
+        persist_shell_config(&self.state);
         cx.notify();
+    }
+
+    fn select_system_device(&mut self, device_id: Option<String>, cx: &mut Context<Self>) {
+        if self.state.selected_system_device_id != device_id {
+            self.state.selected_system_device_id = device_id.clone();
+            self.send_cmd(EngineCommand::SelectSystemDevice(device_id));
+            cx.notify();
+        }
+    }
+
+    fn select_mic_device(&mut self, device_id: Option<String>, cx: &mut Context<Self>) {
+        if self.state.selected_mic_device_id != device_id {
+            self.state.selected_mic_device_id = device_id.clone();
+            self.send_cmd(EngineCommand::SelectMicDevice(device_id));
+            persist_shell_config(&self.state);
+            cx.notify();
+        }
+    }
+
+    fn refresh_audio_devices(&mut self, cx: &mut Context<Self>) {
+        self.send_cmd(EngineCommand::RefreshAudioDevices);
+        cx.notify();
+    }
+
+    fn browse_output_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.state.can_change_capture_settings() {
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(tr("Seleccionar carpeta de grabaciones", "Select recording folder").into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let dir = path.to_string_lossy().to_string();
+                let _ = this.update(cx, |shell, cx| {
+                    let free = free_space_bytes(Path::new(&dir));
+                    if shell.state.set_output_dir(dir.clone(), free) {
+                        shell.send_cmd(EngineCommand::SetOutputDir(dir));
+                        persist_shell_config(&shell.state);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     fn set_canvas_mode(&mut self, mode: CanvasPreviewMode, cx: &mut Context<Self>) {
@@ -1741,6 +2027,9 @@ impl MiduliveWindowsShell {
 
     fn toggle_settings(&mut self, cx: &mut Context<Self>) {
         self.show_settings = !self.show_settings;
+        if self.show_settings {
+            self.send_cmd(EngineCommand::RefreshAudioDevices);
+        }
         cx.notify();
     }
 
@@ -2057,107 +2346,444 @@ impl Render for MiduliveWindowsShell {
                 )
         };
 
-        let settings_overlay = self.show_settings.then(|| {
-            v_flex()
+        let settings_modal = self.show_settings.then(|| {
+            let quality_option = |preset: QualityPreset, id: &'static str| {
+                let selected = self.state.quality == preset;
+                h_flex()
+                    .id(id)
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .justify_between()
+                    .items_center()
+                    .rounded(theme.radius)
+                    .border_1()
+                    .border_color(if selected { palette::accent() } else { theme.border })
+                    .bg(if selected { palette::row_selected() } else { theme.muted })
+                    .when(!locked && !selected, |el| {
+                        el.cursor_pointer().hover(|s| s.bg(palette::row_hover()))
+                    })
+                    .when(locked, |el| el.opacity(0.6))
+                    .child(
+                        v_flex()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child(preset.short_name()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .font_features(tabular_figures())
+                                    .child(preset.label()),
+                            ),
+                    )
+                    .when(selected, |el| {
+                        el.child(Icon::new(IconName::Check).small().text_color(palette::accent()))
+                    })
+                    .when(!locked, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| this.select_quality(preset, cx)))
+                    })
+            };
+
+            let sys_device_rows = std::iter::once((
+                "sys-dev-default".to_string(),
+                None,
+                tr("Predeterminado del sistema", "System default").to_string(),
+                self.state.selected_system_device_id.is_none(),
+            ))
+            .chain(self.state.system_devices.iter().enumerate().map(|(i, dev)| {
+                let label = if dev.is_default {
+                    format!("{} ({})", dev.name, tr("predeterminado", "default"))
+                } else {
+                    dev.name.clone()
+                };
+                let selected = self.state.selected_system_device_id.as_deref() == Some(dev.id.as_str());
+                (format!("sys-dev-{i}"), Some(dev.id.clone()), label, selected)
+            }))
+            .map(|(id, dev_id, label, selected)| {
+                h_flex()
+                    .id(SharedString::from(id))
+                    .w_full()
+                    .px_2p5()
+                    .py_1p5()
+                    .gap_2()
+                    .justify_between()
+                    .items_center()
+                    .rounded(theme.radius)
+                    .border_1()
+                    .border_color(if selected { palette::accent() } else { theme.border })
+                    .bg(if selected { palette::row_selected() } else { theme.muted })
+                    .cursor_pointer()
+                    .when(!selected, |el| el.hover(|s| s.bg(palette::row_hover())))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(if selected { theme.foreground } else { theme.muted_foreground })
+                            .child(label),
+                    )
+                    .when(selected, |el| {
+                        el.child(Icon::new(IconName::Check).xsmall().text_color(palette::accent()))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_system_device(dev_id.clone(), cx);
+                    }))
+            });
+
+            let mic_device_rows = std::iter::once((
+                "mic-dev-default".to_string(),
+                None,
+                tr("Predeterminado del sistema", "System default").to_string(),
+                self.state.selected_mic_device_id.is_none(),
+            ))
+            .chain(self.state.mic_devices.iter().enumerate().map(|(i, dev)| {
+                let label = if dev.is_default {
+                    format!("{} ({})", dev.name, tr("predeterminado", "default"))
+                } else {
+                    dev.name.clone()
+                };
+                let selected = self.state.selected_mic_device_id.as_deref() == Some(dev.id.as_str());
+                (format!("mic-dev-{i}"), Some(dev.id.clone()), label, selected)
+            }))
+            .map(|(id, dev_id, label, selected)| {
+                h_flex()
+                    .id(SharedString::from(id))
+                    .w_full()
+                    .px_2p5()
+                    .py_1p5()
+                    .gap_2()
+                    .justify_between()
+                    .items_center()
+                    .rounded(theme.radius)
+                    .border_1()
+                    .border_color(if selected { palette::accent() } else { theme.border })
+                    .bg(if selected { palette::row_selected() } else { theme.muted })
+                    .cursor_pointer()
+                    .when(!selected, |el| el.hover(|s| s.bg(palette::row_hover())))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(if selected { theme.foreground } else { theme.muted_foreground })
+                            .child(label),
+                    )
+                    .when(selected, |el| {
+                        el.child(Icon::new(IconName::Check).xsmall().text_color(palette::accent()))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_mic_device(dev_id.clone(), cx);
+                    }))
+            });
+
+            let output_dir_for_open = self.state.output_dir.clone();
+
+            div()
+                .id("settings-backdrop")
                 .absolute()
-                .top(px(14.))
-                .right(px(14.))
-                .w(px(320.))
-                .p_3()
-                .gap_2p5()
-                .rounded(theme.radius_lg)
-                .bg(theme.popover)
-                .border_1()
-                .border_color(theme.border)
-                .shadow_lg()
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .items_center()
-                                .child(Icon::new(IconName::Settings).small().text_color(palette::accent()))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_semibold()
-                                        .text_color(theme.foreground)
-                                        .child(tr("Ajustes rápidos", "Quick settings")),
-                                ),
-                        )
-                        .child(
-                            Button::new("close-settings")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Close)
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx))),
-                        ),
-                )
-                .child(div().h(px(1.)).bg(theme.border))
+                .inset_0()
+                .bg(rgba(0x050609B8))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_6()
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx)))
                 .child(
                     v_flex()
-                        .gap_1()
+                        .id("settings-modal-card")
+                        .w(px(540.))
+                        .max_h(px(640.))
+                        .rounded(theme.radius_lg)
+                        .bg(theme.popover)
+                        .border_1()
+                        .border_color(theme.border)
+                        .shadow_lg()
+                        .on_click(|_, _, cx| cx.stop_propagation())
                         .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(tr("Carpeta de grabaciones", "Recording folder")),
-                        )
-                        .child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .rounded(theme.radius)
-                                .bg(theme.muted)
-                                .border_1()
+                            h_flex()
+                                .flex_none()
+                                .px_4()
+                                .py_3()
+                                .justify_between()
+                                .items_center()
+                                .border_b_1()
                                 .border_color(theme.border)
-                                .text_xs()
-                                .text_color(theme.foreground)
-                                .truncate()
-                                .child(self.state.output_dir.clone()),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .child(
-                            v_flex()
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.foreground)
-                                        .child(tr("Procesado de voz (mic)", "Voice processing (mic)")),
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(Icon::new(IconName::Settings).small().text_color(palette::accent()))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_semibold()
+                                                .text_color(theme.foreground)
+                                                .child(tr("Ajustes de Midulive", "Midulive settings")),
+                                        ),
                                 )
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(tr("Filtro paso alto + compresor", "High-pass + compressor")),
+                                    Button::new("close-settings")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Close)
+                                        .tooltip(tr("Cerrar ajustes", "Close settings"))
+                                        .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx))),
                                 ),
                         )
                         .child(
-                            Button::new("toggle-voice-proc")
-                                .xsmall()
-                                .map(|b| if self.state.voice_processing { b.primary() } else { b.outline() })
-                                .label(if self.state.voice_processing {
-                                    tr("Activo", "On")
-                                } else {
-                                    tr("Desactivado", "Off")
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_voice_processing(cx))),
+                            v_flex()
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scrollbar()
+                                .p_4()
+                                .gap_4()
+                                // 1. Preset de calidad
+                                .child(
+                                    v_flex()
+                                        .gap_2()
+                                        .child(
+                                            h_flex()
+                                                .justify_between()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(tr("CALIDAD DE VÍDEO", "VIDEO QUALITY")),
+                                                )
+                                                .when(locked, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(palette::warn())
+                                                            .child(tr(
+                                                                "Bloqueado al grabar",
+                                                                "Locked while recording",
+                                                            )),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .child(div().flex_1().child(quality_option(
+                                                    QualityPreset::P1080_60,
+                                                    "settings-q-1080-60",
+                                                )))
+                                                .child(div().flex_1().child(quality_option(
+                                                    QualityPreset::P1080_30,
+                                                    "settings-q-1080-30",
+                                                ))),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .child(div().flex_1().child(quality_option(
+                                                    QualityPreset::P720_60,
+                                                    "settings-q-720-60",
+                                                )))
+                                                .child(div().flex_1().child(quality_option(
+                                                    QualityPreset::P720_30,
+                                                    "settings-q-720-30",
+                                                ))),
+                                        ),
+                                )
+                                .child(div().h(px(1.)).bg(theme.border))
+                                // 2. Carpeta de salida
+                                .child(
+                                    v_flex()
+                                        .gap_2()
+                                        .child(
+                                            h_flex()
+                                                .justify_between()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(tr("CARPETA DE SALIDA", "OUTPUT FOLDER")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .font_features(tabular_figures())
+                                                        .child(format!(
+                                                            "{}: {}",
+                                                            tr("Libre", "Free"),
+                                                            format_free_gb(self.state.free_space_bytes)
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .px_2p5()
+                                                        .py_1p5()
+                                                        .rounded(theme.radius)
+                                                        .bg(theme.muted)
+                                                        .border_1()
+                                                        .border_color(theme.border)
+                                                        .text_xs()
+                                                        .text_color(theme.foreground)
+                                                        .truncate()
+                                                        .child(self.state.output_dir.clone()),
+                                                )
+                                                .child(
+                                                    Button::new("settings-browse-dir")
+                                                        .outline()
+                                                        .xsmall()
+                                                        .disabled(locked)
+                                                        .label(tr("Cambiar...", "Browse..."))
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            this.browse_output_dir(window, cx);
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("settings-open-dir")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label(tr("Abrir", "Open"))
+                                                        .on_click(move |_, _, _| {
+                                                            open_folder_in_explorer(&output_dir_for_open);
+                                                        }),
+                                                ),
+                                        ),
+                                )
+                                .child(div().h(px(1.)).bg(theme.border))
+                                // 3. Dispositivos de audio (WASAPI)
+                                .child(
+                                    v_flex()
+                                        .gap_2()
+                                        .child(
+                                            h_flex()
+                                                .justify_between()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(tr(
+                                                            "DISPOSITIVOS DE AUDIO (WASAPI)",
+                                                            "AUDIO DEVICES (WASAPI)",
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("settings-refresh-audio")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(AppIcon::RotateCcw.icon())
+                                                        .label(tr("Actualizar", "Refresh"))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.refresh_audio_devices(cx);
+                                                        })),
+                                                ),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.foreground)
+                                                        .child(tr("Audio del sistema (loopback)", "System audio (loopback)")),
+                                                )
+                                                .children(sys_device_rows),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .gap_1()
+                                                .pt_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.foreground)
+                                                        .child(tr("Micrófono", "Microphone")),
+                                                )
+                                                .children(mic_device_rows),
+                                        ),
+                                )
+                                .child(div().h(px(1.)).bg(theme.border))
+                                // 4. Filtro de voz (VoiceChain)
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_3()
+                                        .child(
+                                            v_flex()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .text_color(theme.foreground)
+                                                        .child(tr(
+                                                            "Filtro de voz (VoiceChain)",
+                                                            "Voice filter (VoiceChain)",
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(tr(
+                                                            "Filtro paso alto + compresor + puerta de ruido en el micrófono",
+                                                            "High-pass filter + compressor + noise gate on microphone",
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new("toggle-voice-proc")
+                                                .small()
+                                                .map(|b| {
+                                                    if self.state.voice_processing {
+                                                        b.primary()
+                                                    } else {
+                                                        b.outline()
+                                                    }
+                                                })
+                                                .label(if self.state.voice_processing {
+                                                    tr("Activo", "On")
+                                                } else {
+                                                    tr("Desactivado", "Off")
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_voice_processing(cx);
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .px_4()
+                                .py_2p5()
+                                .justify_end()
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .child(
+                                    Button::new("settings-done")
+                                        .primary()
+                                        .small()
+                                        .label(tr("Listo", "Done"))
+                                        .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx))),
+                                ),
                         ),
-                )
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .font_features(tabular_figures())
-                        .child(tr("Espacio libre", "Free space"))
-                        .child(format_free_gb(self.state.free_space_bytes)),
                 )
         });
 
@@ -2173,7 +2799,10 @@ impl Render for MiduliveWindowsShell {
                         .xsmall()
                         .icon(IconName::Plus)
                         .disabled(true)
-                        .tooltip(tr("Escena principal activa", "Primary scene active")),
+                        .tooltip(tr(
+                            "Próximamente: múltiples escenas (Fase 4)",
+                            "Coming soon: multiple scenes (Phase 4)",
+                        )),
                 ),
             v_flex()
                 .size_full()
@@ -2266,6 +2895,9 @@ impl Render for MiduliveWindowsShell {
         let mic_db_text = format_gain_db(self.state.mic_gain);
         let sys_db_text = format_gain_db(self.state.system_gain);
 
+        let mic_device_name = self.state.selected_mic_device_label();
+        let sys_device_name = self.state.selected_system_device_label();
+
         let mixer_body = v_flex()
             .size_full()
             .overflow_y_scrollbar()
@@ -2283,6 +2915,7 @@ impl Render for MiduliveWindowsShell {
                                 h_flex()
                                     .gap_2()
                                     .items_center()
+                                    .min_w_0()
                                     .child(div().text_sm().text_color(theme.foreground).child(tr("Micrófono", "Microphone")))
                                     .when(mic_muted, |el| {
                                         el.child(
@@ -2308,6 +2941,17 @@ impl Render for MiduliveWindowsShell {
                                     .font_features(tabular_figures())
                                     .child(mic_db_text),
                             ),
+                    )
+                    .child(
+                        div()
+                            .id("mixer-mic-device")
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .truncate()
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(theme.foreground))
+                            .child(mic_device_name)
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx))),
                     )
                     .child(stereo_vu_meter([self.meter_db[0], self.meter_db[1]], !mic_muted, &theme))
                     .child(
@@ -2349,6 +2993,7 @@ impl Render for MiduliveWindowsShell {
                                 h_flex()
                                     .gap_2()
                                     .items_center()
+                                    .min_w_0()
                                     .child(
                                         div()
                                             .text_sm()
@@ -2371,6 +3016,17 @@ impl Render for MiduliveWindowsShell {
                                     .font_features(tabular_figures())
                                     .child(sys_db_text),
                             ),
+                    )
+                    .child(
+                        div()
+                            .id("mixer-sys-device")
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .truncate()
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(theme.foreground))
+                            .child(sys_device_name)
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx))),
                     )
                     .child(stereo_vu_meter([self.meter_db[2], self.meter_db[3]], !sys_muted, &theme))
                     .child(
@@ -2474,8 +3130,10 @@ impl Render for MiduliveWindowsShell {
                     .child(self.state.quality.summary()),
             )
             .child(div().h(px(1.)).bg(theme.border))
-            .child(
+            .child({
+                let dir_to_open = self.state.output_dir.clone();
                 h_flex()
+                    .id("open-record-folder")
                     .gap_2()
                     .items_center()
                     .px_2()
@@ -2484,6 +3142,9 @@ impl Render for MiduliveWindowsShell {
                     .bg(theme.muted)
                     .border_1()
                     .border_color(theme.border)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(palette::row_hover()))
+                    .on_click(move |_, _, _| open_folder_in_explorer(&dir_to_open))
                     .child(AppIcon::Film.icon().small().text_color(palette::accent()))
                     .child(
                         v_flex()
@@ -2503,8 +3164,8 @@ impl Render for MiduliveWindowsShell {
                                     .truncate()
                                     .child(self.state.output_dir.clone()),
                             ),
-                    ),
-            )
+                    )
+            })
             .child(
                 h_flex()
                     .gap_2()
@@ -2530,10 +3191,10 @@ impl Render for MiduliveWindowsShell {
             .outline()
             .disabled(true)
             .icon(AppIcon::Radio.icon())
-            .label(tr("Iniciar transmisión", "Start streaming"))
+            .label(tr("Transmisión (próximamente)", "Streaming (coming soon)"))
             .tooltip(tr(
-                "Multistream RTMP disponible en el Hito 5.1",
-                "RTMP multistream coming in Milestone 5.1",
+                "Próximamente: multistream RTMP en Fase 4 (Hito 5.1)",
+                "Coming soon: RTMP multistream in Phase 4 (Milestone 5.1)",
             ));
 
         let record_btn = if is_recording {
@@ -2672,6 +3333,7 @@ impl Render for MiduliveWindowsShell {
 
         // --- Composición raíz ---
         v_flex()
+            .relative()
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
@@ -2696,8 +3358,7 @@ impl Render for MiduliveWindowsShell {
                             .border_color(if is_recording { palette::live() } else { theme.border })
                             .overflow_hidden()
                             .child(preview_content),
-                    )
-                    .children(settings_overlay),
+                    ),
             )
             .child(
                 h_flex()
@@ -2743,6 +3404,7 @@ impl Render for MiduliveWindowsShell {
                     .child(div().w(px(232.)).h_full().child(controls_panel)),
             )
             .child(status_bar)
+            .children(settings_modal)
     }
 }
 
@@ -2819,8 +3481,9 @@ pub fn run_with_options(force_mic: bool) {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppAssets, AppIcon, AssetSource, DisplayInfo, FLOOR_DB, GpuiRecorderState,
-        MIN_START_FREE_BYTES, PathBuf, QualityPreset, RecordingPhase, follow_db,
+        AppAssets, AppIcon, AssetSource, AudioDeviceInfo, AudioFlow, DisplayInfo, FLOOR_DB,
+        GpuiRecorderState, MIN_START_FREE_BYTES, MixerPeaks, PREVIEW_HEIGHT, PREVIEW_WIDTH,
+        PathBuf, QualityPreset, RecordingPhase, compute_meter_peaks, follow_db,
         format_duration_hms, format_gain_db, format_megabytes, hold_db, meter_fraction,
         meter_segments, palette, peak_ratio, to_db,
     };
@@ -3094,5 +3757,71 @@ mod tests {
         assert!(decayed < held && decayed > -4.0);
         let shown = follow_db(FLOOR_DB, held, dt);
         assert!(shown > FLOOR_DB && shown < held);
+    }
+
+    #[test]
+    fn live_idle_meter_peaks_and_audio_device_selection_work() {
+        assert_eq!((PREVIEW_WIDTH, PREVIEW_HEIGHT), (1280, 720));
+
+        let mut st = GpuiRecorderState::new(
+            "Test GPU".to_string(),
+            sample_displays(),
+            "C:\\Videos".to_string(),
+            Some(MIN_START_FREE_BYTES * 2),
+            true,
+            true,
+        );
+        st.system_devices = vec![
+            AudioDeviceInfo {
+                id: "out-1".to_string(),
+                name: "Speakers".to_string(),
+                flow: AudioFlow::Output,
+                is_default: true,
+            },
+            AudioDeviceInfo {
+                id: "out-2".to_string(),
+                name: "Headphones".to_string(),
+                flow: AudioFlow::Output,
+                is_default: false,
+            },
+        ];
+        st.mic_devices = vec![AudioDeviceInfo {
+            id: "in-1".to_string(),
+            name: "USB Mic".to_string(),
+            flow: AudioFlow::Input,
+            is_default: true,
+        }];
+
+        // En reposo (Idle), los picos deben reflejar el audio en vivo y escalarse por ganancia.
+        assert_eq!(st.phase, RecordingPhase::Idle);
+        st.peaks = MixerPeaks {
+            mic: [0.4, 0.2],
+            system: [0.5, 0.3],
+            master: [0.6, 0.4],
+        };
+        st.set_mic_gain(0.5);
+        st.set_system_gain(1.2);
+        let peaks = compute_meter_peaks(&st);
+        assert!((peaks[0] - 0.2).abs() < 1e-6);
+        assert!((peaks[1] - 0.1).abs() < 1e-6);
+        assert!((peaks[2] - 0.6).abs() < 1e-6);
+        assert!((peaks[3] - 0.36).abs() < 1e-6);
+        assert!((peaks[4] - 0.6).abs() < 1e-6);
+
+        // Silenciar debe poner a 0 el canal correspondiente incluso en Idle.
+        st.set_mic_enabled(false);
+        st.set_system_audio_enabled(false);
+        let muted_peaks = compute_meter_peaks(&st);
+        assert_eq!(&muted_peaks[0..4], &[0.0, 0.0, 0.0, 0.0]);
+
+        // Selección de dispositivos y carpeta de salida.
+        assert!(st.selected_system_device_label().contains("Speakers"));
+        st.selected_system_device_id = Some("out-2".to_string());
+        assert_eq!(st.selected_system_device_label(), "Headphones");
+        assert!(st.selected_mic_device_label().contains("USB Mic"));
+
+        assert!(st.set_output_dir("D:\\Recordings".to_string(), Some(MIN_START_FREE_BYTES * 3)));
+        assert_eq!(st.output_dir, "D:\\Recordings");
+        assert!(!st.set_output_dir("   ".to_string(), None));
     }
 }
