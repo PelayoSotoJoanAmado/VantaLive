@@ -1,4 +1,5 @@
 //! Tokens OAuth de una cuenta (Twitch o YouTube), compartidos entre los hilos
+#![cfg_attr(target_os = "windows", allow(dead_code))]
 //! de la API y del chat, con renovación de uno en uno.
 
 use anyhow::Result;

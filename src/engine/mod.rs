@@ -1,3 +1,5 @@
+#![cfg_attr(target_os = "windows", allow(dead_code, unused_imports))]
+
 #[cfg(target_os = "macos")]
 pub mod audio;
 #[cfg(target_os = "macos")]

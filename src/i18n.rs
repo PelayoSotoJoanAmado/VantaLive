@@ -1,4 +1,5 @@
 //! Idioma de la interfaz: español o inglés.
+#![cfg_attr(target_os = "windows", allow(dead_code))]
 //!
 //! Cada texto visible lleva sus dos versiones junto al código que lo usa:
 //! `tr("Escenas", "Scenes")` para textos fijos y

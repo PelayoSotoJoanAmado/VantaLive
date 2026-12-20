@@ -32,8 +32,9 @@ use ::platform::windows::aac::{AUDIO_SAMPLE_RATE, WindowsAacEncoder};
 use ::platform::windows::audio_capture::WasapiCapture;
 use ::platform::windows::capture::{
     CaptureRect, CaptureScaleMode, CaptureTransform, DesktopCapture, DisplayRotation,
-    compute_dst_rect,
 };
+#[cfg(test)]
+use ::platform::windows::capture::compute_dst_rect;
 use ::platform::windows::compositor::{
     ImageLayerData, LayerKind, LayerSpec, compute_layer_rect,
 };
@@ -629,21 +630,25 @@ impl GpuiRecorderState {
         };
     }
 
+    #[cfg(test)]
     pub fn set_capture_scale_mode(&mut self, mode: CaptureScaleMode) {
         self.capture_transform.mode = mode;
     }
 
+    #[cfg(test)]
     pub fn set_capture_scale(&mut self, scale: f32) {
         self.capture_transform.scale_x = scale;
         self.capture_transform.scale_y = scale;
         self.capture_transform = self.capture_transform.sanitized();
     }
 
+    #[cfg(test)]
     pub fn set_capture_offset_x(&mut self, offset_x: f32) {
         self.capture_transform.offset_x = offset_x;
         self.capture_transform = self.capture_transform.sanitized();
     }
 
+    #[cfg(test)]
     pub fn set_capture_offset_y(&mut self, offset_y: f32) {
         self.capture_transform.offset_y = offset_y;
         self.capture_transform = self.capture_transform.sanitized();
@@ -2481,6 +2486,7 @@ fn opposite_handle_anchor(handle: ResizeHandle, rect: CaptureRect) -> (f32, f32)
 }
 
 /// Desplaza la fuente sobre el lienzo con imán suave al centro (estilo OBS / Midulive).
+#[cfg(test)]
 fn compute_drag_move(
     start: CaptureTransform,
     delta: (f32, f32),
@@ -2511,6 +2517,7 @@ fn compute_drag_move(
 /// - Esquinas sin `Shift`: mantienen la proporción (`scale_x == scale_y`) con la esquina opuesta anclada.
 /// - Esquinas con `Shift` (`free_aspect = true`): escalan ancho y alto independientemente.
 /// - Laterales (`Top`/`Bottom`/`Left`/`Right`): estiran libremente ese eje manteniendo anclado el borde opuesto.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn compute_drag_resize(
     handle: ResizeHandle,
@@ -3486,35 +3493,11 @@ impl Render for MiduliveWindowsShell {
                            icon: AppIcon,
                            label: &'static str,
                            canvas: CanvasId| {
-            h_flex()
-                .id(id)
-                .h(px(22.))
-                .px_2p5()
-                .gap_1p5()
-                .rounded(px(5.))
-                .text_xs()
-                .font_medium()
-                .cursor_pointer()
-                .map(|el| {
-                    if active {
-                        el.bg(palette::row_selected())
-                            .border_1()
-                            .border_color(palette::accent().opacity(0.65))
-                            .text_color(theme.foreground)
-                            .shadow(vec![BoxShadow {
-                                color: hsla(0., 0., 0., 0.35),
-                                offset: point(px(0.), px(1.)),
-                                blur_radius: px(2.),
-                                spread_radius: px(0.),
-                                inset: false,
-                            }])
-                    } else {
-                        el.text_color(theme.muted_foreground)
-                            .hover(|s| s.bg(theme.secondary_hover).text_color(theme.foreground))
-                    }
-                })
-                .child(icon.icon().small())
-                .child(label)
+            Button::new(id)
+                .xsmall()
+                .map(|b| if active { b.primary() } else { b.ghost() })
+                .icon(icon.icon())
+                .label(label)
                 .on_click(cx.listener(move |this, _, _, cx| match canvas {
                     CanvasId::Horizontal => this.toggle_horizontal_canvas(cx),
                     CanvasId::Vertical => this.toggle_vertical_canvas(cx),
@@ -3579,6 +3562,9 @@ impl Render for MiduliveWindowsShell {
                                     .bg(theme.muted)
                                     .border_1()
                                     .border_color(theme.border)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
                                     .child(canvas_pill(
                                         self.show_horizontal,
                                         "canvas-horizontal",

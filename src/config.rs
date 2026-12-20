@@ -1,4 +1,5 @@
 //! Configuración persistente: escenas, fuentes, destinos y ajustes de salida.
+#![cfg_attr(target_os = "windows", allow(dead_code))]
 
 use crate::i18n::tr;
 use serde::{Deserialize, Serialize};
