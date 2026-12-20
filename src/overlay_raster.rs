@@ -1051,13 +1051,13 @@ pub fn rasterize_title(cfg: &TitleConfig) -> RasterBuffer {
             4.5,
             [255, 255, 255, 255],
         );
-        draw_text(
+        draw_text_weighted(
             &mut pixmap,
             "LIVE",
             badge_x + 28.0,
             badge_y + 19.0,
             14.0,
-            true,
+            OverlayFontWeight::SemiBold,
             [255, 255, 255, 255],
             Some(badge_w - 34.0),
         );
@@ -1065,24 +1065,24 @@ pub fn rasterize_title(cfg: &TitleConfig) -> RasterBuffer {
     }
 
     // Título principal y subtítulo
-    draw_text(
+    draw_text_weighted(
         &mut pixmap,
         &cfg.heading,
         36.0,
         46.0,
         26.0,
-        true,
+        OverlayFontWeight::Bold,
         [248, 250, 252, 255],
         Some(heading_max_w.max(120.0)),
     );
-    draw_text(
+    draw_text_weighted(
         &mut pixmap,
         &cfg.subtitle,
         36.0,
         78.0,
         16.5,
-        false,
-        [168, 177, 198, 255],
+        OverlayFontWeight::Regular,
+        [176, 185, 206, 255],
         Some(card_w - 56.0),
     );
 
@@ -1129,13 +1129,13 @@ pub fn rasterize_checklist(cfg: &ChecklistConfig) -> RasterBuffer {
     // Encabezado
     fill_circle(&mut pixmap, 26.0, 29.0, 4.5, [139, 92, 246, 255]);
     let heading_upper = cfg.heading.to_uppercase();
-    draw_text(
+    draw_text_weighted(
         &mut pixmap,
         &heading_upper,
         39.0,
         34.0,
         14.0,
-        true,
+        OverlayFontWeight::SemiBold,
         [196, 181, 253, 255],
         Some(card_w - 54.0),
     );
@@ -1267,13 +1267,13 @@ pub fn rasterize_chat(cfg: &ChatConfig) -> RasterBuffer {
     // Encabezado
     fill_circle(&mut pixmap, 26.0, 29.0, 4.5, [52, 211, 153, 255]);
     let heading_upper = cfg.heading.to_uppercase();
-    draw_text(
+    draw_text_weighted(
         &mut pixmap,
         &heading_upper,
         39.0,
         34.0,
         14.0,
-        true,
+        OverlayFontWeight::SemiBold,
         [226, 232, 240, 235],
         Some(card_w - 54.0),
     );
@@ -1291,13 +1291,13 @@ pub fn rasterize_chat(cfg: &ChatConfig) -> RasterBuffer {
             break;
         }
         let author_prefix = format!("{}: ", msg.author);
-        let author_w = draw_text(
+        let author_w = draw_text_weighted(
             &mut pixmap,
             &author_prefix,
             left_x,
             cursor_y,
             font_size,
-            true,
+            OverlayFontWeight::SemiBold,
             msg.color,
             Some(content_w * 0.55),
         );
@@ -1483,8 +1483,16 @@ fn fill_circle(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, rgba: [u8; 4]) {
 // 4. Motor tipográfico TrueType (ttf-parser + tiny-skia) con fallback 5×7
 // ─────────────────────────────────────────────────────────────────────────────
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverlayFontWeight {
+    Regular,
+    SemiBold,
+    Bold,
+}
+
 struct SystemFonts {
     regular: Option<Vec<u8>>,
+    semibold: Option<Vec<u8>>,
     bold: Option<Vec<u8>>,
 }
 
@@ -1492,37 +1500,85 @@ static SYSTEM_FONTS: OnceLock<SystemFonts> = OnceLock::new();
 
 fn system_fonts() -> &'static SystemFonts {
     SYSTEM_FONTS.get_or_init(|| {
-        let read_first = |candidates: &[&str]| -> Option<Vec<u8>> {
-            for path in candidates {
-                if let Ok(bytes) = std::fs::read(path) {
-                    if Face::parse(&bytes, 0).is_ok() {
+        let mut search_dirs: Vec<PathBuf> = Vec::new();
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            search_dirs.push(PathBuf::from(local_app).join(r"Microsoft\Windows\Fonts"));
+        }
+        search_dirs.push(PathBuf::from(r"C:\Windows\Fonts"));
+
+        let read_first = |filenames: &[&str]| -> Option<Vec<u8>> {
+            for file in filenames {
+                for dir in &search_dirs {
+                    let path = dir.join(file);
+                    if let Ok(bytes) = std::fs::read(&path)
+                        && Face::parse(&bytes, 0).is_ok()
+                    {
                         return Some(bytes);
                     }
                 }
             }
             None
         };
+
         let regular = read_first(&[
-            r"C:\Windows\Fonts\segoeui.ttf",
-            r"C:\Windows\Fonts\arial.ttf",
-            r"C:\Windows\Fonts\calibri.ttf",
+            "Inter-Regular.ttf",
+            "InterVariable.ttf",
+            "Geist-Regular.ttf",
+            "SegUIVar.ttf",
+            "segoeui.ttf",
+            "arial.ttf",
+            "calibri.ttf",
+        ]);
+        let semibold = read_first(&[
+            "Inter-SemiBold.ttf",
+            "Geist-SemiBold.ttf",
+            "seguisb.ttf",
+            "segoeuib.ttf",
+            "arialbd.ttf",
         ]);
         let bold = read_first(&[
-            r"C:\Windows\Fonts\segoeuib.ttf",
-            r"C:\Windows\Fonts\arialbd.ttf",
-            r"C:\Windows\Fonts\calibrib.ttf",
+            "Inter-Bold.ttf",
+            "Geist-Bold.ttf",
+            "segoeuib.ttf",
+            "seguisb.ttf",
+            "arialbd.ttf",
+            "calibrib.ttf",
         ]);
-        SystemFonts { regular, bold }
+        SystemFonts {
+            regular,
+            semibold,
+            bold,
+        }
     })
 }
 
-fn font_bytes(bold: bool) -> Option<&'static [u8]> {
+fn font_bytes_weighted(weight: OverlayFontWeight) -> Option<&'static [u8]> {
     let fonts = system_fonts();
-    if bold {
-        fonts.bold.as_deref().or(fonts.regular.as_deref())
-    } else {
-        fonts.regular.as_deref().or(fonts.bold.as_deref())
+    match weight {
+        OverlayFontWeight::Regular => fonts
+            .regular
+            .as_deref()
+            .or(fonts.semibold.as_deref())
+            .or(fonts.bold.as_deref()),
+        OverlayFontWeight::SemiBold => fonts
+            .semibold
+            .as_deref()
+            .or(fonts.bold.as_deref())
+            .or(fonts.regular.as_deref()),
+        OverlayFontWeight::Bold => fonts
+            .bold
+            .as_deref()
+            .or(fonts.semibold.as_deref())
+            .or(fonts.regular.as_deref()),
     }
+}
+
+fn font_bytes(bold: bool) -> Option<&'static [u8]> {
+    font_bytes_weighted(if bold {
+        OverlayFontWeight::Bold
+    } else {
+        OverlayFontWeight::Regular
+    })
 }
 
 struct GlyphPathBuilder {
@@ -1601,11 +1657,38 @@ fn draw_text(
     rgba: [u8; 4],
     max_width: Option<f32>,
 ) -> f32 {
+    draw_text_weighted(
+        pixmap,
+        text,
+        x,
+        baseline_y,
+        font_size,
+        if bold {
+            OverlayFontWeight::Bold
+        } else {
+            OverlayFontWeight::Regular
+        },
+        rgba,
+        max_width,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_weighted(
+    pixmap: &mut Pixmap,
+    text: &str,
+    x: f32,
+    baseline_y: f32,
+    font_size: f32,
+    weight: OverlayFontWeight,
+    rgba: [u8; 4],
+    max_width: Option<f32>,
+) -> f32 {
     if text.is_empty() {
         return 0.0;
     }
 
-    if let Some(bytes) = font_bytes(bold) {
+    if let Some(bytes) = font_bytes_weighted(weight) {
         if let Ok(face) = Face::parse(bytes, 0) {
             return draw_text_ttf(
                 pixmap, &face, text, x, baseline_y, font_size, rgba, max_width,
