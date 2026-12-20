@@ -3870,7 +3870,7 @@ fn stereo_vu_meter(db_lr: [f32; 2], active: bool, theme: &Theme) -> Div {
     v_flex().gap(px(3.)).child(bar(db_lr[0])).child(bar(db_lr[1]))
 }
 
-/// Contenedor de columna del dock con cabecera tipográfica fina en mayúsculas.
+/// Contenedor de columna del dock con cabecera tipográfica fina en mayúsculas (1:1 con `src/ui/main_view.rs`).
 fn dock_panel(
     title: &'static str,
     title_en: &'static str,
@@ -3885,9 +3885,9 @@ fn dock_panel(
         .child(
             h_flex()
                 .flex_none()
-                .h(px(30.))
+                .h(px(28.))
                 .pl_3()
-                .pr_2()
+                .pr_1()
                 .justify_between()
                 .items_center()
                 .child(
@@ -5445,9 +5445,9 @@ impl Render for MiduliveWindowsShell {
                     Button::new("source-sel-edit")
                         .ghost()
                         .xsmall()
-                        .icon(AppIcon::Pencil.icon())
+                        .icon(IconName::Settings2)
                         .disabled(!has_sel)
-                        .tooltip(tr("Editar fuente", "Edit source"))
+                        .tooltip(tr("Propiedades", "Properties"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             if let Some(id) = this.scenes.selected_source_id {
                                 this.open_source_editor(id, window, cx);
@@ -5745,14 +5745,29 @@ impl Render for MiduliveWindowsShell {
         let dest_panel = dock_panel(
             "Destinos",
             "Destinations",
-            Button::new("dest-config")
-                .ghost()
-                .xsmall()
-                .icon(IconName::Settings2)
-                .tooltip(tr("Ajustes de salida", "Output settings"))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.open_settings_tab(SettingsTab::Recording, cx);
-                })),
+            h_flex()
+                .gap_0p5()
+                .child(
+                    Button::new("dest-pages")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::default().path("icons/globe.svg"))
+                        .disabled(true)
+                        .tooltip(tr(
+                            "Páginas de destinos (próximamente en Fase 4)",
+                            "Destination pages (coming soon in Phase 4)",
+                        )),
+                )
+                .child(
+                    Button::new("dest-config")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Settings2)
+                        .tooltip(tr("Configurar salida y destinos", "Configure output & destinations"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_settings_tab(SettingsTab::Recording, cx);
+                        })),
+                ),
             v_flex()
                 .size_full()
                 .p_1p5()
@@ -5762,17 +5777,26 @@ impl Render for MiduliveWindowsShell {
             &theme,
         );
 
-        // --- Columna 5: CONTROLES ---
-        let stream_btn = Button::new("toggle-stream")
+        // --- Columna 5: CONTROLES (1:1 con src/ui/main_view.rs) ---
+        let stream_btn = div()
+            .id("toggle-stream")
             .w_full()
-            .outline()
-            .disabled(true)
-            .icon(AppIcon::Radio.icon())
-            .label(tr("Transmisión (próximamente)", "Streaming (coming soon)"))
-            .tooltip(tr(
-                "Próximamente: multistream RTMP en Fase 4 (Hito 5.1)",
-                "Coming soon: RTMP multistream in Phase 4 (Milestone 5.1)",
-            ));
+            .h_9()
+            .px_3()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(palette::accent().opacity(0.55))
+            .bg(palette::accent().opacity(0.16))
+            .opacity(0.65)
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .text_size(px(13.5))
+            .font_medium()
+            .text_color(gpui_kit::white())
+            .child(AppIcon::Radio.icon().small())
+            .child(tr("Iniciar transmisión", "Start streaming"));
 
         let record_btn = if is_recording {
             Button::new("toggle-record")
@@ -5790,7 +5814,7 @@ impl Render for MiduliveWindowsShell {
         } else {
             Button::new("toggle-record")
                 .w_full()
-                .primary()
+                .outline()
                 .icon(AppIcon::Record.icon())
                 .label(tr("Iniciar grabación", "Start recording"))
         }
@@ -5800,8 +5824,8 @@ impl Render for MiduliveWindowsShell {
             .size_full()
             .p_3()
             .gap_2()
-            .child(record_btn)
             .child(stream_btn)
+            .child(record_btn)
             .child(div().flex_1())
             .child(
                 div()
@@ -6594,43 +6618,53 @@ impl Render for MiduliveWindowsShell {
                     .flex_none()
                     .h(px(DOCK_HEIGHT))
                     .w_full()
-                    .bg(palette::panel())
+                    .px(px(4.))
+                    .py_2()
+                    .bg(theme.background)
                     .border_t_1()
                     .border_color(theme.border)
                     .child(
                         div()
-                            .w(px(176.))
+                            .w(px(190.))
                             .h_full()
-                            .border_r_1()
-                            .border_color(theme.border)
+                            .px(px(4.))
                             .child(scenes_panel),
                     )
-                    .child(
-                        div()
-                            .w(px(268.))
-                            .h_full()
-                            .border_r_1()
-                            .border_color(theme.border)
-                            .child(sources_panel),
-                    )
+                    .child(div().flex_none().w(px(1.)).h_full().bg(theme.border.opacity(0.6)))
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(240.))
+                            .min_w(px(200.))
                             .h_full()
-                            .border_r_1()
-                            .border_color(theme.border)
-                            .child(mixer_panel),
+                            .px(px(4.))
+                            .child(sources_panel),
                     )
+                    .child(div().flex_none().w(px(1.)).h_full().bg(theme.border.opacity(0.6)))
                     .child(
                         div()
-                            .w(px(268.))
+                            .flex_1()
+                            .min_w(px(230.))
                             .h_full()
-                            .border_r_1()
-                            .border_color(theme.border)
+                            .px(px(4.))
+                            .child(mixer_panel),
+                    )
+                    .child(div().flex_none().w(px(1.)).h_full().bg(theme.border.opacity(0.6)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(210.))
+                            .h_full()
+                            .px(px(4.))
                             .child(dest_panel),
                     )
-                    .child(div().w(px(252.)).h_full().child(controls_panel)),
+                    .child(div().flex_none().w(px(1.)).h_full().bg(theme.border.opacity(0.6)))
+                    .child(
+                        div()
+                            .w(px(236.))
+                            .h_full()
+                            .px(px(4.))
+                            .child(controls_panel),
+                    ),
             )
             .child(status_bar)
             .children(settings_modal)
