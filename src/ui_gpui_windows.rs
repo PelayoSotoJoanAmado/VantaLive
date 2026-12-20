@@ -2545,6 +2545,7 @@ struct SourceEditorState {
     source_id: u64,
     input_a: Entity<InputState>,
     input_b: Entity<InputState>,
+    pending_window: Option<(u64, String)>,
 }
 
 /// Calcula el tamaño natural (en píxeles) de una fuente para posicionamiento y hit-test.
@@ -3730,6 +3731,13 @@ impl MiduliveWindowsShell {
         Some(((x, y), scale))
     }
 
+    fn has_open_modal(&self) -> bool {
+        self.show_add_source_menu
+            || self.editing_source.is_some()
+            || self.show_settings
+            || self.editing_scene_rename.is_some()
+    }
+
     fn preview_mouse_down(
         &mut self,
         canvas: CanvasId,
@@ -3737,6 +3745,9 @@ impl MiduliveWindowsShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.has_open_modal() {
+            return;
+        }
         let Some((pos, scale)) = self.window_pos_to_canvas(canvas, ev.position) else {
             return;
         };
@@ -4084,6 +4095,7 @@ impl MiduliveWindowsShell {
             source_id: id,
             input_a,
             input_b,
+            pending_window: None,
         });
         cx.notify();
     }
@@ -6127,6 +6139,7 @@ impl Render for MiduliveWindowsShell {
                 .items_center()
                 .justify_center()
                 .p_6()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx)))
                 .child(
                     h_flex()
@@ -6494,98 +6507,44 @@ impl Render for MiduliveWindowsShell {
 
         let add_source_modal = self.show_add_source_menu.then(|| {
             let capture_presets = [
-                (
-                    SourcePreset::Display,
-                    tr("Monitor completo (DXGI GPU)", "Full display (DXGI GPU)"),
-                ),
-                (
-                    SourcePreset::Window,
-                    tr("App o juego específico (WGC)", "Specific app or game (WGC)"),
-                ),
-                (
-                    SourcePreset::Camera,
-                    tr("Webcam (Media Foundation)", "Webcam (Media Foundation)"),
-                ),
+                SourcePreset::Display,
+                SourcePreset::Window,
+                SourcePreset::Camera,
             ];
             let overlay_presets = [
-                (
-                    SourcePreset::Logo,
-                    tr("Imagen PNG / JPG / SVG", "PNG / JPG / SVG image"),
-                ),
-                (
-                    SourcePreset::Title,
-                    tr("Banner inferior con texto", "Lower-third text banner"),
-                ),
-                (
-                    SourcePreset::Checklist,
-                    tr("Lista de objetivos en vivo", "Live stream task list"),
-                ),
-                (
-                    SourcePreset::Chat,
-                    tr("Panel de chat en pantalla", "On-screen chat panel"),
-                ),
-                (
-                    SourcePreset::Background,
-                    tr("Color sólido o gradiente", "Solid color or gradient"),
-                ),
+                SourcePreset::Logo,
+                SourcePreset::Title,
+                SourcePreset::Checklist,
+                SourcePreset::Chat,
+                SourcePreset::Background,
             ];
 
-            let make_card = |preset: SourcePreset, desc: &'static str| {
+            let make_row = |preset: SourcePreset| {
                 h_flex()
                     .id(SharedString::from(format!("add-preset-{preset:?}")))
-                    .w(px(214.))
+                    .w_full()
+                    .h(px(34.))
                     .px_3()
-                    .py_2p5()
                     .gap_2p5()
                     .items_center()
                     .rounded(theme.radius)
-                    .bg(theme.muted)
-                    .border_1()
-                    .border_color(theme.border)
                     .cursor_pointer()
-                    .hover(|s| s.border_color(palette::accent()).bg(palette::row_selected()))
+                    .hover(|s| s.bg(theme.muted))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.add_source(preset, window, cx);
                     }))
                     .child(
-                        div()
-                            .w(px(30.))
-                            .h(px(30.))
-                            .flex_none()
-                            .rounded(theme.radius)
-                            .bg(theme.background)
-                            .border_1()
-                            .border_color(theme.border)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                source_preset_icon(preset)
-                                    .icon()
-                                    .small()
-                                    .text_color(palette::accent()),
-                            ),
+                        source_preset_icon(preset)
+                            .icon()
+                            .small()
+                            .text_color(theme.muted_foreground),
                     )
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(theme.foreground)
-                                    .truncate()
-                                    .child(source_preset_label(preset)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(theme.muted_foreground)
-                                    .truncate()
-                                    .child(desc),
-                            ),
+                        div()
+                            .text_size(px(13.5))
+                            .font_medium()
+                            .text_color(theme.foreground)
+                            .child(source_preset_label(preset)),
                     )
             };
 
@@ -6593,11 +6552,12 @@ impl Render for MiduliveWindowsShell {
                 .id("add-source-backdrop")
                 .absolute()
                 .inset_0()
-                .bg(rgba(0x050609B8))
+                .bg(rgba(0x05060988))
                 .flex()
                 .items_center()
                 .justify_center()
                 .p_6()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.show_add_source_menu = false;
                     cx.notify();
@@ -6605,37 +6565,28 @@ impl Render for MiduliveWindowsShell {
                 .child(
                     v_flex()
                         .id("add-source-card")
-                        .w(px(486.))
+                        .w(px(250.))
                         .rounded(theme.radius_lg)
                         .bg(theme.popover)
                         .border_1()
                         .border_color(theme.border)
                         .shadow_lg()
+                        .p_2()
+                        .gap_1()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(|_, _, cx| cx.stop_propagation())
                         .child(
                             h_flex()
-                                .px_5()
-                                .py_3p5()
+                                .px_2()
+                                .py_1p5()
                                 .justify_between()
                                 .items_center()
-                                .border_b_1()
-                                .border_color(theme.border)
                                 .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(
-                                            Icon::new(IconName::Plus)
-                                                .small()
-                                                .text_color(palette::accent()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_semibold()
-                                                .text_color(theme.foreground)
-                                                .child(tr("Añadir fuente", "Add source")),
-                                        ),
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_semibold()
+                                        .text_color(theme.muted_foreground)
+                                        .child(tr("AÑADIR FUENTE", "ADD SOURCE")),
                                 )
                                 .child(
                                     Button::new("close-add-source-modal")
@@ -6648,55 +6599,9 @@ impl Render for MiduliveWindowsShell {
                                         })),
                                 ),
                         )
-                        .child(
-                            v_flex()
-                                .p_5()
-                                .gap_4()
-                                .child(
-                                    v_flex()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_size(px(11.))
-                                                .font_semibold()
-                                                .text_color(theme.muted_foreground)
-                                                .child(tr("CAPTURA", "CAPTURE")),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_wrap()
-                                                .gap_2p5()
-                                                .children(
-                                                    capture_presets
-                                                        .into_iter()
-                                                        .map(|(p, d)| make_card(p, d)),
-                                                ),
-                                        ),
-                                )
-                                .child(
-                                    v_flex()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_size(px(11.))
-                                                .font_semibold()
-                                                .text_color(theme.muted_foreground)
-                                                .child(tr("OVERLAYS", "OVERLAYS")),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_wrap()
-                                                .gap_2p5()
-                                                .children(
-                                                    overlay_presets
-                                                        .into_iter()
-                                                        .map(|(p, d)| make_card(p, d)),
-                                                ),
-                                        ),
-                                ),
-                        ),
+                        .children(capture_presets.into_iter().map(make_row))
+                        .child(div().my_1().mx_2().h(px(1.)).bg(theme.border.opacity(0.6)))
+                        .children(overlay_presets.into_iter().map(make_row)),
                 )
         });
 
@@ -7246,6 +7151,7 @@ impl Render for MiduliveWindowsShell {
                 .items_center()
                 .justify_center()
                 .p_6()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.editing_scene_rename = None;
                     cx.notify();
@@ -7681,7 +7587,12 @@ impl Render for MiduliveWindowsShell {
                                 .overflow_y_scrollbar()
                                 .pr_3()
                                 .children(windows.into_iter().enumerate().map(|(idx, win)| {
-                                    let selected = win.hwnd_id == cur_hwnd;
+                                    let effective_hwnd = ed
+                                        .pending_window
+                                        .as_ref()
+                                        .map(|(h, _)| *h)
+                                        .unwrap_or(cur_hwnd);
+                                    let selected = win.hwnd_id == effective_hwnd;
                                     let win_hwnd = win.hwnd_id;
                                     let win_title = win.title.clone();
                                     let dims = format!("{}×{}", win.width, win.height);
@@ -7732,15 +7643,9 @@ impl Render for MiduliveWindowsShell {
                                             )
                                         })
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(s) =
-                                                this.scenes.active_scene_mut().source_mut(src_id)
-                                                && let SourceKind::Window { hwnd_id, title } =
-                                                    &mut s.kind
-                                            {
-                                                *hwnd_id = win_hwnd;
-                                                *title = win_title.clone();
-                                                s.name = win_title.clone();
-                                                this.sync_layers_to_engine();
+                                            if let Some(ed) = this.editing_source.as_mut() {
+                                                ed.pending_window =
+                                                    Some((win_hwnd, win_title.clone()));
                                                 cx.notify();
                                             }
                                         }))
@@ -8124,6 +8029,7 @@ impl Render for MiduliveWindowsShell {
                     .items_center()
                     .justify_center()
                     .p_6()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.editing_source = None;
                         cx.notify();
@@ -8190,16 +8096,41 @@ impl Render for MiduliveWindowsShell {
                                     .flex_none()
                                     .px_5()
                                     .py_3()
+                                    .gap_2()
                                     .justify_end()
                                     .border_t_1()
                                     .border_color(theme.border)
                                     .child(
+                                        Button::new("source-editor-cancel")
+                                            .outline()
+                                            .small()
+                                            .label(tr("Cancelar", "Cancel"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.editing_source = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
                                         Button::new("source-editor-done")
                                             .primary()
                                             .small()
-                                            .label(tr("Listo", "Done"))
+                                            .label(tr("Aceptar", "Apply"))
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.editing_source = None;
+                                                if let Some(ed) = this.editing_source.take()
+                                                    && let Some((win_hwnd, win_title)) =
+                                                        ed.pending_window
+                                                    && let Some(s) = this
+                                                        .scenes
+                                                        .active_scene_mut()
+                                                        .source_mut(ed.source_id)
+                                                    && let SourceKind::Window { hwnd_id, title } =
+                                                        &mut s.kind
+                                                {
+                                                    *hwnd_id = win_hwnd;
+                                                    *title = win_title.clone();
+                                                    s.name = win_title;
+                                                    this.sync_layers_to_engine();
+                                                }
                                                 cx.notify();
                                             })),
                                     ),
@@ -8216,6 +8147,21 @@ impl Render for MiduliveWindowsShell {
             .text_color(theme.foreground)
             .font_family(theme.font_family.clone())
             .text_size(theme.font_size)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                let key = ev.keystroke.key.as_str();
+                if key == "escape" && this.has_open_modal() {
+                    this.show_add_source_menu = false;
+                    this.editing_source = None;
+                    this.show_settings = false;
+                    this.editing_scene_rename = None;
+                    cx.notify();
+                } else if matches!(key, "delete" | "backspace")
+                    && !this.has_open_modal()
+                    && let Some(id) = this.scenes.selected_source_id
+                {
+                    this.remove_source(id, cx);
+                }
+            }))
             .child(top_bar)
             .child(
                 div()
