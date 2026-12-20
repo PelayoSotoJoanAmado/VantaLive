@@ -14,6 +14,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crossbeam-channel = "0.5.17"
 dirs = "7.0.0"
 getrandom = "0.3"
+gpui-kit = "0.10.0"
 log = "0.4.35"
 parking_lot = "0.13.0"
 platform = { package = "midulive-platform", path = "crates/platform" }
@@ -26,7 +27,6 @@ webpki-roots = "1.0.12"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 dispatch2 = "0.3.1"
-gpui-kit = "0.10.0"
 objc2 = "0.6"
 objc2-app-kit = "0.3"
 objc2-core-foundation = "0.3"

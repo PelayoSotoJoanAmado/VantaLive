@@ -24,6 +24,8 @@ mod youtube;
 #[cfg(target_os = "macos")]
 mod ui;
 #[cfg(target_os = "windows")]
+mod ui_gpui_windows;
+#[cfg(target_os = "windows")]
 mod ui_windows;
 
 #[cfg(target_os = "macos")]
@@ -130,6 +132,11 @@ fn main() {
         };
         logging::flush();
         std::process::exit(code);
+    }
+    if flag(&args, "--gpui") {
+        ui_gpui_windows::run();
+        logging::flush();
+        return;
     }
     if flag(&args, "--smoke-ui") {
         let secs = arg_value(&args, "--secs")
