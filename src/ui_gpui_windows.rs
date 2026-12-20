@@ -43,15 +43,14 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const PREVIEW_WIDTH: u32 = 1920;
 const PREVIEW_HEIGHT: u32 = 1080;
-const PREVIEW_POLL_INTERVAL: Duration = Duration::from_millis(33);
-const UI_POLL_INTERVAL: Duration = Duration::from_millis(33);
-const IDLE_CAPTURE_PERIOD: Duration = Duration::from_millis(33);
-const CAPTURE_RECOVERY_BACKOFF: Duration = Duration::from_millis(500);
+const PREVIEW_POLL_INTERVAL: Duration = Duration::from_millis(16);
+const UI_POLL_INTERVAL: Duration = Duration::from_millis(16);
+const IDLE_CAPTURE_PERIOD: Duration = Duration::from_millis(16);
 const DEFAULT_AUDIO_KBPS: u32 = 160;
 const TOP_HEIGHT: f32 = 40.;
 const DOCK_HEIGHT: f32 = 268.;
@@ -627,7 +626,8 @@ impl GpuiRecorderState {
     }
 
     pub fn set_capture_scale(&mut self, scale: f32) {
-        self.capture_transform.scale = scale;
+        self.capture_transform.scale_x = scale;
+        self.capture_transform.scale_y = scale;
         self.capture_transform = self.capture_transform.sanitized();
     }
 
@@ -935,9 +935,27 @@ struct EngineRuntime {
     snapshot: Arc<Mutex<EngineSnapshot>>,
     preview_frame: Arc<Mutex<Option<PreviewBgraFrame>>>,
     preview_target_size: Arc<AtomicU64>,
+    preview_wake: Arc<(Mutex<u64>, Condvar)>,
     preview_stop: Arc<AtomicBool>,
     engine_thread: Option<std::thread::JoinHandle<()>>,
     preview_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+fn notify_preview_wake(wake: &(Mutex<u64>, Condvar)) {
+    let mut seq = wake.0.lock().unwrap_or_else(|e| e.into_inner());
+    *seq = seq.wrapping_add(1);
+    wake.1.notify_one();
+}
+
+/// Backoff progresivo para reintentos de `DesktopCapture` (ej. `E_ACCESSDENIED 0x80070005`
+/// transitorio al arrancar o durante transiciones UAC/escritorio): rápido al inicio (100 ms)
+/// para minimizar demora sin saturar la GPU.
+fn capture_retry_backoff(attempt: u32) -> Duration {
+    match attempt {
+        0..=3 => Duration::from_millis(100),
+        4..=7 => Duration::from_millis(250),
+        _ => Duration::from_millis(500),
+    }
 }
 
 #[inline]
@@ -977,6 +995,8 @@ impl EngineRuntime {
             state: initial_state,
         }));
         let snapshot_engine = Arc::clone(&snapshot);
+        let preview_wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let preview_wake_engine = Arc::clone(&preview_wake);
 
         let engine_thread = std::thread::Builder::new()
             .name("midulive-gpui-engine".to_string())
@@ -992,6 +1012,7 @@ impl EngineRuntime {
                     cmd_rx,
                     init_tx,
                     snapshot_engine,
+                    preview_wake_engine,
                 );
             })
             .map_err(|e| format!("Failed to spawn midulive-gpui-engine: {e}"))?;
@@ -1018,6 +1039,7 @@ impl EngineRuntime {
         let preview_stop = Arc::new(AtomicBool::new(false));
         let preview_frame_worker = Arc::clone(&preview_frame);
         let preview_target_worker = Arc::clone(&preview_target_size);
+        let preview_wake_worker = Arc::clone(&preview_wake);
         let preview_stop_worker = Arc::clone(&preview_stop);
 
         let preview_thread = std::thread::Builder::new()
@@ -1027,6 +1049,7 @@ impl EngineRuntime {
                     preview_slot,
                     preview_frame_worker,
                     preview_target_worker,
+                    preview_wake_worker,
                     preview_stop_worker,
                 );
             })
@@ -1038,6 +1061,7 @@ impl EngineRuntime {
                 snapshot,
                 preview_frame,
                 preview_target_size,
+                preview_wake,
                 preview_stop,
                 engine_thread: Some(engine_thread),
                 preview_thread,
@@ -1048,6 +1072,7 @@ impl EngineRuntime {
 
     fn shutdown(&mut self) {
         self.preview_stop.store(true, Ordering::Release);
+        notify_preview_wake(&self.preview_wake);
         let _ = self.cmd_tx.send(EngineCommand::Shutdown);
         if let Some(handle) = self.preview_thread.take() {
             let _ = handle.join();
@@ -1068,6 +1093,7 @@ fn preview_readback_loop(
     preview: PreviewFrameSlot,
     out_frame: Arc<Mutex<Option<PreviewBgraFrame>>>,
     target_size: Arc<AtomicU64>,
+    wake: Arc<(Mutex<u64>, Condvar)>,
     stop: Arc<AtomicBool>,
 ) {
     let mut renderer = match preview.create_offscreen_renderer(PREVIEW_WIDTH, PREVIEW_HEIGHT) {
@@ -1080,6 +1106,7 @@ fn preview_readback_loop(
 
     let mut last_seq = 0u64;
     let mut last_target = 0u64;
+    let mut last_wake = 0u64;
     let mut emitted_seq = 0u64;
     while !stop.load(Ordering::Acquire) {
         let seq = preview.frame_seq();
@@ -1104,8 +1131,19 @@ fn preview_readback_loop(
                     log::debug!("GPUI preview read_bgra_for_size failed: {err}");
                 }
             }
+            continue;
         }
-        std::thread::sleep(PREVIEW_POLL_INTERVAL);
+        // Espera reactiva por Condvar: despierta en < 0.1 ms cuando llega un nuevo frame o transform.
+        let guard = wake.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == last_wake && !stop.load(Ordering::Acquire) {
+            let (g, _) = wake
+                .1
+                .wait_timeout(guard, PREVIEW_POLL_INTERVAL)
+                .unwrap_or_else(|e| e.into_inner());
+            last_wake = *g;
+        } else {
+            last_wake = *guard;
+        }
     }
 }
 
@@ -1127,6 +1165,7 @@ fn gpui_engine_loop(
     cmd_rx: Receiver<EngineCommand>,
     init_tx: mpsc::SyncSender<Result<(GpuiRecorderState, PreviewFrameSlot), String>>,
     snapshot: Arc<Mutex<EngineSnapshot>>,
+    preview_wake: Arc<(Mutex<u64>, Condvar)>,
 ) {
     let gpu = match GpuDevice::new() {
         Ok(g) => g,
@@ -1182,12 +1221,16 @@ fn gpui_engine_loop(
         state.voice_processing,
     );
 
+    let mut last_capture_err: Option<String> = None;
+    let mut capture_retry_attempts = 0u32;
     let mut desktop = open_desktop_capture(
         &gpu,
         &preview,
+        &preview_wake,
         state.selected_display_index(),
         state.quality,
         state.capture_transform,
+        &mut last_capture_err,
     );
     if let Some(cap) = desktop.as_ref() {
         state.active_desktop_size = cap.desktop_size();
@@ -1199,7 +1242,9 @@ fn gpui_engine_loop(
 
     let mut active: Option<ActiveRecording> = None;
     let mut next_capture_retry = if desktop.is_none() {
-        Instant::now() + CAPTURE_RECOVERY_BACKOFF
+        let wait = capture_retry_backoff(capture_retry_attempts);
+        capture_retry_attempts = capture_retry_attempts.saturating_add(1);
+        Instant::now() + wait
     } else {
         Instant::now()
     };
@@ -1210,6 +1255,7 @@ fn gpui_engine_loop(
     while !shutdown {
         let mut cmd_dirty = false;
         let mut peak_dirty = false;
+        let mut pending_transform: Option<CaptureTransform> = None;
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 EngineCommand::SelectDisplay(output_idx) => {
@@ -1219,15 +1265,20 @@ fn gpui_engine_loop(
                         state.selected_display = pos;
                         // Auto-encuadre limpio al cambiar a otro monitor.
                         state.capture_transform = CaptureTransform::default();
+                        pending_transform = None;
                         state.last_error = None;
+                        last_capture_err = None;
+                        capture_retry_attempts = 0;
                         preview.clear();
                         drop(desktop.take());
                         desktop = open_desktop_capture(
                             &gpu,
                             &preview,
+                            &preview_wake,
                             output_idx,
                             state.quality,
                             state.capture_transform,
+                            &mut last_capture_err,
                         );
                         if let Some(cap) = desktop.as_ref() {
                             state.active_desktop_size = cap.desktop_size();
@@ -1238,7 +1289,9 @@ fn gpui_engine_loop(
                             {
                                 state.active_desktop_size = (d.width, d.height);
                             }
-                            next_capture_retry = Instant::now() + CAPTURE_RECOVERY_BACKOFF;
+                            let wait = capture_retry_backoff(capture_retry_attempts);
+                            capture_retry_attempts = capture_retry_attempts.saturating_add(1);
+                            next_capture_retry = Instant::now() + wait;
                         }
                         cmd_dirty = true;
                     }
@@ -1247,27 +1300,30 @@ fn gpui_engine_loop(
                     if state.can_change_capture_settings() && state.quality != preset {
                         state.quality = preset;
                         state.last_error = None;
+                        last_capture_err = None;
+                        capture_retry_attempts = 0;
                         preview.clear();
                         drop(desktop.take());
                         desktop = open_desktop_capture(
                             &gpu,
                             &preview,
+                            &preview_wake,
                             state.selected_display_index(),
                             state.quality,
                             state.capture_transform,
+                            &mut last_capture_err,
                         );
                         if desktop.is_none() {
-                            next_capture_retry = Instant::now() + CAPTURE_RECOVERY_BACKOFF;
+                            let wait = capture_retry_backoff(capture_retry_attempts);
+                            capture_retry_attempts = capture_retry_attempts.saturating_add(1);
+                            next_capture_retry = Instant::now() + wait;
                         }
                         cmd_dirty = true;
                     }
                 }
                 EngineCommand::SetCaptureTransform(transform) => {
-                    state.capture_transform = transform.sanitized();
-                    if let Some(cap) = desktop.as_mut() {
-                        cap.set_transform(state.capture_transform);
-                    }
-                    cmd_dirty = true;
+                    // Coalesce múltiples eventos de ratón al último transform para 0 cola de delay.
+                    pending_transform = Some(transform.sanitized());
                 }
                 EngineCommand::SetOutputDir(dir) => {
                     if state.can_change_capture_settings() {
@@ -1379,22 +1435,44 @@ fn gpui_engine_loop(
             break;
         }
 
+        if let Some(transform) = pending_transform {
+            state.capture_transform = transform;
+            if let Some(cap) = desktop.as_mut() {
+                cap.set_transform(transform);
+                // Re-compone y despierta el hilo de preview al instante (< 1 ms) al arrastrar.
+                if cap.recomposite_now().unwrap_or(false)
+                    && cap.copy_preview_to(&preview).is_ok()
+                {
+                    notify_preview_wake(&preview_wake);
+                }
+            }
+            cmd_dirty = true;
+        }
+
         if desktop.is_none() && Instant::now() >= next_capture_retry {
             desktop = open_desktop_capture(
                 &gpu,
                 &preview,
+                &preview_wake,
                 state.selected_display_index(),
                 state.quality,
                 state.capture_transform,
+                &mut last_capture_err,
             );
-            if desktop.is_none() {
-                next_capture_retry = Instant::now() + CAPTURE_RECOVERY_BACKOFF;
+            if let Some(cap) = desktop.as_ref() {
+                state.active_desktop_size = cap.desktop_size();
+                capture_retry_attempts = 0;
+                cmd_dirty = true;
+            } else {
+                let wait = capture_retry_backoff(capture_retry_attempts);
+                capture_retry_attempts = capture_retry_attempts.saturating_add(1);
+                next_capture_retry = Instant::now() + wait;
             }
         }
 
         let mut capture_lost = false;
         if let Some(cap) = desktop.as_mut() {
-            let timeout_ms = if active.is_some() { 4 } else { 8 };
+            let timeout_ms = if active.is_some() { 4 } else { 4 };
             match cap.capture_nv12(timeout_ms) {
                 Ok(_) => {
                     let cur_size = cap.desktop_size();
@@ -1404,6 +1482,8 @@ fn gpui_engine_loop(
                     }
                     if let Err(err) = cap.copy_preview_to(&preview) {
                         log::warn!("GPUI copy_preview_to failed: {err}");
+                    } else {
+                        notify_preview_wake(&preview_wake);
                     }
                 }
                 Err(err) => {
@@ -1414,7 +1494,8 @@ fn gpui_engine_loop(
         }
         if capture_lost {
             desktop = None;
-            next_capture_retry = Instant::now() + CAPTURE_RECOVERY_BACKOFF;
+            capture_retry_attempts = 0;
+            next_capture_retry = Instant::now() + capture_retry_backoff(0);
         }
 
         // Drena siempre WASAPI (sistema + micrófono) para vúmetros en vivo y grabación.
@@ -1472,27 +1553,42 @@ fn gpui_engine_loop(
 fn open_desktop_capture(
     gpu: &GpuDevice,
     preview: &PreviewFrameSlot,
+    preview_wake: &(Mutex<u64>, Condvar),
     output_index: u32,
     preset: QualityPreset,
     transform: CaptureTransform,
+    last_err: &mut Option<String>,
 ) -> Option<DesktopCapture> {
     match DesktopCapture::new_for_output(gpu, output_index, preset.width(), preset.height()) {
         Ok(mut cap) => {
+            if last_err.take().is_some() {
+                log::info!(
+                    "DesktopCapture recovered on output {output_index} ({}x{})",
+                    preset.width(),
+                    preset.height()
+                );
+            }
             cap.set_transform(transform);
             for _ in 0..5 {
                 if cap.capture_nv12(10).is_err() || cap.has_captured_frame() {
                     break;
                 }
             }
-            let _ = cap.copy_preview_to(preview);
+            if cap.copy_preview_to(preview).is_ok() {
+                notify_preview_wake(preview_wake);
+            }
             Some(cap)
         }
         Err(err) => {
-            log::warn!(
-                "DesktopCapture failed on output {output_index} ({}x{}): {err}",
-                preset.width(),
-                preset.height()
-            );
+            let key = format!("out={output_index}:{err}");
+            if last_err.as_deref() != Some(key.as_str()) {
+                log::warn!(
+                    "DesktopCapture failed on output {output_index} ({}x{}): {err} (retrying quietly)",
+                    preset.width(),
+                    preset.height()
+                );
+                *last_err = Some(key);
+            }
             None
         }
     }
@@ -1854,17 +1950,30 @@ const HANDLE_HIT_RADIUS: f32 = 14.;
 const CENTER_SNAP_PX: f32 = 14.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ResizeCorner {
+enum ResizeHandle {
     TopLeft,
     TopRight,
     BottomLeft,
     BottomRight,
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl ResizeHandle {
+    const fn is_corner(self) -> bool {
+        matches!(
+            self,
+            Self::TopLeft | Self::TopRight | Self::BottomLeft | Self::BottomRight
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SourceDragKind {
     Move,
-    Resize(ResizeCorner),
+    Resize(ResizeHandle),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1872,6 +1981,7 @@ struct SourceDrag {
     kind: SourceDragKind,
     start_mouse: (f32, f32),
     start_transform: CaptureTransform,
+    start_rect: CaptureRect,
     base_size: (f32, f32),
     anchor: (f32, f32),
 }
@@ -1895,22 +2005,29 @@ fn fit_aspect_rect(bounds: Bounds<Pixels>, aspect_w: f32, aspect_h: f32) -> Boun
     }
 }
 
-fn corner_points(rect: CaptureRect) -> [(ResizeCorner, (f32, f32)); 4] {
+/// 8 manijas (4 esquinas primero para prioridad de hit-test + 4 laterales, estilo OBS / Midulive).
+fn handle_points(rect: CaptureRect) -> [(ResizeHandle, (f32, f32)); 8] {
+    let mid_x = (rect.left + rect.right) as f32 * 0.5;
+    let mid_y = (rect.top + rect.bottom) as f32 * 0.5;
     [
-        (ResizeCorner::TopLeft, (rect.left as f32, rect.top as f32)),
-        (ResizeCorner::TopRight, (rect.right as f32, rect.top as f32)),
-        (ResizeCorner::BottomLeft, (rect.left as f32, rect.bottom as f32)),
-        (ResizeCorner::BottomRight, (rect.right as f32, rect.bottom as f32)),
+        (ResizeHandle::TopLeft, (rect.left as f32, rect.top as f32)),
+        (ResizeHandle::TopRight, (rect.right as f32, rect.top as f32)),
+        (ResizeHandle::BottomLeft, (rect.left as f32, rect.bottom as f32)),
+        (ResizeHandle::BottomRight, (rect.right as f32, rect.bottom as f32)),
+        (ResizeHandle::Top, (mid_x, rect.top as f32)),
+        (ResizeHandle::Bottom, (mid_x, rect.bottom as f32)),
+        (ResizeHandle::Left, (rect.left as f32, mid_y)),
+        (ResizeHandle::Right, (rect.right as f32, mid_y)),
     ]
 }
 
-fn hit_test_corner(pos: (f32, f32), rect: CaptureRect, radius: f32) -> Option<ResizeCorner> {
+fn hit_test_handle(pos: (f32, f32), rect: CaptureRect, radius: f32) -> Option<ResizeHandle> {
     let r2 = radius * radius;
-    for (corner, (cx, cy)) in corner_points(rect) {
+    for (handle, (cx, cy)) in handle_points(rect) {
         let dx = pos.0 - cx;
         let dy = pos.1 - cy;
         if dx * dx + dy * dy <= r2 {
-            return Some(corner);
+            return Some(handle);
         }
     }
     None
@@ -1923,12 +2040,18 @@ fn point_in_capture_rect(pos: (f32, f32), rect: CaptureRect) -> bool {
         && pos.1 <= rect.bottom as f32
 }
 
-fn opposite_corner_anchor(corner: ResizeCorner, rect: CaptureRect) -> (f32, f32) {
-    match corner {
-        ResizeCorner::TopLeft => (rect.right as f32, rect.bottom as f32),
-        ResizeCorner::TopRight => (rect.left as f32, rect.bottom as f32),
-        ResizeCorner::BottomLeft => (rect.right as f32, rect.top as f32),
-        ResizeCorner::BottomRight => (rect.left as f32, rect.top as f32),
+fn opposite_handle_anchor(handle: ResizeHandle, rect: CaptureRect) -> (f32, f32) {
+    let mid_x = (rect.left + rect.right) as f32 * 0.5;
+    let mid_y = (rect.top + rect.bottom) as f32 * 0.5;
+    match handle {
+        ResizeHandle::TopLeft => (rect.right as f32, rect.bottom as f32),
+        ResizeHandle::TopRight => (rect.left as f32, rect.bottom as f32),
+        ResizeHandle::BottomLeft => (rect.right as f32, rect.top as f32),
+        ResizeHandle::BottomRight => (rect.left as f32, rect.top as f32),
+        ResizeHandle::Top => (mid_x, rect.bottom as f32),
+        ResizeHandle::Bottom => (mid_x, rect.top as f32),
+        ResizeHandle::Left => (rect.right as f32, mid_y),
+        ResizeHandle::Right => (rect.left as f32, mid_y),
     }
 }
 
@@ -1951,46 +2074,85 @@ fn compute_drag_move(
     }
     CaptureTransform {
         mode: CaptureScaleMode::Fit,
-        scale: start.scale,
+        scale_x: start.scale_x,
+        scale_y: start.scale_y,
         offset_x: ox,
         offset_y: oy,
     }
     .sanitized()
 }
 
-/// Redimensiona la fuente desde una de las 4 esquinas manteniendo proporción exacta y
-/// dejando anclada la esquina opuesta (estilo OBS / Midulive).
+/// Redimensiona la fuente desde cualquiera de las 8 manijas (estilo OBS / Midulive):
+/// - Esquinas sin `Shift`: mantienen la proporción (`scale_x == scale_y`) con la esquina opuesta anclada.
+/// - Esquinas con `Shift` (`free_aspect = true`): escalan ancho y alto independientemente.
+/// - Laterales (`Top`/`Bottom`/`Left`/`Right`): estiran libremente ese eje manteniendo anclado el borde opuesto.
+#[allow(clippy::too_many_arguments)]
 fn compute_drag_resize(
-    corner: ResizeCorner,
+    handle: ResizeHandle,
     mouse: (f32, f32),
     anchor: (f32, f32),
+    start_transform: CaptureTransform,
+    start_rect: CaptureRect,
     base_size: (f32, f32),
     canvas: (f32, f32),
+    free_aspect: bool,
 ) -> CaptureTransform {
-    let (dx_dir, dy_dir) = match corner {
-        ResizeCorner::TopLeft => (-1.0_f32, -1.0_f32),
-        ResizeCorner::TopRight => (1.0_f32, -1.0_f32),
-        ResizeCorner::BottomLeft => (-1.0_f32, 1.0_f32),
-        ResizeCorner::BottomRight => (1.0_f32, 1.0_f32),
-    };
     let bw = base_size.0.max(1.0);
     let bh = base_size.1.max(1.0);
-    let span_w = (mouse.0 - anchor.0) * dx_dir;
-    let span_h = (mouse.1 - anchor.1) * dy_dir;
-    let scale = (span_w / bw)
-        .max(span_h / bh)
-        .clamp(CaptureTransform::MIN_SCALE, CaptureTransform::MAX_SCALE);
-
-    let new_w = bw * scale;
-    let new_h = bh * scale;
-    let center_x = anchor.0 + dx_dir * new_w * 0.5;
-    let center_y = anchor.1 + dy_dir * new_h * 0.5;
     let half_w = (canvas.0 * 0.5).max(1.0);
     let half_h = (canvas.1 * 0.5).max(1.0);
 
+    let (scale_x, scale_y, center_x, center_y) = match handle {
+        ResizeHandle::TopLeft
+        | ResizeHandle::TopRight
+        | ResizeHandle::BottomLeft
+        | ResizeHandle::BottomRight => {
+            let (dx_dir, dy_dir) = match handle {
+                ResizeHandle::TopLeft => (-1.0_f32, -1.0_f32),
+                ResizeHandle::TopRight => (1.0_f32, -1.0_f32),
+                ResizeHandle::BottomLeft => (-1.0_f32, 1.0_f32),
+                ResizeHandle::BottomRight => (1.0_f32, 1.0_f32),
+                _ => unreachable!(),
+            };
+            let span_w = (mouse.0 - anchor.0) * dx_dir;
+            let span_h = (mouse.1 - anchor.1) * dy_dir;
+            let (sx, sy) = if free_aspect {
+                (
+                    (span_w / bw).clamp(CaptureTransform::MIN_SCALE, CaptureTransform::MAX_SCALE),
+                    (span_h / bh).clamp(CaptureTransform::MIN_SCALE, CaptureTransform::MAX_SCALE),
+                )
+            } else {
+                let s = (span_w / bw)
+                    .max(span_h / bh)
+                    .clamp(CaptureTransform::MIN_SCALE, CaptureTransform::MAX_SCALE);
+                (s, s)
+            };
+            let cx = anchor.0 + dx_dir * (bw * sx) * 0.5;
+            let cy = anchor.1 + dy_dir * (bh * sy) * 0.5;
+            (sx, sy, cx, cy)
+        }
+        ResizeHandle::Left | ResizeHandle::Right => {
+            let dx_dir = if handle == ResizeHandle::Right { 1.0_f32 } else { -1.0_f32 };
+            let span_w = (mouse.0 - anchor.0) * dx_dir;
+            let sx = (span_w / bw).clamp(CaptureTransform::MIN_SCALE, CaptureTransform::MAX_SCALE);
+            let cx = anchor.0 + dx_dir * (bw * sx) * 0.5;
+            let cy = (start_rect.top + start_rect.bottom) as f32 * 0.5;
+            (sx, start_transform.scale_y, cx, cy)
+        }
+        ResizeHandle::Top | ResizeHandle::Bottom => {
+            let dy_dir = if handle == ResizeHandle::Bottom { 1.0_f32 } else { -1.0_f32 };
+            let span_h = (mouse.1 - anchor.1) * dy_dir;
+            let sy = (span_h / bh).clamp(CaptureTransform::MIN_SCALE, CaptureTransform::MAX_SCALE);
+            let cx = (start_rect.left + start_rect.right) as f32 * 0.5;
+            let cy = anchor.1 + dy_dir * (bh * sy) * 0.5;
+            (start_transform.scale_x, sy, cx, cy)
+        }
+    };
+
     CaptureTransform {
         mode: CaptureScaleMode::Fit,
-        scale,
+        scale_x,
+        scale_y,
         offset_x: (center_x - half_w) / half_w,
         offset_y: (center_y - half_h) / half_h,
     }
@@ -2309,7 +2471,7 @@ impl MiduliveWindowsShell {
 
         let rect = self.current_source_rect();
         if self.source_selected
-            && let Some(corner) = hit_test_corner(pos, rect, HANDLE_HIT_RADIUS * scale)
+            && let Some(handle) = hit_test_handle(pos, rect, HANDLE_HIT_RADIUS * scale)
         {
             let (src_w, src_h) = self.state.active_desktop_size;
             let base_rect = compute_dst_rect(
@@ -2320,11 +2482,12 @@ impl MiduliveWindowsShell {
                 CaptureTransform::default(),
             );
             self.source_drag = Some(SourceDrag {
-                kind: SourceDragKind::Resize(corner),
+                kind: SourceDragKind::Resize(handle),
                 start_mouse: pos,
                 start_transform: self.state.capture_transform,
+                start_rect: rect,
                 base_size: (base_rect.width() as f32, base_rect.height() as f32),
-                anchor: opposite_corner_anchor(corner, rect),
+                anchor: opposite_handle_anchor(handle, rect),
             });
             cx.notify();
             return;
@@ -2336,6 +2499,7 @@ impl MiduliveWindowsShell {
                 kind: SourceDragKind::Move,
                 start_mouse: pos,
                 start_transform: self.state.capture_transform,
+                start_rect: rect,
                 base_size: (rect.width() as f32, rect.height() as f32),
                 anchor: (0.0, 0.0),
             });
@@ -2358,6 +2522,7 @@ impl MiduliveWindowsShell {
             return;
         };
         let canvas = self.canvas_size_f32();
+        let free_aspect = ev.modifiers.shift;
         let next = match drag.kind {
             SourceDragKind::Move => compute_drag_move(
                 drag.start_transform,
@@ -2365,9 +2530,16 @@ impl MiduliveWindowsShell {
                 canvas,
                 CENTER_SNAP_PX * scale,
             ),
-            SourceDragKind::Resize(corner) => {
-                compute_drag_resize(corner, pos, drag.anchor, drag.base_size, canvas)
-            }
+            SourceDragKind::Resize(handle) => compute_drag_resize(
+                handle,
+                pos,
+                drag.anchor,
+                drag.start_transform,
+                drag.start_rect,
+                drag.base_size,
+                canvas,
+                free_aspect,
+            ),
         };
         if self.state.capture_transform != next {
             self.state.capture_transform = next;
@@ -2815,18 +2987,25 @@ impl Render for MiduliveWindowsShell {
                             ] {
                                 window.paint_quad(fill(edge, accent));
                             }
-                            // 4 manijas cuadradas en las esquinas (borde blanco + interior morado).
+                            // 8 manijas (esquinas cuadradas + laterales alargados, idéntico a Midulive original).
                             let hs = px(HANDLE_SIZE);
                             let inset = px(1.5);
-                            for (_, (cx_px, cy_px)) in corner_points(source_rect) {
+                            for (handle, (cx_px, cy_px)) in handle_points(source_rect) {
+                                let (hw, hh) = if handle.is_corner() {
+                                    (hs, hs)
+                                } else if matches!(handle, ResizeHandle::Top | ResizeHandle::Bottom) {
+                                    (hs * 1.6, hs * 0.7)
+                                } else {
+                                    (hs * 0.7, hs * 1.6)
+                                };
                                 let hx = canvas_rect.origin.x + px(cx_px * k);
                                 let hy = canvas_rect.origin.y + px(cy_px * k);
-                                let outer = quad(hx - hs / 2., hy - hs / 2., hs, hs);
+                                let outer = quad(hx - hw / 2., hy - hh / 2., hw, hh);
                                 let inner = quad(
-                                    hx - hs / 2. + inset,
-                                    hy - hs / 2. + inset,
-                                    hs - inset * 2.,
-                                    hs - inset * 2.,
+                                    hx - hw / 2. + inset,
+                                    hy - hh / 2. + inset,
+                                    hw - inset * 2.,
+                                    hh - inset * 2.,
                                 );
                                 window.paint_quad(fill(outer, gpui_kit::white()));
                                 window.paint_quad(fill(inner, accent));
@@ -3364,7 +3543,13 @@ impl Render for MiduliveWindowsShell {
 
         // --- Columna 2: FUENTES ---
         let transform = self.state.capture_transform;
-        let scale_pct = (transform.scale * 100.0).round() as i32;
+        let scale_x_pct = (transform.scale_x * 100.0).round() as i32;
+        let scale_y_pct = (transform.scale_y * 100.0).round() as i32;
+        let scale_summary = if scale_x_pct == scale_y_pct {
+            format!("{scale_x_pct}%")
+        } else {
+            format!("{scale_x_pct}%×{scale_y_pct}%")
+        };
         let transform_is_default = transform.is_default();
 
         let sources_panel = dock_panel(
@@ -3438,7 +3623,10 @@ impl Render for MiduliveWindowsShell {
                         .label(if transform_is_default {
                             tr("Encuadre ajustado (100%)", "Framing fitted (100%)").to_string()
                         } else {
-                            format!("{} ({scale_pct}%)", tr("Restablecer encuadre", "Reset framing"))
+                            format!(
+                                "{} ({scale_summary})",
+                                tr("Restablecer encuadre", "Reset framing")
+                            )
                         })
                         .tooltip(tr(
                             "Restablecer posición y escala (también doble clic en el lienzo)",
@@ -3454,8 +3642,8 @@ impl Render for MiduliveWindowsShell {
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(tr(
-                            "Clic en el lienzo para seleccionar · arrastra para mover · esquinas para escalar · doble clic para ajustar",
-                            "Click canvas to select · drag to move · corners to scale · double-click to fit",
+                            "Arrastra para mover · esquinas (Shift = libre) · lados para estirar · doble clic para ajustar",
+                            "Drag to move · corners (Shift = free) · sides to stretch · double-click to fit",
                         )),
                 )
                 .child(
@@ -4431,13 +4619,15 @@ mod tests {
         st.set_capture_offset_x(-2.0);
         st.set_capture_offset_y(0.45);
         assert_eq!(st.capture_transform.mode, CaptureScaleMode::Fill);
-        assert_eq!(st.capture_transform.scale, CaptureTransform::MAX_SCALE);
+        assert_eq!(st.capture_transform.scale_x, CaptureTransform::MAX_SCALE);
+        assert_eq!(st.capture_transform.scale_y, CaptureTransform::MAX_SCALE);
         assert_eq!(st.capture_transform.offset_x, CaptureTransform::MIN_OFFSET);
         assert!((st.capture_transform.offset_y - 0.45).abs() < 1e-6);
         assert!(!st.capture_transform.is_default());
 
         st.set_capture_scale(0.05);
-        assert_eq!(st.capture_transform.scale, CaptureTransform::MIN_SCALE);
+        assert_eq!(st.capture_transform.scale_x, CaptureTransform::MIN_SCALE);
+        assert_eq!(st.capture_transform.scale_y, CaptureTransform::MIN_SCALE);
 
         st.reset_capture_transform();
         assert_eq!(st.capture_transform, CaptureTransform::default());
@@ -4445,35 +4635,82 @@ mod tests {
     }
 
     #[test]
-    fn obs_canvas_drag_move_and_corner_resize_keep_aspect_ratio_and_anchor() {
+    fn obs_canvas_drag_move_corner_shift_free_aspect_and_side_handles_work() {
         use super::{
-            CaptureRect, ResizeCorner, compute_drag_move, compute_drag_resize, compute_dst_rect,
-            hit_test_corner, opposite_corner_anchor,
+            CaptureRect, Duration, ResizeHandle, capture_retry_backoff, compute_drag_move,
+            compute_drag_resize, compute_dst_rect, hit_test_handle, opposite_handle_anchor,
         };
 
         let canvas = (1920.0_f32, 1080.0_f32);
         let full = CaptureRect { left: 0, top: 0, right: 1920, bottom: 1080 };
-        assert_eq!(hit_test_corner((1915.0, 1076.0), full, 14.0), Some(ResizeCorner::BottomRight));
-        assert_eq!(hit_test_corner((960.0, 540.0), full, 14.0), None);
+        assert_eq!(hit_test_handle((1915.0, 1076.0), full, 14.0), Some(ResizeHandle::BottomRight));
+        assert_eq!(hit_test_handle((1918.0, 540.0), full, 14.0), Some(ResizeHandle::Right));
+        assert_eq!(hit_test_handle((960.0, 540.0), full, 14.0), None);
 
-        // Arrastrar esquina inferior derecha a la mitad (960, 540) mantiene anclada la esquina superior izquierda (0, 0).
-        let anchor = opposite_corner_anchor(ResizeCorner::BottomRight, full);
+        // 1) Esquina sin Shift -> mantiene proporción exacta con esquina opuesta anclada.
+        let anchor = opposite_handle_anchor(ResizeHandle::BottomRight, full);
         assert_eq!(anchor, (0.0, 0.0));
-        let resized = compute_drag_resize(
-            ResizeCorner::BottomRight,
+        let locked = compute_drag_resize(
+            ResizeHandle::BottomRight,
             (960.0, 540.0),
             anchor,
+            CaptureTransform::default(),
+            full,
             (1920.0, 1080.0),
             canvas,
+            false,
         );
-        assert!((resized.scale - 0.5).abs() < 1e-4);
-        let dst = compute_dst_rect(1920, 1080, 1920, 1080, resized);
+        assert!((locked.scale_x - 0.5).abs() < 1e-4);
+        assert!((locked.scale_y - 0.5).abs() < 1e-4);
+        let dst = compute_dst_rect(1920, 1080, 1920, 1080, locked);
         assert_eq!(dst, CaptureRect { left: 0, top: 0, right: 960, bottom: 540 });
 
-        // Arrastrar el centro mueve la fuente y hace snap suave cerca del centro.
-        let moved = compute_drag_move(resized, (480.0, 270.0), canvas, 14.0);
+        // 2) Esquina CON Shift (free_aspect = true) -> ancho y alto independientes sin perder ancla.
+        let free = compute_drag_resize(
+            ResizeHandle::BottomRight,
+            (960.0, 1080.0),
+            anchor,
+            CaptureTransform::default(),
+            full,
+            (1920.0, 1080.0),
+            canvas,
+            true,
+        );
+        assert!((free.scale_x - 0.5).abs() < 1e-4);
+        assert!((free.scale_y - 1.0).abs() < 1e-4);
+        assert_eq!(
+            compute_dst_rect(1920, 1080, 1920, 1080, free),
+            CaptureRect { left: 0, top: 0, right: 960, bottom: 1080 }
+        );
+
+        // 3) Manija lateral derecha -> estira/encoge sólo el ancho manteniendo borde izquierdo anclado.
+        let side_anchor = opposite_handle_anchor(ResizeHandle::Right, full);
+        let side = compute_drag_resize(
+            ResizeHandle::Right,
+            (960.0, 540.0),
+            side_anchor,
+            CaptureTransform::default(),
+            full,
+            (1920.0, 1080.0),
+            canvas,
+            false,
+        );
+        assert!((side.scale_x - 0.5).abs() < 1e-4);
+        assert!((side.scale_y - 1.0).abs() < 1e-4);
+        assert_eq!(
+            compute_dst_rect(1920, 1080, 1920, 1080, side),
+            CaptureRect { left: 0, top: 0, right: 960, bottom: 1080 }
+        );
+
+        // 4) Arrastrar el centro mueve la fuente y hace snap suave cerca del centro.
+        let moved = compute_drag_move(locked, (480.0, 270.0), canvas, 14.0);
         assert_eq!(moved.offset_x, 0.0);
         assert_eq!(moved.offset_y, 0.0);
-        assert!((moved.scale - 0.5).abs() < 1e-4);
+        assert!((moved.scale_x - 0.5).abs() < 1e-4);
+
+        // 5) Backoff rápido para 0x80070005 al arrancar (100ms -> 250ms -> 500ms).
+        assert_eq!(capture_retry_backoff(0), Duration::from_millis(100));
+        assert_eq!(capture_retry_backoff(5), Duration::from_millis(250));
+        assert_eq!(capture_retry_backoff(10), Duration::from_millis(500));
     }
 }

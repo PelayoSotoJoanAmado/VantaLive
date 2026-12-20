@@ -483,8 +483,10 @@ pub enum CaptureScaleMode {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CaptureTransform {
     pub mode: CaptureScaleMode,
-    /// Factor multiplicativo sobre el encuadre base (`0.25..=2.0`, por defecto `1.0`).
-    pub scale: f32,
+    /// Factor multiplicativo horizontal sobre el encuadre base (`0.25..=2.0`, por defecto `1.0`).
+    pub scale_x: f32,
+    /// Factor multiplicativo vertical sobre el encuadre base (`0.25..=2.0`, por defecto `1.0`).
+    pub scale_y: f32,
     /// Desplazamiento horizontal normalizado (`-1.0..=1.0`; `±1.0` desplaza medio lienzo).
     pub offset_x: f32,
     /// Desplazamiento vertical normalizado (`-1.0..=1.0`; `±1.0` desplaza medio lienzo).
@@ -497,12 +499,33 @@ impl CaptureTransform {
     pub const MIN_OFFSET: f32 = -1.0;
     pub const MAX_OFFSET: f32 = 1.0;
 
-    /// Devuelve una copia con `scale`, `offset_x` y `offset_y` acotados y finitos.
+    /// Construye una transformación con escala uniforme (`scale_x == scale_y`).
+    pub const fn uniform(
+        mode: CaptureScaleMode,
+        scale: f32,
+        offset_x: f32,
+        offset_y: f32,
+    ) -> Self {
+        Self {
+            mode,
+            scale_x: scale,
+            scale_y: scale,
+            offset_x,
+            offset_y,
+        }
+    }
+
+    /// Devuelve una copia con `scale_x`, `scale_y`, `offset_x` y `offset_y` acotados y finitos.
     pub fn sanitized(self) -> Self {
         Self {
             mode: self.mode,
-            scale: if self.scale.is_finite() {
-                self.scale.clamp(Self::MIN_SCALE, Self::MAX_SCALE)
+            scale_x: if self.scale_x.is_finite() {
+                self.scale_x.clamp(Self::MIN_SCALE, Self::MAX_SCALE)
+            } else {
+                1.0
+            },
+            scale_y: if self.scale_y.is_finite() {
+                self.scale_y.clamp(Self::MIN_SCALE, Self::MAX_SCALE)
             } else {
                 1.0
             },
@@ -521,7 +544,8 @@ impl CaptureTransform {
 
     pub fn is_default(self) -> bool {
         self.mode == CaptureScaleMode::Fit
-            && (self.scale - 1.0).abs() < 1e-4
+            && (self.scale_x - 1.0).abs() < 1e-4
+            && (self.scale_y - 1.0).abs() < 1e-4
             && self.offset_x.abs() < 1e-4
             && self.offset_y.abs() < 1e-4
     }
@@ -531,7 +555,8 @@ impl Default for CaptureTransform {
     fn default() -> Self {
         Self {
             mode: CaptureScaleMode::Fit,
-            scale: 1.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
             offset_x: 0.0,
             offset_y: 0.0,
         }
@@ -576,9 +601,8 @@ pub fn compute_dst_rect(
         CaptureScaleMode::Fit => (ow / sw).min(oh / sh),
         CaptureScaleMode::Fill => (ow / sw).max(oh / sh),
     };
-    let total_scale = base_scale * t.scale;
-    let dst_w = (sw * total_scale).round().max(1.0);
-    let dst_h = (sh * total_scale).round().max(1.0);
+    let dst_w = (sw * base_scale * t.scale_x).round().max(1.0);
+    let dst_h = (sh * base_scale * t.scale_y).round().max(1.0);
 
     let center_x = ow * 0.5 + t.offset_x * (ow * 0.5);
     let center_y = oh * 0.5 + t.offset_y * (oh * 0.5);
@@ -985,7 +1009,7 @@ impl DesktopCapture {
         self.transform
     }
 
-    /// Actualiza en tiempo real la transformación de encuadre (`Fit`/`Fill`, `scale`, `offset_x/y`).
+    /// Actualiza en tiempo real la transformación de encuadre (`Fit`/`Fill`, `scale_x/y`, `offset_x/y`).
     /// El siguiente ciclo de captura re-renderiza inmediatamente incluso si el escritorio está estático.
     pub fn set_transform(&mut self, transform: CaptureTransform) {
         let sanitized = transform.sanitized();
@@ -994,6 +1018,20 @@ impl DesktopCapture {
         }
         self.transform = sanitized;
         self.transform_dirty = true;
+    }
+
+    /// Re-compone inmediatamente el último frame en VRAM con el `CaptureTransform` actual sin
+    /// esperar a `AcquireNextFrame` (latencia mínima al arrastrar/redimensionar en la UI).
+    pub fn recomposite_now(&mut self) -> Result<bool, String> {
+        if !self.transform_dirty {
+            return Ok(false);
+        }
+        let Some(cached) = self.last_desktop_tex.clone() else {
+            return Ok(false);
+        };
+        self.blit_desktop_texture(&cached)?;
+        self.transform_dirty = false;
+        Ok(true)
     }
 
     /// Copia los últimos frames NV12 y BGRA (sin submuestra 4:2:0) en VRAM hacia `slot` (no-op si `!has_frame`).
@@ -1582,40 +1620,47 @@ mod tests {
     fn capture_transform_scale_offset_sanitization_and_clipping_work() {
         let clamped = CaptureTransform {
             mode: CaptureScaleMode::Fit,
-            scale: 5.0,
+            scale_x: 5.0,
+            scale_y: 0.05,
             offset_x: -4.0,
             offset_y: f32::NAN,
         }
         .sanitized();
-        assert_eq!(clamped.scale, CaptureTransform::MAX_SCALE);
+        assert_eq!(clamped.scale_x, CaptureTransform::MAX_SCALE);
+        assert_eq!(clamped.scale_y, CaptureTransform::MIN_SCALE);
         assert_eq!(clamped.offset_x, CaptureTransform::MIN_OFFSET);
         assert_eq!(clamped.offset_y, 0.0);
 
-        let min_clamped = CaptureTransform {
-            mode: CaptureScaleMode::Fit,
-            scale: 0.05,
-            offset_x: 0.5,
-            offset_y: -0.25,
-        }
-        .sanitized();
-        assert_eq!(min_clamped.scale, CaptureTransform::MIN_SCALE);
-
-        // Escala 50% en 1920x1080 con offset (0.5, 0.0) -> 960x540 centrado en x=1440, y=540.
+        // Escala 50% uniforme en 1920x1080 con offset (0.5, 0.0) -> 960x540 centrado en x=1440, y=540.
         let half_shifted = compute_dst_rect(
+            1920,
+            1080,
+            1920,
+            1080,
+            CaptureTransform::uniform(CaptureScaleMode::Fit, 0.5, 0.5, 0.0),
+        );
+        assert_eq!(
+            half_shifted,
+            CaptureRect { left: 960, top: 270, right: 1920, bottom: 810 }
+        );
+
+        // Escala no uniforme (free-aspect: scale_x=0.5, scale_y=1.0) -> 960x1080 centrado.
+        let stretched = compute_dst_rect(
             1920,
             1080,
             1920,
             1080,
             CaptureTransform {
                 mode: CaptureScaleMode::Fit,
-                scale: 0.5,
-                offset_x: 0.5,
+                scale_x: 0.5,
+                scale_y: 1.0,
+                offset_x: 0.0,
                 offset_y: 0.0,
             },
         );
         assert_eq!(
-            half_shifted,
-            CaptureRect { left: 960, top: 270, right: 1920, bottom: 810 }
+            stretched,
+            CaptureRect { left: 480, top: 0, right: 1440, bottom: 1080 }
         );
 
         // Recorte para Ultrawide 2560x1080 en Fill sobre 1920x1080 debe recortar 320px por lado en src.
@@ -1768,12 +1813,7 @@ mod tests {
                 DisplayRotation::Identity,
                 out_w,
                 out_h,
-                CaptureTransform {
-                    mode: CaptureScaleMode::Fit,
-                    scale: 0.5,
-                    offset_x: 0.0,
-                    offset_y: 0.0,
-                },
+                CaptureTransform::uniform(CaptureScaleMode::Fit, 0.5, 0.0, 0.0),
             )
             .expect("composite 50%");
         renderer.stage_bgra_texture(&dst_tex, out_w, out_h).expect("stage 50%");
