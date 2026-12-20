@@ -25,7 +25,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use ::platform::windows::aac::{AUDIO_SAMPLE_RATE, WindowsAacEncoder};
 use ::platform::windows::audio_capture::WasapiCapture;
-use ::platform::windows::capture::DesktopCapture;
+use ::platform::windows::capture::{CaptureScaleMode, CaptureTransform, DesktopCapture};
 use ::platform::windows::devices::{
     AudioDeviceInfo, AudioFlow, DisplayInfo, enumerate_audio_devices, enumerate_displays,
     free_space_bytes,
@@ -42,8 +42,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const PREVIEW_WIDTH: u32 = 1280;
-const PREVIEW_HEIGHT: u32 = 720;
+const PREVIEW_WIDTH: u32 = 1920;
+const PREVIEW_HEIGHT: u32 = 1080;
 const PREVIEW_POLL_INTERVAL: Duration = Duration::from_millis(33);
 const UI_POLL_INTERVAL: Duration = Duration::from_millis(33);
 const IDLE_CAPTURE_PERIOD: Duration = Duration::from_millis(33);
@@ -434,6 +434,7 @@ pub struct GpuiRecorderState {
     pub selected_system_device_id: Option<String>,
     pub selected_mic_device_id: Option<String>,
     pub quality: QualityPreset,
+    pub capture_transform: CaptureTransform,
     pub phase: RecordingPhase,
     pub system_audio_enabled: bool,
     pub mic_enabled: bool,
@@ -475,6 +476,7 @@ impl GpuiRecorderState {
             selected_system_device_id: None,
             selected_mic_device_id: None,
             quality: QualityPreset::P1080_60,
+            capture_transform: CaptureTransform::default(),
             phase: RecordingPhase::Idle,
             system_audio_enabled,
             mic_enabled,
@@ -600,6 +602,29 @@ impl GpuiRecorderState {
         };
     }
 
+    pub fn set_capture_scale_mode(&mut self, mode: CaptureScaleMode) {
+        self.capture_transform.mode = mode;
+    }
+
+    pub fn set_capture_scale(&mut self, scale: f32) {
+        self.capture_transform.scale = scale;
+        self.capture_transform = self.capture_transform.sanitized();
+    }
+
+    pub fn set_capture_offset_x(&mut self, offset_x: f32) {
+        self.capture_transform.offset_x = offset_x;
+        self.capture_transform = self.capture_transform.sanitized();
+    }
+
+    pub fn set_capture_offset_y(&mut self, offset_y: f32) {
+        self.capture_transform.offset_y = offset_y;
+        self.capture_transform = self.capture_transform.sanitized();
+    }
+
+    pub fn reset_capture_transform(&mut self) {
+        self.capture_transform = CaptureTransform::default();
+    }
+
     pub fn begin_recording(&mut self) -> Result<(), String> {
         if self.phase != RecordingPhase::Idle {
             return Err(tr(
@@ -707,6 +732,7 @@ struct EngineSnapshot {
 enum EngineCommand {
     SelectDisplay(u32),
     SetQuality(QualityPreset),
+    SetCaptureTransform(CaptureTransform),
     SetOutputDir(String),
     SelectSystemDevice(Option<String>),
     SelectMicDevice(Option<String>),
@@ -1107,7 +1133,13 @@ fn gpui_engine_loop(
         state.voice_processing,
     );
 
-    let mut desktop = open_desktop_capture(&gpu, &preview, state.selected_display_index(), state.quality);
+    let mut desktop = open_desktop_capture(
+        &gpu,
+        &preview,
+        state.selected_display_index(),
+        state.quality,
+        state.capture_transform,
+    );
     publish_snapshot(&snapshot, &state);
     if init_tx.send(Ok((state.clone(), preview.clone()))).is_err() {
         return;
@@ -1136,7 +1168,13 @@ fn gpui_engine_loop(
                         state.last_error = None;
                         preview.clear();
                         drop(desktop.take());
-                        desktop = open_desktop_capture(&gpu, &preview, output_idx, state.quality);
+                        desktop = open_desktop_capture(
+                            &gpu,
+                            &preview,
+                            output_idx,
+                            state.quality,
+                            state.capture_transform,
+                        );
                         if desktop.is_none() {
                             next_capture_retry = Instant::now() + CAPTURE_RECOVERY_BACKOFF;
                         }
@@ -1154,12 +1192,20 @@ fn gpui_engine_loop(
                             &preview,
                             state.selected_display_index(),
                             state.quality,
+                            state.capture_transform,
                         );
                         if desktop.is_none() {
                             next_capture_retry = Instant::now() + CAPTURE_RECOVERY_BACKOFF;
                         }
                         cmd_dirty = true;
                     }
+                }
+                EngineCommand::SetCaptureTransform(transform) => {
+                    state.capture_transform = transform.sanitized();
+                    if let Some(cap) = desktop.as_mut() {
+                        cap.set_transform(state.capture_transform);
+                    }
+                    cmd_dirty = true;
                 }
                 EngineCommand::SetOutputDir(dir) => {
                     if state.can_change_capture_settings() {
@@ -1277,6 +1323,7 @@ fn gpui_engine_loop(
                 &preview,
                 state.selected_display_index(),
                 state.quality,
+                state.capture_transform,
             );
             if desktop.is_none() {
                 next_capture_retry = Instant::now() + CAPTURE_RECOVERY_BACKOFF;
@@ -1360,9 +1407,11 @@ fn open_desktop_capture(
     preview: &PreviewFrameSlot,
     output_index: u32,
     preset: QualityPreset,
+    transform: CaptureTransform,
 ) -> Option<DesktopCapture> {
     match DesktopCapture::new_for_output(gpu, output_index, preset.width(), preset.height()) {
         Ok(mut cap) => {
+            cap.set_transform(transform);
             for _ in 0..5 {
                 if cap.capture_nv12(10).is_err() || cap.has_captured_frame() {
                     break;
@@ -1741,6 +1790,9 @@ struct MiduliveWindowsShell {
     preview_image: Option<Arc<RenderImage>>,
     mic_slider: Entity<SliderState>,
     system_slider: Entity<SliderState>,
+    scale_slider: Entity<SliderState>,
+    offset_x_slider: Entity<SliderState>,
+    offset_y_slider: Entity<SliderState>,
     meter_db: [f32; 6],
     meter_held: [f32; 6],
     last_meter_tick: Instant,
@@ -1806,6 +1858,27 @@ impl MiduliveWindowsShell {
                 .step(0.01)
                 .default_value(state.system_gain)
         });
+        let scale_slider = cx.new(|_| {
+            SliderState::new()
+                .min(CaptureTransform::MIN_SCALE)
+                .max(CaptureTransform::MAX_SCALE)
+                .step(0.01)
+                .default_value(state.capture_transform.scale)
+        });
+        let offset_x_slider = cx.new(|_| {
+            SliderState::new()
+                .min(CaptureTransform::MIN_OFFSET)
+                .max(CaptureTransform::MAX_OFFSET)
+                .step(0.01)
+                .default_value(state.capture_transform.offset_x)
+        });
+        let offset_y_slider = cx.new(|_| {
+            SliderState::new()
+                .min(CaptureTransform::MIN_OFFSET)
+                .max(CaptureTransform::MAX_OFFSET)
+                .step(0.01)
+                .default_value(state.capture_transform.offset_y)
+        });
 
         let subs = vec![
             cx.subscribe(&mic_slider, |this: &mut Self, _, ev: &SliderEvent, cx| {
@@ -1819,6 +1892,24 @@ impl MiduliveWindowsShell {
                     SliderEvent::Change(v) | SliderEvent::Release(v) => v.start(),
                 };
                 this.set_system_gain(gain, cx);
+            }),
+            cx.subscribe(&scale_slider, |this: &mut Self, _, ev: &SliderEvent, cx| {
+                let scale = match ev {
+                    SliderEvent::Change(v) | SliderEvent::Release(v) => v.start(),
+                };
+                this.set_capture_scale(scale, cx);
+            }),
+            cx.subscribe(&offset_x_slider, |this: &mut Self, _, ev: &SliderEvent, cx| {
+                let offset_x = match ev {
+                    SliderEvent::Change(v) | SliderEvent::Release(v) => v.start(),
+                };
+                this.set_capture_offset_x(offset_x, cx);
+            }),
+            cx.subscribe(&offset_y_slider, |this: &mut Self, _, ev: &SliderEvent, cx| {
+                let offset_y = match ev {
+                    SliderEvent::Change(v) | SliderEvent::Release(v) => v.start(),
+                };
+                this.set_capture_offset_y(offset_y, cx);
             }),
         ];
 
@@ -1842,6 +1933,9 @@ impl MiduliveWindowsShell {
             preview_image: None,
             mic_slider,
             system_slider,
+            scale_slider,
+            offset_x_slider,
+            offset_y_slider,
             meter_db: [FLOOR_DB; 6],
             meter_held: [FLOOR_DB; 6],
             last_meter_tick: Instant::now(),
@@ -1957,6 +2051,42 @@ impl MiduliveWindowsShell {
         self.state.set_mic_gain(gain);
         self.send_cmd(EngineCommand::SetMicGain(self.state.mic_gain));
         persist_shell_config(&self.state);
+        cx.notify();
+    }
+
+    fn set_capture_scale_mode(&mut self, mode: CaptureScaleMode, cx: &mut Context<Self>) {
+        if self.state.capture_transform.mode != mode {
+            self.state.set_capture_scale_mode(mode);
+            self.send_cmd(EngineCommand::SetCaptureTransform(self.state.capture_transform));
+            cx.notify();
+        }
+    }
+
+    fn set_capture_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
+        self.state.set_capture_scale(scale);
+        self.send_cmd(EngineCommand::SetCaptureTransform(self.state.capture_transform));
+        cx.notify();
+    }
+
+    fn set_capture_offset_x(&mut self, offset_x: f32, cx: &mut Context<Self>) {
+        self.state.set_capture_offset_x(offset_x);
+        self.send_cmd(EngineCommand::SetCaptureTransform(self.state.capture_transform));
+        cx.notify();
+    }
+
+    fn set_capture_offset_y(&mut self, offset_y: f32, cx: &mut Context<Self>) {
+        self.state.set_capture_offset_y(offset_y);
+        self.send_cmd(EngineCommand::SetCaptureTransform(self.state.capture_transform));
+        cx.notify();
+    }
+
+    fn reset_capture_transform(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.reset_capture_transform();
+        let t = self.state.capture_transform;
+        self.scale_slider.update(cx, |s, cx| s.set_value(t.scale, window, cx));
+        self.offset_x_slider.update(cx, |s, cx| s.set_value(t.offset_x, window, cx));
+        self.offset_y_slider.update(cx, |s, cx| s.set_value(t.offset_y, window, cx));
+        self.send_cmd(EngineCommand::SetCaptureTransform(t));
         cx.notify();
     }
 
@@ -2824,6 +2954,35 @@ impl Render for MiduliveWindowsShell {
         );
 
         // --- Columna 2: FUENTES ---
+        let transform = self.state.capture_transform;
+        let scale_pct = (transform.scale * 100.0).round() as i32;
+        let offset_x_pct = (transform.offset_x * 100.0).round() as i32;
+        let offset_y_pct = (transform.offset_y * 100.0).round() as i32;
+        let transform_is_default = transform.is_default();
+
+        let scale_mode_pill = |mode: CaptureScaleMode, id: &'static str, label: &'static str| {
+            let selected = transform.mode == mode;
+            div()
+                .id(id)
+                .flex_1()
+                .h(px(24.))
+                .px_2()
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(if selected { palette::accent() } else { theme.border })
+                .bg(if selected { palette::row_selected() } else { theme.muted })
+                .cursor_pointer()
+                .when(!selected, |el| el.hover(|s| s.bg(palette::row_hover())))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .font_medium()
+                .text_color(if selected { theme.foreground } else { theme.muted_foreground })
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_capture_scale_mode(mode, cx)))
+        };
+
         let sources_panel = dock_panel(
             "Fuentes",
             "Sources",
@@ -2838,6 +2997,7 @@ impl Render for MiduliveWindowsShell {
             ),
             v_flex()
                 .size_full()
+                .overflow_y_scrollbar()
                 .p_1p5()
                 .gap_1p5()
                 .child(
@@ -2872,6 +3032,107 @@ impl Render for MiduliveWindowsShell {
                             .on_click(cx.listener(|this, _, _, cx| this.cycle_display(cx))),
                     )
                 })
+                .child(div().h(px(1.)).mx_1().bg(theme.border))
+                .child(
+                    v_flex()
+                        .px_1()
+                        .gap_1p5()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme.muted_foreground)
+                                        .child(tr("Encuadre", "Framing")),
+                                )
+                                .child(
+                                    Button::new("reset-capture-transform")
+                                        .ghost()
+                                        .xsmall()
+                                        .disabled(transform_is_default)
+                                        .icon(AppIcon::RotateCcw.icon())
+                                        .label(tr("Reset", "Reset"))
+                                        .tooltip(tr(
+                                            "Restablecer encuadre (Fit · 100% · 0,0)",
+                                            "Reset framing (Fit · 100% · 0,0)",
+                                        ))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.reset_capture_transform(window, cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .child(scale_mode_pill(
+                                    CaptureScaleMode::Fit,
+                                    "capture-mode-fit",
+                                    tr("Fit (Ajustar)", "Fit"),
+                                ))
+                                .child(scale_mode_pill(
+                                    CaptureScaleMode::Fill,
+                                    "capture-mode-fill",
+                                    tr("Fill (Rellenar)", "Fill"),
+                                )),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .text_xs()
+                                        .child(div().text_color(theme.muted_foreground).child(tr("Escala", "Scale")))
+                                        .child(
+                                            div()
+                                                .text_color(theme.foreground)
+                                                .font_features(tabular_figures())
+                                                .child(format!("{scale_pct}%")),
+                                        ),
+                                )
+                                .child(Slider::new(&self.scale_slider)),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .text_xs()
+                                        .child(div().text_color(theme.muted_foreground).child(tr("Posición X", "Position X")))
+                                        .child(
+                                            div()
+                                                .text_color(theme.foreground)
+                                                .font_features(tabular_figures())
+                                                .child(format!("{offset_x_pct:+}%")),
+                                        ),
+                                )
+                                .child(Slider::new(&self.offset_x_slider)),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .text_xs()
+                                        .child(div().text_color(theme.muted_foreground).child(tr("Posición Y", "Position Y")))
+                                        .child(
+                                            div()
+                                                .text_color(theme.foreground)
+                                                .font_features(tabular_figures())
+                                                .child(format!("{offset_y_pct:+}%")),
+                                        ),
+                                )
+                                .child(Slider::new(&self.offset_y_slider)),
+                        ),
+                )
                 .child(
                     h_flex()
                         .px_2()
@@ -3378,7 +3639,7 @@ impl Render for MiduliveWindowsShell {
                     )
                     .child(
                         div()
-                            .w(px(236.))
+                            .w(px(268.))
                             .h_full()
                             .border_r_1()
                             .border_color(theme.border)
@@ -3481,11 +3742,11 @@ pub fn run_with_options(force_mic: bool) {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppAssets, AppIcon, AssetSource, AudioDeviceInfo, AudioFlow, DisplayInfo, FLOOR_DB,
-        GpuiRecorderState, MIN_START_FREE_BYTES, MixerPeaks, PREVIEW_HEIGHT, PREVIEW_WIDTH,
-        PathBuf, QualityPreset, RecordingPhase, compute_meter_peaks, follow_db,
-        format_duration_hms, format_gain_db, format_megabytes, hold_db, meter_fraction,
-        meter_segments, palette, peak_ratio, to_db,
+        AppAssets, AppIcon, AssetSource, AudioDeviceInfo, AudioFlow, CaptureScaleMode,
+        CaptureTransform, DisplayInfo, FLOOR_DB, GpuiRecorderState, MIN_START_FREE_BYTES,
+        MixerPeaks, PREVIEW_HEIGHT, PREVIEW_WIDTH, PathBuf, QualityPreset, RecordingPhase,
+        compute_meter_peaks, follow_db, format_duration_hms, format_gain_db, format_megabytes,
+        hold_db, meter_fraction, meter_segments, palette, peak_ratio, to_db,
     };
 
     fn sample_displays() -> Vec<DisplayInfo> {
@@ -3761,7 +4022,7 @@ mod tests {
 
     #[test]
     fn live_idle_meter_peaks_and_audio_device_selection_work() {
-        assert_eq!((PREVIEW_WIDTH, PREVIEW_HEIGHT), (1280, 720));
+        assert_eq!((PREVIEW_WIDTH, PREVIEW_HEIGHT), (1920, 1080));
 
         let mut st = GpuiRecorderState::new(
             "Test GPU".to_string(),
@@ -3823,5 +4084,38 @@ mod tests {
         assert!(st.set_output_dir("D:\\Recordings".to_string(), Some(MIN_START_FREE_BYTES * 3)));
         assert_eq!(st.output_dir, "D:\\Recordings");
         assert!(!st.set_output_dir("   ".to_string(), None));
+    }
+
+    #[test]
+    fn capture_transform_controls_clamp_and_reset_in_real_time() {
+        let mut st = GpuiRecorderState::new(
+            "Test GPU".to_string(),
+            sample_displays(),
+            "C:\\Videos".to_string(),
+            Some(MIN_START_FREE_BYTES * 2),
+            true,
+            true,
+        );
+        assert_eq!(st.capture_transform, CaptureTransform::default());
+        assert!(st.capture_transform.is_default());
+
+        // Los ajustes de encuadre funcionan tanto en reposo como durante una grabación activa.
+        st.begin_recording().expect("recording should start");
+        st.set_capture_scale_mode(CaptureScaleMode::Fill);
+        st.set_capture_scale(3.5);
+        st.set_capture_offset_x(-2.0);
+        st.set_capture_offset_y(0.45);
+        assert_eq!(st.capture_transform.mode, CaptureScaleMode::Fill);
+        assert_eq!(st.capture_transform.scale, CaptureTransform::MAX_SCALE);
+        assert_eq!(st.capture_transform.offset_x, CaptureTransform::MIN_OFFSET);
+        assert!((st.capture_transform.offset_y - 0.45).abs() < 1e-6);
+        assert!(!st.capture_transform.is_default());
+
+        st.set_capture_scale(0.05);
+        assert_eq!(st.capture_transform.scale, CaptureTransform::MIN_SCALE);
+
+        st.reset_capture_transform();
+        assert_eq!(st.capture_transform, CaptureTransform::default());
+        assert!(st.capture_transform.is_default());
     }
 }
