@@ -2597,7 +2597,9 @@ fn source_rect_on_canvas(
     )
 }
 
-/// Hit-test de fuentes visibles y desbloqueadas de frente hacia atrás (`scene.sources` orden UI).
+/// Hit-test de fuentes visibles de frente hacia atrás (`scene.sources` orden UI).
+/// Si la fuente más al frente bajo el cursor está bloqueada con candado, absorbe el clic
+/// (devuelve `None`) para evitar agarrar o mover accidentalmente una capa de atrás.
 fn hit_test_scene_source(
     scene: &Scene,
     canvas: CanvasId,
@@ -2607,12 +2609,12 @@ fn hit_test_scene_source(
     live_sizes: Option<&HashMap<u64, (u32, u32)>>,
 ) -> Option<u64> {
     for src in &scene.sources {
-        if !src.visible || src.locked {
+        if !src.visible {
             continue;
         }
         let rect = source_rect_on_canvas(src, canvas, desktop_size, canvas_size, live_sizes);
         if point_in_capture_rect(pos, rect) {
-            return Some(src.id);
+            return if src.locked { None } else { Some(src.id) };
         }
     }
     None
@@ -6490,46 +6492,211 @@ impl Render for MiduliveWindowsShell {
             })
             .collect();
 
-        let add_source_bar = self.show_add_source_menu.then(|| {
-            let presets = [
-                SourcePreset::Background,
-                SourcePreset::Display,
-                SourcePreset::Window,
-                SourcePreset::Camera,
-                SourcePreset::Logo,
-                SourcePreset::Title,
-                SourcePreset::Checklist,
-                SourcePreset::Chat,
+        let add_source_modal = self.show_add_source_menu.then(|| {
+            let capture_presets = [
+                (
+                    SourcePreset::Display,
+                    tr("Monitor completo (DXGI GPU)", "Full display (DXGI GPU)"),
+                ),
+                (
+                    SourcePreset::Window,
+                    tr("App o juego específico (WGC)", "Specific app or game (WGC)"),
+                ),
+                (
+                    SourcePreset::Camera,
+                    tr("Webcam (Media Foundation)", "Webcam (Media Foundation)"),
+                ),
             ];
-            v_flex()
-                .p_1p5()
-                .gap_1()
-                .rounded(theme.radius)
-                .bg(theme.muted)
-                .border_1()
-                .border_color(palette::accent().opacity(0.5))
+            let overlay_presets = [
+                (
+                    SourcePreset::Logo,
+                    tr("Imagen PNG / JPG / SVG", "PNG / JPG / SVG image"),
+                ),
+                (
+                    SourcePreset::Title,
+                    tr("Banner inferior con texto", "Lower-third text banner"),
+                ),
+                (
+                    SourcePreset::Checklist,
+                    tr("Lista de objetivos en vivo", "Live stream task list"),
+                ),
+                (
+                    SourcePreset::Chat,
+                    tr("Panel de chat en pantalla", "On-screen chat panel"),
+                ),
+                (
+                    SourcePreset::Background,
+                    tr("Color sólido o gradiente", "Solid color or gradient"),
+                ),
+            ];
+
+            let make_card = |preset: SourcePreset, desc: &'static str| {
+                h_flex()
+                    .id(SharedString::from(format!("add-preset-{preset:?}")))
+                    .w(px(214.))
+                    .px_3()
+                    .py_2p5()
+                    .gap_2p5()
+                    .items_center()
+                    .rounded(theme.radius)
+                    .bg(theme.muted)
+                    .border_1()
+                    .border_color(theme.border)
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(palette::accent()).bg(palette::row_selected()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.add_source(preset, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(30.))
+                            .h(px(30.))
+                            .flex_none()
+                            .rounded(theme.radius)
+                            .bg(theme.background)
+                            .border_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                source_preset_icon(preset)
+                                    .icon()
+                                    .small()
+                                    .text_color(palette::accent()),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .truncate()
+                                    .child(source_preset_label(preset)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme.muted_foreground)
+                                    .truncate()
+                                    .child(desc),
+                            ),
+                    )
+            };
+
+            div()
+                .id("add-source-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x050609B8))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_6()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_add_source_menu = false;
+                    cx.notify();
+                }))
                 .child(
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(theme.muted_foreground)
-                        .child(tr("Añadir fuente:", "Add source:")),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .children(presets.into_iter().map(|preset| {
-                            Button::new(SharedString::from(format!("add-preset-{preset:?}")))
-                                .outline()
-                                .xsmall()
-                                .icon(source_preset_icon(preset).icon())
-                                .label(source_preset_label(preset))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.add_source(preset, window, cx);
-                                }))
-                        })),
+                    v_flex()
+                        .id("add-source-card")
+                        .w(px(486.))
+                        .rounded(theme.radius_lg)
+                        .bg(theme.popover)
+                        .border_1()
+                        .border_color(theme.border)
+                        .shadow_lg()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            h_flex()
+                                .px_5()
+                                .py_3p5()
+                                .justify_between()
+                                .items_center()
+                                .border_b_1()
+                                .border_color(theme.border)
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            Icon::new(IconName::Plus)
+                                                .small()
+                                                .text_color(palette::accent()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_semibold()
+                                                .text_color(theme.foreground)
+                                                .child(tr("Añadir fuente", "Add source")),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("close-add-source-modal")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Close)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_add_source_menu = false;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .p_5()
+                                .gap_4()
+                                .child(
+                                    v_flex()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .font_semibold()
+                                                .text_color(theme.muted_foreground)
+                                                .child(tr("CAPTURA", "CAPTURE")),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap_2p5()
+                                                .children(
+                                                    capture_presets
+                                                        .into_iter()
+                                                        .map(|(p, d)| make_card(p, d)),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    v_flex()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .font_semibold()
+                                                .text_color(theme.muted_foreground)
+                                                .child(tr("OVERLAYS", "OVERLAYS")),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap_2p5()
+                                                .children(
+                                                    overlay_presets
+                                                        .into_iter()
+                                                        .map(|(p, d)| make_card(p, d)),
+                                                ),
+                                        ),
+                                ),
+                        ),
                 )
         });
 
@@ -6604,9 +6771,10 @@ impl Render for MiduliveWindowsShell {
             v_flex()
                 .size_full()
                 .overflow_y_scrollbar()
-                .p_1()
+                .pl_1()
+                .pr_3()
+                .py_1()
                 .gap_0p5()
-                .children(add_source_bar)
                 .children(source_rows),
             &theme,
         );
@@ -7508,9 +7676,10 @@ impl Render for MiduliveWindowsShell {
                                 .into_any_element()
                         } else {
                             v_flex()
-                                .gap_1()
-                                .max_h(px(240.))
+                                .gap_1p5()
+                                .max_h(px(260.))
                                 .overflow_y_scrollbar()
+                                .pr_3()
                                 .children(windows.into_iter().enumerate().map(|(idx, win)| {
                                     let selected = win.hwnd_id == cur_hwnd;
                                     let win_hwnd = win.hwnd_id;
@@ -7518,9 +7687,9 @@ impl Render for MiduliveWindowsShell {
                                     let dims = format!("{}×{}", win.width, win.height);
                                     h_flex()
                                         .id(SharedString::from(format!("ed-win-{idx}")))
-                                        .px_2p5()
-                                        .py_1p5()
-                                        .gap_2()
+                                        .px_3()
+                                        .py_2()
+                                        .gap_2p5()
                                         .items_center()
                                         .rounded(theme.radius)
                                         .border_1()
@@ -7962,8 +8131,8 @@ impl Render for MiduliveWindowsShell {
                     .child(
                         v_flex()
                             .id("source-editor-card")
-                            .w(px(460.))
-                            .max_h(px(560.))
+                            .w(px(500.))
+                            .max_h(px(580.))
                             .rounded(theme.radius_lg)
                             .bg(theme.popover)
                             .border_1()
@@ -7973,8 +8142,8 @@ impl Render for MiduliveWindowsShell {
                             .child(
                                 h_flex()
                                     .flex_none()
-                                    .px_4()
-                                    .py_3()
+                                    .px_5()
+                                    .py_3p5()
                                     .justify_between()
                                     .items_center()
                                     .border_b_1()
@@ -8013,14 +8182,14 @@ impl Render for MiduliveWindowsShell {
                                     .flex_1()
                                     .min_h_0()
                                     .overflow_y_scrollbar()
-                                    .p_4()
+                                    .p_5()
                                     .child(body),
                             )
                             .child(
                                 h_flex()
                                     .flex_none()
-                                    .px_4()
-                                    .py_2p5()
+                                    .px_5()
+                                    .py_3()
                                     .justify_end()
                                     .border_t_1()
                                     .border_color(theme.border)
@@ -8118,6 +8287,7 @@ impl Render for MiduliveWindowsShell {
             .child(status_bar)
             .children(settings_modal)
             .children(rename_scene_modal)
+            .children(add_source_modal)
             .children(source_editor_modal)
     }
 }
@@ -8773,7 +8943,7 @@ mod tests {
             Some(logo_id)
         );
 
-        // Locking Logo skips it in hit-test so click falls through to layer behind it.
+        // Locking a foreground source absorbs the click so it never grabs/moves layers behind it.
         assert!(mgr.toggle_source_locked(logo_id));
         let behind = hit_test_scene_source(
             mgr.active_scene(),
@@ -8783,7 +8953,7 @@ mod tests {
             (1920, 1080),
             None,
         );
-        assert_ne!(behind, Some(logo_id));
+        assert_eq!(behind, None);
 
         // 3. Layout drag move & resize work on Vertical 9:16 canvas too.
         let start = mgr.active_scene().source(title_id).unwrap().layout(CanvasId::Vertical);
