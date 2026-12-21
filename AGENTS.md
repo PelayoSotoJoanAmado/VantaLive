@@ -16,16 +16,20 @@ Guía operativa para agentes trabajando en el port de **Midulive** (Rust, origin
 
 ## 2. Principios de ingeniería (estilo `pstack`)
 1. **Inspecciona antes de editar:** lee `docs/WINDOWS_ROADMAP.md`, revisa `git log -n 5 --oneline` y corre scripts de diagnóstico antes de proponer cambios. Al cerrar un hito, marca `[x]` en `docs/WINDOWS_ROADMAP.md`.
-2. **Separa lo determinista de lo no determinista:** nunca escanees manualmente 50 archivos si existe un script en `.agents/skills/*/scripts/`. Usa scripts para inventarios, compilación y tests; reserva el razonamiento para diseño de `trait`s y debugging.
-3. **Verificación obligatoria (`VERIFY`):** ninguna tarea está terminada sin verificación ejecutable (`cargo check`, `cargo test`, o salida real de un script de verificación). Si el toolchain de Rust aún no está instalado, repórtalo explícitamente en vez de asumir que compila.
-4. **Cambios incrementales y limpios:** arregla causas raíz, no parches superficiales. Mantén los diffs pequeños y enfocados por fase.
-5. **Licencia y marca:** este repo es GPL-3.0 con términos adicionales (`NOTICE.md`, `TRADEMARKS.md`). Cualquier distribución de fork debe acreditar *"Based on Midulive by midudev"* y usar nombre e ícono propios.
+2. **Alinea antes de picar código (`in-your-own-words`):** ante pedidos ambiguos o con varios cambios de UX, resume el plan en tus propias palabras y confirma antes de editar.
+3. **Separa lo determinista de lo no determinista:** nunca escanees manualmente 50 archivos si existe un script en `.agents/skills/*/scripts/`. Usa scripts para inventarios, compilación y tests; reserva el razonamiento para diseño de `trait`s y debugging.
+4. **Escalera de verificación obligatoria (`VERIFY` + `show-me-your-work`):** ninguna tarea está terminada sin evidencia ejecutable del nivel adecuado (siempre el más barato que pruebe realmente el cambio):
+   - **Nivel 1 (lógica / backend / refactor):** `python .agents/skills/verify-midulive/scripts/verify.py --doctor --unit` (`0` warnings, `0` errores de `clippy::undocumented_unsafe_blocks`, tests en verde).
+   - **Nivel 2 (UI / modales / tipografía / colores / compositor):** Nivel 1 + captura real `.png` de la ventana abierta inspeccionada visualmente con `read_file`.
+   - **Nivel 3 (movimiento / drag / vídeo A/V / encoder):** Nivel 1 + `verify.py --all` (MP4 binario verificado) o clip corto `.mp4` (3–5 s a `1 FPS`) inspeccionado con `read_file`.
+5. **Cambios incrementales y limpios:** arregla causas raíz, no parches superficiales. Mantén los diffs pequeños y enfocados por fase.
+6. **Licencia y marca:** este repo es GPL-3.0 con términos adicionales (`NOTICE.md`, `TRADEMARKS.md`). El fork se llama **Val-Live**, usa `resources/icons/val-live.svg` y acredita *"Based on Midulive by midudev (https://github.com/midudev/midulive)"*.
 
 ## 3. Convenciones del código
 - **Idioma en UI:** toda cadena visible usa `tr("Español", "English")` o `trf!(...)`. Logs y CLI (`--selftest`) van en inglés.
-- **Comandos de verificación (cuando Rust esté instalado):**
-  - `cargo check --workspace`
-  - `cargo test`
-  - `cargo clippy -p midulive-platform -- -W clippy::undocumented_unsafe_blocks`
+- **Comandos de verificación:**
+  - Rápido: `python .agents/skills/verify-midulive/scripts/verify.py --doctor --unit`
+  - Completo (hitos / release): `python .agents/skills/verify-midulive/scripts/verify.py --all`
+  - Clippy unsafe: `cargo clippy -p midulive-platform --all-targets -- -D clippy::undocumented_unsafe_blocks`
 - **Auditoría determinista de acoplamiento macOS:**
   - `python .agents/skills/macos-port-audit/scripts/audit_macos_coupling.py`

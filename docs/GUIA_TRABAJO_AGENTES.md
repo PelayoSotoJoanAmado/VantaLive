@@ -108,6 +108,28 @@ Lo que medimos en la práctica en esta sesión:
    - Un chat nuevo limpio para ejecutar cada hito grande (evita reenviar 100k tokens de logs viejos en cada tool call y evita *context rot*).
 2. **Nunca edites el mismo repo desde dos chats a la vez:** espera a que el chat ejecutor haga su commit local antes de que otro chat modifique archivos en la misma carpeta.
 3. **Ramas locales como "puntos de guardado":** crea siempre una rama local (ej. `git checkout -b mi-feature`) para poder volver atrás en 1 segundo si un experimento no convence.
+4. **Usa `in-your-own-words` antes de cambios ambiguos:** si un pedido tiene varios retoques de UX o requisitos largos, pídele al agente que resuma tu objetivo en sus propias palabras antes de tocar código; atrapa malentendidos en 1 turno.
+
+### La Pirámide Invertida de Confianza (Lauren Tan / `pstack`)
+Invierte la mayor parte del esfuerzo arriba (donde la máquina impide errores) y reduce el cuello de botella humano abajo:
+
+```text
+[══════════════════════════════════════════]  1. CODEBASE, TIPOS Y LINTERS (determinista)
+      [══════════════════════════════]        2. VERIFICACIÓN EJECUTABLE (tests + evidencia real)
+            [══════════════════]              3. REGLAS EN PROSA (AGENTS.md + pocas skills)
+                   [════]                     4. HUMAN REVIEW (auditas evidencia y producto)
+```
+
+- Cada vez que un agente cometa un error repetible, súbelo de nivel: conviértelo en un tipo, un lint o un check en tu script de verificación en vez de añadir más prosa al `AGENTS.md`.
+
+### Escalera de Verificación (`VERIFY` + `show-me-your-work`)
+Elige siempre el nivel más económico que **pruebe de verdad** el cambio:
+
+| Tipo de cambio | Evidencia mínima obligatoria | Coste en tokens |
+| :--- | :--- | :--- |
+| **Nivel 1 — Lógica / backend / refactor** | Compilación + linter (`clippy`/`eslint`) + unit tests / CLI | Mínimo |
+| **Nivel 2 — UI / botones / fuentes / colores** | Nivel 1 + **1–2 screenshots `.png`** reales inspeccionadas con `read_file` | Bajo (~1–2 imágenes; ahorra vueltas) |
+| **Nivel 3 — Movimiento / drag / animaciones / vídeo A/V** | Nivel 1 + **clip corto `.mp4` (3–5 s a 1 FPS)** inspeccionado con `read_file` | Medio (solo 3–5 frames; nunca vídeos largos) |
 
 ---
 
@@ -120,13 +142,15 @@ Cuando más adelante quieras entender el motor por dentro (sin prisa):
 
 ---
 
-## 7. Referencia de tu proyecto actual (`Midulive Windows`)
+## 7. Referencia de tu proyecto actual (`Val-Live` — Windows Port)
 
-- **Rama local:** `windows-port` (último commit verificado: `c663f6c`).
+- **Repositorio propio:** `origin` → `Val-Live` (fork GPL-3.0 con atribución a Midulive en `NOTICE.md` y pestaña *Acerca de*).
+- **Rama local:** `windows-port` (Roadmap Hito 1 → Hito 5.3 completado al 100%, verificado en `4a5ea49` con preview 100% zero-copy `PaintSurface` DXGI).
 - **Archivos clave del sistema agéntico ya creados en el repo:**
   - `AGENTS.md`
   - `docs/WINDOWS_ROADMAP.md`
   - `docs/WINDOWS_UI_PLAN.md`
   - `.agents/skills/macos-port-audit/`
   - `.agents/skills/verify-midulive/`
+  - `.agents/skills/in-your-own-words/` (+ paquete curado `pstack`: `interrogate`, `show-me-your-work`, `architect`, `arena`, `tdd`, `unslop`, `create-verification-skill`, `maintain-verification-skill`)
 - **Tip Windows + Antivirus:** excluye `target\` y `dist\` en tu antivirus (ej. Avast CyberCapture) para que `cargo run` abra en < 1 segundo sin congelamientos de sandbox.
