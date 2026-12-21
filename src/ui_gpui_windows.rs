@@ -6700,12 +6700,10 @@ impl MiduliveWindowsShell {
             return;
         }
         self.state.replay_buffer_secs = secs;
-        if self.state.replay_buffer_enabled {
-            self.send_cmd(EngineCommand::SetReplayBuffer {
-                enabled: true,
-                secs,
-            });
-        }
+        self.send_cmd(EngineCommand::SetReplayBuffer {
+            enabled: self.state.replay_buffer_enabled,
+            secs,
+        });
         persist_shell_config(&self.state, &self.destinations, self.language);
         cx.notify();
     }
