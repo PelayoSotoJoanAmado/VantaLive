@@ -618,6 +618,8 @@ impl VideoOutputConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SimpleOutputPreset {
     GamingValorant,
+    GamingChill,
+    GamingUltraLight,
     Balanced,
     HighQuality,
     UltraYouTube,
@@ -626,8 +628,10 @@ pub enum SimpleOutputPreset {
 }
 
 impl SimpleOutputPreset {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::GamingValorant,
+        Self::GamingChill,
+        Self::GamingUltraLight,
         Self::Balanced,
         Self::HighQuality,
         Self::UltraYouTube,
@@ -638,6 +642,8 @@ impl SimpleOutputPreset {
     pub fn title(self) -> &'static str {
         match self {
             Self::GamingValorant => "Gaming / Valorant",
+            Self::GamingChill => tr("Gaming Chill (1080p ligero)", "Gaming Chill (light 1080p)"),
+            Self::GamingUltraLight => tr("Gaming Ultra-Light (720p60)", "Gaming Ultra-Light (720p60)"),
             Self::Balanced => tr("Equilibrado", "Balanced"),
             Self::HighQuality => tr("Alta calidad", "High quality"),
             Self::UltraYouTube => "Ultra / YouTube",
@@ -651,6 +657,14 @@ impl SimpleOutputPreset {
             Self::GamingValorant => tr(
                 "1920×1080 · 60 fps · 10,000 kbps · HEVC (H.265) HW (~45% menos espacio) · Pausa preview",
                 "1920×1080 · 60 fps · 10,000 kbps · HEVC (H.265) HW (~45% smaller) · Pause preview",
+            ),
+            Self::GamingChill => tr(
+                "1920×1080 · 60 fps · 5,500 kbps · HEVC HW (~2.4 GB/h, sesiones largas) · Pausa preview",
+                "1920×1080 · 60 fps · 5,500 kbps · HEVC HW (~2.4 GB/h, long sessions) · Pause preview",
+            ),
+            Self::GamingUltraLight => tr(
+                "1280×720 · 60 fps · 4,000 kbps · HEVC HW (~1.8 GB/h, mínimo uso VRAM) · Pausa preview",
+                "1280×720 · 60 fps · 4,000 kbps · HEVC HW (~1.8 GB/h, lowest VRAM load) · Pause preview",
             ),
             Self::Balanced => "1920×1080 · 60 fps · 8,000 kbps · H.264 HW",
             Self::HighQuality => "1920×1080 · 60 fps · 20,000 kbps · H.264 HW",
@@ -669,6 +683,8 @@ impl SimpleOutputPreset {
     pub fn badge(self) -> Option<&'static str> {
         match self {
             Self::GamingValorant => Some(tr("0% pérdida FPS", "0% FPS loss")),
+            Self::GamingChill => Some(tr("Sesiones largas", "Long sessions")),
+            Self::GamingUltraLight => Some(tr("Mínimo consumo", "Lowest load")),
             Self::UltraYouTube => Some("HEVC"),
             Self::MaxEditing => Some("1440p60"),
             _ => None,
@@ -683,6 +699,24 @@ impl SimpleOutputPreset {
                 fps: 60,
                 video_bitrate_kbps: 10_000,
                 audio_bitrate_kbps: 160,
+                use_native_resolution: false,
+                hevc: true,
+            },
+            Self::GamingChill => VideoOutputConfig {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                video_bitrate_kbps: 5_500,
+                audio_bitrate_kbps: 160,
+                use_native_resolution: false,
+                hevc: true,
+            },
+            Self::GamingUltraLight => VideoOutputConfig {
+                width: 1280,
+                height: 720,
+                fps: 60,
+                video_bitrate_kbps: 4_000,
+                audio_bitrate_kbps: 128,
                 use_native_resolution: false,
                 hevc: true,
             },
@@ -735,7 +769,10 @@ impl SimpleOutputPreset {
     }
 
     pub const fn pause_preview_on_record(self) -> bool {
-        matches!(self, Self::GamingValorant)
+        matches!(
+            self,
+            Self::GamingValorant | Self::GamingChill | Self::GamingUltraLight
+        )
     }
 
     pub fn matches(self, video: VideoOutputConfig, pause_preview_on_record: bool) -> bool {
