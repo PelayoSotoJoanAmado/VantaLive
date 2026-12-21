@@ -6,11 +6,14 @@
 //!
 //! 100% Rust seguro (`#![forbid(unsafe_code)]`). Modo por defecto en Windows (`cargo run`).
 
-use crate::config::Config;
+use crate::config::{Config, RecordCodec};
 use crate::engine::flv::{self, StreamInfo};
 use crate::engine::output::{Headers, OutputWorkers};
 use crate::engine::recorder::Recorder;
-use crate::engine::voice::{ClipDetector, LIMITER_LOOKAHEAD, Limiter, VoiceChain};
+use crate::engine::voice::{
+    ClipDetector, LIMITER_LOOKAHEAD, Limiter, NOISE_GATE_DEFAULT_THRESHOLD_DB,
+    NOISE_GATE_MAX_THRESHOLD_DB, NOISE_GATE_MIN_THRESHOLD_DB, VoiceChain,
+};
 use crate::i18n::{self, Language, tr};
 use crate::overlay_raster::{
     BACKGROUND_PRESETS, CanvasId, ChatMessage, ChecklistItem, LayerLayout, Scene, SceneManager,
@@ -70,6 +73,36 @@ const DEFAULT_AUDIO_KBPS: u32 = 160;
 const VIDEO_BITRATE_MIN_KBPS: u32 = 2_000;
 const VIDEO_BITRATE_MAX_KBPS: u32 = 30_000;
 const VIDEO_BITRATE_STEP_KBPS: u32 = 500;
+/// Ganancia máxima del micrófono: +20 dB (`10.0x`), siempre protegida por `Limiter`.
+const MIC_GAIN_MAX: f32 = 10.0;
+const SYSTEM_GAIN_MAX: f32 = 1.5;
+
+/// Mapea posición del slider del micrófono (`0.0..=1.0`) a ganancia lineal (`0.0..=10.0`):
+/// `0.0..=0.5` lineal `0.0..=1.0` (hasta 0 dB) y `0.5..=1.0` logarítmico `0 dB..=+20 dB`.
+fn slider_to_mic_gain(pos: f32) -> f32 {
+    let t = pos.clamp(0.0, 1.0);
+    if t <= 0.5 {
+        t * 2.0
+    } else {
+        let db = (t - 0.5) * 40.0; // 0..=20 dB
+        10f32.powf(db / 20.0).min(MIC_GAIN_MAX)
+    }
+}
+
+/// Inversa de `slider_to_mic_gain`: ganancia lineal (`0.0..=10.0`) a posición (`0.0..=1.0`).
+fn mic_gain_to_slider(gain: f32) -> f32 {
+    let g = if gain.is_finite() {
+        gain.clamp(0.0, MIC_GAIN_MAX)
+    } else {
+        1.0
+    };
+    if g <= 1.0 {
+        g * 0.5
+    } else {
+        let db = (20.0 * g.log10()).clamp(0.0, 20.0);
+        0.5 + db / 40.0
+    }
+}
 const VIDEO_RESOLUTIONS: [(u32, u32, &str); 4] = [
     (1280, 720, "1280×720 (720p)"),
     (1920, 1080, "1920×1080 (1080p)"),
@@ -496,6 +529,8 @@ pub struct VideoOutputConfig {
     pub video_bitrate_kbps: u32,
     pub audio_bitrate_kbps: u32,
     pub use_native_resolution: bool,
+    /// `true` para grabar con HEVC (H.265) hardware (con fallback automático a H.264).
+    pub hevc: bool,
 }
 
 impl Default for VideoOutputConfig {
@@ -513,6 +548,7 @@ impl VideoOutputConfig {
             video_bitrate_kbps: preset.video_bitrate_kbps(),
             audio_bitrate_kbps: preset.audio_bitrate_kbps(),
             use_native_resolution: false,
+            hevc: false,
         }
     }
 
@@ -537,6 +573,7 @@ impl VideoOutputConfig {
                 .clamp(VIDEO_BITRATE_MIN_KBPS, VIDEO_BITRATE_MAX_KBPS),
             audio_bitrate_kbps,
             use_native_resolution: self.use_native_resolution,
+            hevc: self.hevc,
         }
     }
 
@@ -554,8 +591,9 @@ impl VideoOutputConfig {
     }
 
     pub fn summary(self) -> String {
+        let codec = if self.hevc { "HEVC HW" } else { "H.264 HW" };
         format!(
-            "H.264 HW · {} kbps · {} fps · AAC {} kbps",
+            "{codec} · {} kbps · {} fps · AAC {} kbps",
             self.video_bitrate_kbps, self.fps, self.audio_bitrate_kbps
         )
     }
@@ -590,8 +628,8 @@ impl SimpleOutputPreset {
     pub fn subtitle(self) -> &'static str {
         match self {
             Self::GamingValorant => tr(
-                "1920×1080 · 60 fps · 14,000 kbps · H.264 HW · Pausa preview al grabar/minimizar",
-                "1920×1080 · 60 fps · 14,000 kbps · H.264 HW · Pause preview on record/minimize",
+                "1920×1080 · 60 fps · 10,000 kbps · HEVC (H.265) HW (~45% menos espacio) · Pausa preview",
+                "1920×1080 · 60 fps · 10,000 kbps · HEVC (H.265) HW (~45% smaller) · Pause preview",
             ),
             Self::Balanced => "1920×1080 · 60 fps · 8,000 kbps · H.264 HW",
             Self::HighQuality => "1920×1080 · 60 fps · 20,000 kbps · H.264 HW",
@@ -612,9 +650,10 @@ impl SimpleOutputPreset {
                 width: 1920,
                 height: 1080,
                 fps: 60,
-                video_bitrate_kbps: 14_000,
+                video_bitrate_kbps: 10_000,
                 audio_bitrate_kbps: 160,
                 use_native_resolution: false,
+                hevc: true,
             },
             Self::Balanced => VideoOutputConfig {
                 width: 1920,
@@ -623,6 +662,7 @@ impl SimpleOutputPreset {
                 video_bitrate_kbps: 8_000,
                 audio_bitrate_kbps: 160,
                 use_native_resolution: false,
+                hevc: false,
             },
             Self::HighQuality => VideoOutputConfig {
                 width: 1920,
@@ -631,6 +671,7 @@ impl SimpleOutputPreset {
                 video_bitrate_kbps: 20_000,
                 audio_bitrate_kbps: 192,
                 use_native_resolution: false,
+                hevc: false,
             },
             Self::Light => VideoOutputConfig {
                 width: 1280,
@@ -639,6 +680,7 @@ impl SimpleOutputPreset {
                 video_bitrate_kbps: 4_000,
                 audio_bitrate_kbps: 128,
                 use_native_resolution: false,
+                hevc: false,
             },
         }
     }
@@ -654,6 +696,7 @@ impl SimpleOutputPreset {
             && video.height == cfg.height
             && video.fps == cfg.fps
             && video.video_bitrate_kbps == cfg.video_bitrate_kbps
+            && video.hevc == cfg.hevc
             && (self != Self::GamingValorant || pause_preview_on_record)
     }
 }
@@ -693,6 +736,9 @@ pub struct GpuiRecorderState {
     pub mic_gain: f32,
     pub mic_clipping: bool,
     pub voice_processing: bool,
+    pub noise_gate_enabled: bool,
+    pub noise_gate_threshold_db: f32,
+    pub multitrack_audio: bool,
     pub pause_preview_on_record: bool,
     pub output_dir: String,
     pub free_space_bytes: Option<u64>,
@@ -745,6 +791,9 @@ impl GpuiRecorderState {
             mic_gain: 1.0,
             mic_clipping: false,
             voice_processing: true,
+            noise_gate_enabled: false,
+            noise_gate_threshold_db: NOISE_GATE_DEFAULT_THRESHOLD_DB,
+            multitrack_audio: false,
             pause_preview_on_record: false,
             output_dir,
             free_space_bytes,
@@ -893,6 +942,19 @@ impl GpuiRecorderState {
         true
     }
 
+    pub fn set_video_hevc(&mut self, hevc: bool) -> bool {
+        if !self.can_change_capture_settings() {
+            return false;
+        }
+        let next = VideoOutputConfig { hevc, ..self.video }.sanitized();
+        if self.video == next {
+            return false;
+        }
+        self.video = next;
+        self.last_error = None;
+        true
+    }
+
     pub fn set_audio_bitrate_kbps(&mut self, kbps: u32) -> bool {
         if !self.can_change_capture_settings() {
             return false;
@@ -941,7 +1003,7 @@ impl GpuiRecorderState {
 
     pub fn set_system_gain(&mut self, gain: f32) {
         self.system_gain = if gain.is_finite() {
-            gain.clamp(0.0, 1.5)
+            gain.clamp(0.0, SYSTEM_GAIN_MAX)
         } else {
             1.0
         };
@@ -949,9 +1011,18 @@ impl GpuiRecorderState {
 
     pub fn set_mic_gain(&mut self, gain: f32) {
         self.mic_gain = if gain.is_finite() {
-            gain.clamp(0.0, 1.5)
+            gain.clamp(0.0, MIC_GAIN_MAX)
         } else {
             1.0
+        };
+    }
+
+    pub fn set_noise_gate(&mut self, enabled: bool, threshold_db: f32) {
+        self.noise_gate_enabled = enabled;
+        self.noise_gate_threshold_db = if threshold_db.is_finite() {
+            threshold_db.clamp(NOISE_GATE_MIN_THRESHOLD_DB, NOISE_GATE_MAX_THRESHOLD_DB)
+        } else {
+            NOISE_GATE_DEFAULT_THRESHOLD_DB
         };
     }
 
@@ -1106,6 +1177,8 @@ enum EngineCommand {
     SetSystemGain(f32),
     SetMicGain(f32),
     SetVoiceProcessing(bool),
+    SetNoiseGate { enabled: bool, threshold_db: f32 },
+    SetMultitrackAudio(bool),
     StartRecording,
     StopRecording,
     Shutdown,
@@ -1131,9 +1204,12 @@ struct AudioMonitor {
     sys_f32: Vec<[f32; 2]>,
     mic_f32: Vec<[f32; 2]>,
     mix_f32: Vec<[f32; 2]>,
+    track_sys_f32: Vec<[f32; 2]>,
+    track_mic_f32: Vec<[f32; 2]>,
 }
 
 impl AudioMonitor {
+    #[allow(clippy::too_many_arguments)]
     fn open(
         system_devices: &[AudioDeviceInfo],
         selected_sys_id: Option<&str>,
@@ -1143,6 +1219,8 @@ impl AudioMonitor {
         system_gain: f32,
         mic_gain: f32,
         voice_processing: bool,
+        noise_gate_enabled: bool,
+        noise_gate_threshold_db: f32,
     ) -> Self {
         let wasapi_sys = open_system_loopback_selected(system_devices, selected_sys_id);
         let wasapi_mic = open_mic_selected(selected_mic_id);
@@ -1153,17 +1231,21 @@ impl AudioMonitor {
             mic_muted: !mic_enabled,
             ..MixerConfig::default()
         });
+        let mut voice_chain = VoiceChain::default();
+        voice_chain.set_noise_gate(noise_gate_enabled, noise_gate_threshold_db);
         Self {
             wasapi_sys,
             wasapi_mic,
             mixer,
-            voice_chain: VoiceChain::default(),
+            voice_chain,
             voice_processing,
             clip_detector: ClipDetector::default(),
             clip_warned: false,
             sys_f32: Vec::with_capacity(4096),
             mic_f32: Vec::with_capacity(4096),
             mix_f32: Vec::with_capacity(4096),
+            track_sys_f32: Vec::with_capacity(4096),
+            track_mic_f32: Vec::with_capacity(4096),
         }
     }
 
@@ -1249,7 +1331,7 @@ impl AudioMonitor {
         self.mix_f32.clear();
         self.mixer.mix_available_f32(None, &mut self.mix_f32);
         let _ = self.mixer.take_peaks();
-        self.voice_chain = VoiceChain::default();
+        self.voice_chain.reset();
         self.clip_detector = ClipDetector::default();
         self.clip_warned = false;
     }
@@ -1259,7 +1341,12 @@ struct ActiveRecording {
     video: VideoOutputConfig,
     encoder: WindowsH264Encoder,
     aac_encoder: Option<WindowsAacEncoder>,
+    aac_sys_encoder: Option<WindowsAacEncoder>,
+    aac_mic_encoder: Option<WindowsAacEncoder>,
+    multitrack_audio: bool,
     limiter: Limiter,
+    limiter_sys: Limiter,
+    limiter_mic: Limiter,
     workers: OutputWorkers,
     recorder: Option<Recorder>,
     mp4_path: PathBuf,
@@ -1327,6 +1414,9 @@ impl EngineRuntime {
         system_gain: f32,
         mic_gain: f32,
         voice_processing: bool,
+        noise_gate_enabled: bool,
+        noise_gate_threshold_db: f32,
+        multitrack_audio: bool,
         initial_mic_device: Option<String>,
     ) -> Result<(Self, GpuiRecorderState), String> {
         let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCommand>();
@@ -1365,6 +1455,9 @@ impl EngineRuntime {
                     system_gain,
                     mic_gain,
                     voice_processing,
+                    noise_gate_enabled,
+                    noise_gate_threshold_db,
+                    multitrack_audio,
                     initial_mic_device,
                     cmd_rx,
                     init_tx,
@@ -1578,6 +1671,9 @@ fn gpui_engine_loop(
     system_gain: f32,
     mic_gain: f32,
     voice_processing: bool,
+    noise_gate_enabled: bool,
+    noise_gate_threshold_db: f32,
+    multitrack_audio: bool,
     initial_mic_device: Option<String>,
     cmd_rx: Receiver<EngineCommand>,
     init_tx: mpsc::SyncSender<Result<(GpuiRecorderState, PreviewFrameSlot, PreviewFrameSlot), String>>,
@@ -1628,6 +1724,8 @@ fn gpui_engine_loop(
     state.set_system_gain(system_gain);
     state.set_mic_gain(mic_gain);
     state.voice_processing = voice_processing;
+    state.set_noise_gate(noise_gate_enabled, noise_gate_threshold_db);
+    state.multitrack_audio = multitrack_audio;
 
     // Abre WASAPI (loopback del sistema + micrófono seleccionado) al arrancar el motor
     // para que los vúmetros se muevan en tiempo real desde que se abre la app.
@@ -1640,6 +1738,8 @@ fn gpui_engine_loop(
         state.system_gain,
         state.mic_gain,
         state.voice_processing,
+        state.noise_gate_enabled,
+        state.noise_gate_threshold_db,
     );
 
     let mut last_capture_err: Option<String> = None;
@@ -1868,6 +1968,19 @@ fn gpui_engine_loop(
                     state.voice_processing = enabled;
                     audio_monitor.voice_processing = enabled;
                     cmd_dirty = true;
+                }
+                EngineCommand::SetNoiseGate { enabled, threshold_db } => {
+                    state.set_noise_gate(enabled, threshold_db);
+                    audio_monitor
+                        .voice_chain
+                        .set_noise_gate(state.noise_gate_enabled, state.noise_gate_threshold_db);
+                    cmd_dirty = true;
+                }
+                EngineCommand::SetMultitrackAudio(enabled) => {
+                    if state.can_change_capture_settings() {
+                        state.multitrack_audio = enabled;
+                        cmd_dirty = true;
+                    }
                 }
                 EngineCommand::StartRecording => {
                     if active.is_none() {
@@ -2231,6 +2344,15 @@ fn start_recording_session(
         log::warn!("No WASAPI audio devices opened; recording video only");
         None
     };
+    let multitrack_audio = state.multitrack_audio && aac_encoder.is_some();
+    let (aac_sys_encoder, aac_mic_encoder) = if multitrack_audio {
+        (
+            Some(WindowsAacEncoder::new(video.audio_bitrate_bps())?),
+            Some(WindowsAacEncoder::new(video.audio_bitrate_bps())?),
+        )
+    } else {
+        (None, None)
+    };
 
     let encoder = WindowsH264Encoder::new(
         gpu,
@@ -2239,8 +2361,10 @@ fn start_recording_session(
             height: video.height,
             fps: video.fps,
             bitrate_bps: video.video_bitrate_bps(),
+            hevc: video.hevc,
         },
     )?;
+    let actual_hevc = encoder.is_hevc();
 
     let info = StreamInfo {
         width: video.width,
@@ -2252,7 +2376,7 @@ fn start_recording_session(
         } else {
             0
         },
-        hevc: false,
+        hevc: actual_hevc,
     };
     let mut headers = Headers::default();
     if aac_encoder.is_some() {
@@ -2260,8 +2384,16 @@ fn start_recording_session(
     }
     let workers = OutputWorkers::default();
     let noop_kf = Arc::new(|_, _| {});
-    let recorder = Recorder::start(&state.output_dir, info, headers, noop_kf, &workers)
-        .map_err(|e| format!("Recorder::start failed: {e}"))?;
+    let audio_tracks = if multitrack_audio { 3 } else { 1 };
+    let recorder = Recorder::start_with_audio_tracks(
+        &state.output_dir,
+        info,
+        headers,
+        noop_kf,
+        &workers,
+        audio_tracks,
+    )
+    .map_err(|e| format!("Recorder::start failed: {e}"))?;
     let mp4_path = recorder.path.clone();
     let recorder_error = Arc::clone(&recorder.error);
     let recorder_bytes = Arc::clone(&recorder.bytes);
@@ -2270,7 +2402,12 @@ fn start_recording_session(
         video,
         encoder,
         aac_encoder,
+        aac_sys_encoder,
+        aac_mic_encoder,
+        multitrack_audio,
         limiter: Limiter::default(),
+        limiter_sys: Limiter::default(),
+        limiter_mic: Limiter::default(),
         workers,
         recorder: Some(recorder),
         mp4_path,
@@ -2293,7 +2430,7 @@ fn push_encoded_frames(
 ) {
     for f in frames {
         if let Some(avcc) = f.avcc_header {
-            let hdr = flv::video_sequence_header_track(&avcc, false, 0);
+            let hdr = flv::video_sequence_header_track(&avcc, f.hevc, 0);
             recorder.push(&hdr);
         }
         if let Some(pkt) = flv::video_frame_track(
@@ -2301,7 +2438,7 @@ fn push_encoded_frames(
             f.keyframe,
             f.pts_ms,
             0,
-            false,
+            f.hevc,
             0,
             |dst| {
                 dst.extend_from_slice(&f.avcc_data);
@@ -2336,8 +2473,22 @@ fn step_recording_frame(
         let pull = needed + lookahead_rem;
 
         audio_monitor.mix_f32.clear();
-        audio_monitor.mixer.mix_exact_f32(pull, &mut audio_monitor.mix_f32);
-        rec.limiter.process(&mut audio_monitor.mix_f32);
+        if rec.multitrack_audio {
+            audio_monitor.track_sys_f32.clear();
+            audio_monitor.track_mic_f32.clear();
+            audio_monitor.mixer.mix_exact_f32_multitrack(
+                pull,
+                &mut audio_monitor.mix_f32,
+                &mut audio_monitor.track_sys_f32,
+                &mut audio_monitor.track_mic_f32,
+            );
+            rec.limiter.process(&mut audio_monitor.mix_f32);
+            rec.limiter_sys.process(&mut audio_monitor.track_sys_f32);
+            rec.limiter_mic.process(&mut audio_monitor.track_mic_f32);
+        } else {
+            audio_monitor.mixer.mix_exact_f32(pull, &mut audio_monitor.mix_f32);
+            rec.limiter.process(&mut audio_monitor.mix_f32);
+        }
 
         let skip = lookahead_rem.min(audio_monitor.mix_f32.len());
         rec.limiter_discarded += skip;
@@ -2350,6 +2501,31 @@ fn step_recording_frame(
             if let Some(recorder) = rec.recorder.as_ref() {
                 recorder.push(&flv::audio_frame_track(&pkt.data, pkt.pts_ms, 0));
                 rec.encoded_audio_packets += 1;
+            }
+        }
+
+        if rec.multitrack_audio {
+            if let Some(aac_sys) = rec.aac_sys_encoder.as_mut() {
+                let sys_slice = &audio_monitor.track_sys_f32[skip..];
+                rec.pcm_buf.clear();
+                mixer::f32_stereo_to_i16(sys_slice, &mut rec.pcm_buf);
+                for pkt in aac_sys.encode_pcm_i16(&rec.pcm_buf)? {
+                    if let Some(recorder) = rec.recorder.as_ref() {
+                        recorder.push(&flv::audio_frame_track(&pkt.data, pkt.pts_ms, 1));
+                        rec.encoded_audio_packets += 1;
+                    }
+                }
+            }
+            if let Some(aac_mic) = rec.aac_mic_encoder.as_mut() {
+                let mic_slice = &audio_monitor.track_mic_f32[skip..];
+                rec.pcm_buf.clear();
+                mixer::f32_stereo_to_i16(mic_slice, &mut rec.pcm_buf);
+                for pkt in aac_mic.encode_pcm_i16(&rec.pcm_buf)? {
+                    if let Some(recorder) = rec.recorder.as_ref() {
+                        recorder.push(&flv::audio_frame_track(&pkt.data, pkt.pts_ms, 2));
+                        rec.encoded_audio_packets += 1;
+                    }
+                }
             }
         }
     }
@@ -2382,39 +2558,83 @@ fn finalize_recording_pipeline(mut rec: ActiveRecording) -> Result<PathBuf, Stri
         }
     }
 
-    if let Some(aac) = rec.aac_encoder.as_mut() {
-        if rec.limiter_discarded > 0 {
-            let mut flush_buf = vec![[0.0f32; 2]; rec.limiter_discarded];
-            rec.limiter.process(&mut flush_buf);
-            rec.pcm_buf.clear();
-            mixer::f32_stereo_to_i16(&flush_buf, &mut rec.pcm_buf);
-            match aac.encode_pcm_i16(&rec.pcm_buf) {
+    let flush_aac_track = |aac: &mut WindowsAacEncoder,
+                           limiter: &mut Limiter,
+                           track: u8,
+                           discarded: usize,
+                           pcm_buf: &mut Vec<i16>,
+                           recorder: Option<&Recorder>,
+                           encoded_audio_packets: &mut u32,
+                           first_err: &mut Option<String>| {
+        if discarded > 0 {
+            let mut flush_buf = vec![[0.0f32; 2]; discarded];
+            limiter.process(&mut flush_buf);
+            pcm_buf.clear();
+            mixer::f32_stereo_to_i16(&flush_buf, pcm_buf);
+            match aac.encode_pcm_i16(pcm_buf) {
                 Ok(pkts) => {
-                    if let Some(recorder) = rec.recorder.as_ref() {
+                    if let Some(recorder) = recorder {
                         for pkt in pkts {
-                            recorder.push(&flv::audio_frame_track(&pkt.data, pkt.pts_ms, 0));
-                            rec.encoded_audio_packets += 1;
+                            recorder.push(&flv::audio_frame_track(&pkt.data, pkt.pts_ms, track));
+                            *encoded_audio_packets += 1;
                         }
                     }
                 }
                 Err(err) => {
-                    first_err.get_or_insert_with(|| format!("AAC flush failed: {err}"));
+                    first_err.get_or_insert_with(|| format!("AAC track {track} flush failed: {err}"));
                 }
             }
         }
         match aac.finish() {
             Ok(pkts) => {
-                if let Some(recorder) = rec.recorder.as_ref() {
+                if let Some(recorder) = recorder {
                     for pkt in pkts {
-                        recorder.push(&flv::audio_frame_track(&pkt.data, pkt.pts_ms, 0));
-                        rec.encoded_audio_packets += 1;
+                        recorder.push(&flv::audio_frame_track(&pkt.data, pkt.pts_ms, track));
+                        *encoded_audio_packets += 1;
                     }
                 }
             }
             Err(err) => {
-                first_err.get_or_insert_with(|| format!("AAC finish failed: {err}"));
+                first_err.get_or_insert_with(|| format!("AAC track {track} finish failed: {err}"));
             }
         }
+    };
+
+    if let Some(aac) = rec.aac_encoder.as_mut() {
+        flush_aac_track(
+            aac,
+            &mut rec.limiter,
+            0,
+            rec.limiter_discarded,
+            &mut rec.pcm_buf,
+            rec.recorder.as_ref(),
+            &mut rec.encoded_audio_packets,
+            &mut first_err,
+        );
+    }
+    if let Some(aac_sys) = rec.aac_sys_encoder.as_mut() {
+        flush_aac_track(
+            aac_sys,
+            &mut rec.limiter_sys,
+            1,
+            rec.limiter_discarded,
+            &mut rec.pcm_buf,
+            rec.recorder.as_ref(),
+            &mut rec.encoded_audio_packets,
+            &mut first_err,
+        );
+    }
+    if let Some(aac_mic) = rec.aac_mic_encoder.as_mut() {
+        flush_aac_track(
+            aac_mic,
+            &mut rec.limiter_mic,
+            2,
+            rec.limiter_discarded,
+            &mut rec.pcm_buf,
+            rec.recorder.as_ref(),
+            &mut rec.encoded_audio_packets,
+            &mut first_err,
+        );
     }
 
     drop(rec.recorder.take());
@@ -2474,12 +2694,20 @@ fn persist_shell_config(state: &GpuiRecorderState, language: Language) {
     cfg.video.fps = state.video.fps;
     cfg.output.video_bitrate_kbps = state.video.video_bitrate_kbps;
     cfg.output.audio_bitrate_kbps = state.video.audio_bitrate_kbps;
+    cfg.output.record_codec = if state.video.hevc {
+        RecordCodec::Hevc
+    } else {
+        RecordCodec::H264
+    };
+    cfg.output.multitrack_audio = state.multitrack_audio;
     cfg.output.record_dir = state.output_dir.clone();
     cfg.audio.system_muted = !state.system_audio_enabled;
     cfg.audio.mic_muted = !state.mic_enabled;
     cfg.audio.system_volume = state.system_gain;
     cfg.audio.mic_volume = state.mic_gain;
     cfg.audio.voice_processing = state.voice_processing;
+    cfg.audio.noise_gate_enabled = state.noise_gate_enabled;
+    cfg.audio.noise_gate_threshold_db = state.noise_gate_threshold_db;
     cfg.audio.mic_device = state.selected_mic_device_id.clone();
     cfg.ui.language = language;
     cfg.ui.pause_preview_on_record = state.pause_preview_on_record;
@@ -3196,6 +3424,7 @@ struct MiduliveWindowsShell {
     mic_slider: Entity<SliderState>,
     system_slider: Entity<SliderState>,
     bitrate_slider: Entity<SliderState>,
+    noise_gate_slider: Entity<SliderState>,
     meter_db: [f32; 6],
     meter_held: [f32; 6],
     last_meter_tick: Instant,
@@ -3238,12 +3467,13 @@ impl MiduliveWindowsShell {
             video_bitrate_kbps: cfg.output.video_bitrate_kbps,
             audio_bitrate_kbps: cfg.output.audio_bitrate_kbps,
             use_native_resolution: false,
+            hevc: cfg.output.record_codec == RecordCodec::Hevc,
         }
         .sanitized();
         let system_audio_enabled = !cfg.audio.system_muted;
         let mic_enabled = force_mic || !cfg.audio.mic_muted;
-        let initial_sys_gain = cfg.audio.system_volume.clamp(0.0, 1.5);
-        let initial_mic_gain = cfg.audio.mic_volume.clamp(0.0, 1.5);
+        let initial_sys_gain = cfg.audio.system_volume.clamp(0.0, SYSTEM_GAIN_MAX);
+        let initial_mic_gain = cfg.audio.mic_volume.clamp(0.0, MIC_GAIN_MAX);
         let initial_mic_device = cfg.audio.mic_device.clone();
 
         let (engine, mut state) = match EngineRuntime::start(
@@ -3254,6 +3484,9 @@ impl MiduliveWindowsShell {
             initial_sys_gain,
             initial_mic_gain,
             cfg.audio.voice_processing,
+            cfg.audio.noise_gate_enabled,
+            cfg.audio.noise_gate_threshold_db,
+            cfg.output.multitrack_audio,
             initial_mic_device,
         ) {
             Ok((rt, st)) => (Some(rt), st),
@@ -3271,6 +3504,11 @@ impl MiduliveWindowsShell {
                 fallback.set_system_gain(initial_sys_gain);
                 fallback.set_mic_gain(initial_mic_gain);
                 fallback.voice_processing = cfg.audio.voice_processing;
+                fallback.set_noise_gate(
+                    cfg.audio.noise_gate_enabled,
+                    cfg.audio.noise_gate_threshold_db,
+                );
+                fallback.multitrack_audio = cfg.output.multitrack_audio;
                 fallback.last_error = Some(err);
                 (None, fallback)
             }
@@ -3280,14 +3518,14 @@ impl MiduliveWindowsShell {
         let mic_slider = cx.new(|_| {
             SliderState::new()
                 .min(0.)
-                .max(1.5)
+                .max(1.0)
                 .step(0.01)
-                .default_value(state.mic_gain)
+                .default_value(mic_gain_to_slider(state.mic_gain))
         });
         let system_slider = cx.new(|_| {
             SliderState::new()
                 .min(0.)
-                .max(1.5)
+                .max(SYSTEM_GAIN_MAX)
                 .step(0.01)
                 .default_value(state.system_gain)
         });
@@ -3297,6 +3535,13 @@ impl MiduliveWindowsShell {
                 .max(VIDEO_BITRATE_MAX_KBPS as f32)
                 .step(VIDEO_BITRATE_STEP_KBPS as f32)
                 .default_value(state.video.video_bitrate_kbps as f32)
+        });
+        let noise_gate_slider = cx.new(|_| {
+            SliderState::new()
+                .min(NOISE_GATE_MIN_THRESHOLD_DB)
+                .max(NOISE_GATE_MAX_THRESHOLD_DB)
+                .step(1.0)
+                .default_value(state.noise_gate_threshold_db)
         });
 
         // Cancela el timer de polling y apaga el motor ANTES de destruir el HWND Win32,
@@ -3309,10 +3554,10 @@ impl MiduliveWindowsShell {
 
         let subs = vec![
             cx.subscribe(&mic_slider, |this: &mut Self, _, ev: &SliderEvent, cx| {
-                let gain = match ev {
+                let pos = match ev {
                     SliderEvent::Change(v) | SliderEvent::Release(v) => v.start(),
                 };
-                this.set_mic_gain(gain, cx);
+                this.set_mic_gain(slider_to_mic_gain(pos), cx);
             }),
             cx.subscribe(&system_slider, |this: &mut Self, _, ev: &SliderEvent, cx| {
                 let gain = match ev {
@@ -3325,6 +3570,12 @@ impl MiduliveWindowsShell {
                     SliderEvent::Change(v) | SliderEvent::Release(v) => v.start().round() as u32,
                 };
                 this.set_video_bitrate_kbps(kbps, cx);
+            }),
+            cx.subscribe(&noise_gate_slider, |this: &mut Self, _, ev: &SliderEvent, cx| {
+                let db = match ev {
+                    SliderEvent::Change(v) | SliderEvent::Release(v) => v.start(),
+                };
+                this.set_noise_gate_threshold_db(db, cx);
             }),
         ];
 
@@ -3362,6 +3613,7 @@ impl MiduliveWindowsShell {
             mic_slider,
             system_slider,
             bitrate_slider,
+            noise_gate_slider,
             meter_db: [FLOOR_DB; 6],
             meter_held: [FLOOR_DB; 6],
             last_meter_tick: Instant::now(),
@@ -3565,6 +3817,25 @@ impl MiduliveWindowsShell {
             s.set_value(kbps as f32, window, cx);
         });
         self.set_video_bitrate_kbps(kbps, cx);
+    }
+
+    fn set_video_hevc(&mut self, hevc: bool, cx: &mut Context<Self>) {
+        if self.state.set_video_hevc(hevc) {
+            self.send_cmd(EngineCommand::SetVideoConfig(self.state.video));
+            persist_shell_config(&self.state, self.language);
+            cx.notify();
+        }
+    }
+
+    fn toggle_multitrack_audio(&mut self, cx: &mut Context<Self>) {
+        if !self.state.can_change_capture_settings() {
+            return;
+        }
+        let next = !self.state.multitrack_audio;
+        self.state.multitrack_audio = next;
+        self.send_cmd(EngineCommand::SetMultitrackAudio(next));
+        persist_shell_config(&self.state, self.language);
+        cx.notify();
     }
 
     fn set_audio_bitrate_kbps(&mut self, kbps: u32, cx: &mut Context<Self>) {
@@ -4248,6 +4519,27 @@ impl MiduliveWindowsShell {
         let next = !self.state.voice_processing;
         self.state.voice_processing = next;
         self.send_cmd(EngineCommand::SetVoiceProcessing(next));
+        persist_shell_config(&self.state, self.language);
+        cx.notify();
+    }
+
+    fn toggle_noise_gate(&mut self, cx: &mut Context<Self>) {
+        let next = !self.state.noise_gate_enabled;
+        self.state.set_noise_gate(next, self.state.noise_gate_threshold_db);
+        self.send_cmd(EngineCommand::SetNoiseGate {
+            enabled: self.state.noise_gate_enabled,
+            threshold_db: self.state.noise_gate_threshold_db,
+        });
+        persist_shell_config(&self.state, self.language);
+        cx.notify();
+    }
+
+    fn set_noise_gate_threshold_db(&mut self, threshold_db: f32, cx: &mut Context<Self>) {
+        self.state.set_noise_gate(self.state.noise_gate_enabled, threshold_db);
+        self.send_cmd(EngineCommand::SetNoiseGate {
+            enabled: self.state.noise_gate_enabled,
+            threshold_db: self.state.noise_gate_threshold_db,
+        });
         persist_shell_config(&self.state, self.language);
         cx.notify();
     }
@@ -5210,6 +5502,144 @@ impl Render for MiduliveWindowsShell {
                             ),
                     );
 
+                    let codec_card = settings_group(
+                        tr("Códec de vídeo (GPU)", "Video codec (GPU)"),
+                        v_flex()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("settings-codec-h264")
+                                            .flex_1()
+                                            .h(px(34.))
+                                            .rounded(theme.radius)
+                                            .border_1()
+                                            .border_color(if !video.hevc {
+                                                palette::accent()
+                                            } else {
+                                                theme.border
+                                            })
+                                            .bg(if !video.hevc {
+                                                palette::row_selected()
+                                            } else {
+                                                palette::panel()
+                                            })
+                                            .when(!locked && video.hevc, |el| {
+                                                el.cursor_pointer()
+                                                    .hover(|s| s.bg(palette::row_hover()))
+                                            })
+                                            .when(locked, |el| el.opacity(0.6))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(13.5))
+                                            .font_semibold()
+                                            .text_color(if !video.hevc {
+                                                theme.foreground
+                                            } else {
+                                                theme.muted_foreground
+                                            })
+                                            .child("H.264")
+                                            .when(!locked, |el| {
+                                                el.on_click(cx.listener(|this, _, _, cx| {
+                                                    this.set_video_hevc(false, cx);
+                                                }))
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-codec-hevc")
+                                            .flex_1()
+                                            .h(px(34.))
+                                            .rounded(theme.radius)
+                                            .border_1()
+                                            .border_color(if video.hevc {
+                                                palette::accent()
+                                            } else {
+                                                theme.border
+                                            })
+                                            .bg(if video.hevc {
+                                                palette::row_selected()
+                                            } else {
+                                                palette::panel()
+                                            })
+                                            .when(!locked && !video.hevc, |el| {
+                                                el.cursor_pointer()
+                                                    .hover(|s| s.bg(palette::row_hover()))
+                                            })
+                                            .when(locked, |el| el.opacity(0.6))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap_1p5()
+                                            .text_size(px(13.5))
+                                            .font_semibold()
+                                            .text_color(if video.hevc {
+                                                theme.foreground
+                                            } else {
+                                                theme.muted_foreground
+                                            })
+                                            .child("HEVC (H.265)")
+                                            .when(!locked, |el| {
+                                                el.on_click(cx.listener(|this, _, _, cx| {
+                                                    this.set_video_hevc(true, cx);
+                                                }))
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(tr(
+                                        "Recomendado: HEVC (H.265) ahorra ~40–50% de espacio en disco con la misma calidad (fallback automático a H.264 si tu GPU no lo soporta).",
+                                        "Recommended: HEVC (H.265) saves ~40–50% disk space at the same quality (automatic fallback to H.264 if unsupported).",
+                                    )),
+                            ),
+                    );
+
+                    let multitrack_card = settings_group(
+                        tr("Audio multipista en MP4", "Multi-track MP4 audio"),
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .font_medium()
+                                            .text_color(theme.foreground)
+                                            .child(tr(
+                                                "Pistas de audio separadas (Mezcla + Juego + Micrófono)",
+                                                "Separate audio tracks (Mix + Game + Microphone)",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(tr(
+                                                "Graba 3 pistas AAC independientes en el MP4 para editar voz y juego por separado.",
+                                                "Records 3 independent AAC tracks in the MP4 to edit voice and game audio separately.",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("toggle-multitrack-audio")
+                                    .checked(self.state.multitrack_audio)
+                                    .disabled(locked)
+                                    .on_change(cx.listener(|this, _, _, cx| {
+                                        this.toggle_multitrack_audio(cx);
+                                    })),
+                            ),
+                    );
+
                     let output_dir_card = settings_group(
                         tr("Carpeta de salida", "Output folder"),
                         v_flex()
@@ -5373,6 +5803,8 @@ impl Render for MiduliveWindowsShell {
                                 tr("Presets rápidos (1 clic)", "Quick presets (1 click)"),
                                 v_flex().gap_2().children(preset_cards),
                             ))
+                            .child(codec_card)
+                            .child(multitrack_card)
                             .child(gaming_mode_card)
                             .child(output_dir_card)
                     } else {
@@ -5675,8 +6107,13 @@ impl Render for MiduliveWindowsShell {
                                     .child(h_flex().gap_2().children(adv_res_pills))
                                     .child(h_flex().gap_2().children(adv_fps_pills)),
                             ))
+                            .child(codec_card)
                             .child(settings_group(
-                                tr("Bitrate de vídeo (H.264 HW)", "Video bitrate (H.264 HW)"),
+                                if video.hevc {
+                                    tr("Bitrate de vídeo (HEVC HW)", "Video bitrate (HEVC HW)")
+                                } else {
+                                    tr("Bitrate de vídeo (H.264 HW)", "Video bitrate (H.264 HW)")
+                                },
                                 v_flex()
                                     .gap_2p5()
                                     .child(
@@ -5717,6 +6154,7 @@ impl Render for MiduliveWindowsShell {
                                 tr("Bitrate de audio (AAC-LC)", "Audio bitrate (AAC-LC)"),
                                 h_flex().gap_2().children(aac_pills),
                             ))
+                            .child(multitrack_card)
                             .child(gaming_mode_card)
                             .child(output_dir_card)
                             .child(settings_group(
@@ -5948,40 +6386,127 @@ impl Render for MiduliveWindowsShell {
                         ))
                         .child(settings_group(
                             tr("Procesado de voz (VoiceChain)", "Voice processing (VoiceChain)"),
-                            h_flex()
-                                .justify_between()
-                                .items_center()
+                            v_flex()
                                 .gap_3()
                                 .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .gap_0p5()
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_3()
                                         .child(
-                                            div()
-                                                .text_size(px(13.5))
-                                                .font_medium()
-                                                .text_color(theme.foreground)
-                                                .child(tr(
-                                                    "Activar filtro de voz en micrófono",
-                                                    "Enable microphone voice filter",
-                                                )),
+                                            v_flex()
+                                                .flex_1()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.5))
+                                                        .font_medium()
+                                                        .text_color(theme.foreground)
+                                                        .child(tr(
+                                                            "Activar filtro de voz en micrófono",
+                                                            "Enable microphone voice filter",
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(tr(
+                                                            "Filtro paso alto (80 Hz) + compresor suave + limitador anti-clipping.",
+                                                            "High-pass filter (80 Hz) + soft compressor + anti-clipping limiter.",
+                                                        )),
+                                                ),
                                         )
                                         .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child(tr(
-                                                    "Filtro paso alto (80 Hz) + compresor + puerta de ruido.",
-                                                    "High-pass filter (80 Hz) + compressor + noise gate.",
-                                                )),
+                                            Switch::new("toggle-voice-proc")
+                                                .checked(self.state.voice_processing)
+                                                .on_change(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_voice_processing(cx);
+                                                })),
+                                        ),
+                                )
+                                .child(div().h(px(1.)).bg(theme.border))
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_3()
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.5))
+                                                        .font_medium()
+                                                        .text_color(theme.foreground)
+                                                        .child(tr(
+                                                            "Puerta de ruido (Noise Gate)",
+                                                            "Noise Gate",
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(tr(
+                                                            "Atenúa ventiladores y ruido de fondo por debajo del umbral (~0% CPU).",
+                                                            "Attenuates fans and background noise below threshold (~0% CPU).",
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            Switch::new("toggle-noise-gate")
+                                                .checked(self.state.noise_gate_enabled)
+                                                .disabled(!self.state.voice_processing)
+                                                .on_change(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_noise_gate(cx);
+                                                })),
                                         ),
                                 )
                                 .child(
-                                    Switch::new("toggle-voice-proc")
-                                        .checked(self.state.voice_processing)
-                                        .on_change(cx.listener(|this, _, _, cx| {
-                                            this.toggle_voice_processing(cx);
-                                        })),
+                                    v_flex()
+                                        .gap_1p5()
+                                        .when(
+                                            !self.state.voice_processing
+                                                || !self.state.noise_gate_enabled,
+                                            |el| el.opacity(0.5),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .justify_between()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(tr(
+                                                            "Umbral del Noise Gate (−70 a −10 dB)",
+                                                            "Noise Gate threshold (−70 to −10 dB)",
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px_2()
+                                                        .py_0p5()
+                                                        .rounded(theme.radius)
+                                                        .bg(palette::accent().opacity(0.16))
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .font_features(tabular_figures())
+                                                        .text_color(palette::accent())
+                                                        .child(format!(
+                                                            "{:.0} dB",
+                                                            self.state.noise_gate_threshold_db
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            Slider::new(&self.noise_gate_slider).disabled(
+                                                !self.state.voice_processing
+                                                    || !self.state.noise_gate_enabled,
+                                            ),
+                                        ),
                                 ),
                         ))
                 }
@@ -9222,9 +9747,10 @@ mod tests {
                 preset_st.video.height,
                 preset_st.video.fps,
                 preset_st.video.video_bitrate_kbps,
+                preset_st.video.hevc,
                 preset_st.pause_preview_on_record,
             ),
-            (1920, 1080, 60, 14_000, true)
+            (1920, 1080, 60, 10_000, true, true)
         );
         assert!(SimpleOutputPreset::GamingValorant.matches(
             preset_st.video,
@@ -9283,6 +9809,15 @@ mod tests {
             st.encoding_summary(),
             "H.264 HW · 12000 kbps · 50 fps · AAC 192 kbps"
         );
+        assert!(st.set_video_hevc(true));
+        assert_eq!(
+            st.encoding_summary(),
+            "HEVC HW · 12000 kbps · 50 fps · AAC 192 kbps"
+        );
+        st.set_mic_gain(10.0);
+        assert_eq!(st.mic_gain, super::MIC_GAIN_MAX);
+        assert!((super::slider_to_mic_gain(super::mic_gain_to_slider(10.0)) - 10.0).abs() < 1e-4);
+        assert!((super::slider_to_mic_gain(0.5) - 1.0).abs() < 1e-6);
 
         let clamped_low = VideoOutputConfig {
             width: 320,
@@ -9291,6 +9826,7 @@ mod tests {
             video_bitrate_kbps: 500,
             audio_bitrate_kbps: 64,
             use_native_resolution: false,
+            hevc: false,
         }
         .sanitized();
         assert_eq!((clamped_low.width, clamped_low.height), (640, 360));
@@ -9305,6 +9841,7 @@ mod tests {
             video_bitrate_kbps: 99_000,
             audio_bitrate_kbps: 128,
             use_native_resolution: true,
+            hevc: true,
         }
         .sanitized();
         assert_eq!((clamped_high.width, clamped_high.height), (3840, 2160));

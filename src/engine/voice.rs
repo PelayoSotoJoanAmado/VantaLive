@@ -15,6 +15,15 @@ const CHANNELS: usize = 2;
 /// Corte del paso alto: por debajo no hay voz útil, sólo golpes de aire y retumbe.
 const HIGH_PASS_HZ: f64 = 80.0;
 
+/// Noise Gate: valores por defecto, histéresis y tiempos de apertura/retención/cierre.
+pub const NOISE_GATE_DEFAULT_THRESHOLD_DB: f32 = -42.0;
+pub const NOISE_GATE_MIN_THRESHOLD_DB: f32 = -70.0;
+pub const NOISE_GATE_MAX_THRESHOLD_DB: f32 = -10.0;
+const NOISE_GATE_HYSTERESIS_DB: f32 = 4.0;
+const NOISE_GATE_ATTACK_MS: f32 = 5.0;
+const NOISE_GATE_HOLD_MS: f32 = 80.0;
+const NOISE_GATE_RELEASE_MS: f32 = 120.0;
+
 /// Compresor: umbral, relación, rodilla, tiempos y ganancia de compensación.
 const COMP_THRESHOLD_DB: f32 = -18.0;
 const COMP_RATIO: f32 = 3.0;
@@ -144,28 +153,165 @@ impl Compressor {
     }
 }
 
-/// Cadena de la voz: paso alto y compresor.
+/// Noise Gate DSP ligero (~0% CPU) con histéresis, tiempo de retención y
+/// ataque/liberación suaves para silenciar ruido de fondo bajo el umbral sin
+/// cortar el inicio ni el final de las palabras.
+#[derive(Clone, Copy, Debug)]
+pub struct NoiseGate {
+    enabled: bool,
+    threshold_db: f32,
+    open_threshold: f32,
+    close_threshold: f32,
+    attack: f32,
+    release: f32,
+    hold_samples: u32,
+    hold_remaining: u32,
+    is_open: bool,
+    gain: f32,
+}
+
+impl Default for NoiseGate {
+    fn default() -> Self {
+        Self::new(false, NOISE_GATE_DEFAULT_THRESHOLD_DB)
+    }
+}
+
+impl NoiseGate {
+    pub fn new(enabled: bool, threshold_db: f32) -> Self {
+        let mut gate = Self {
+            enabled,
+            threshold_db: NOISE_GATE_DEFAULT_THRESHOLD_DB,
+            open_threshold: 0.0,
+            close_threshold: 0.0,
+            attack: time_coef(NOISE_GATE_ATTACK_MS),
+            release: time_coef(NOISE_GATE_RELEASE_MS),
+            hold_samples: (NOISE_GATE_HOLD_MS * 0.001 * SAMPLE_RATE as f32).round() as u32,
+            hold_remaining: 0,
+            is_open: false,
+            gain: if enabled { 0.0 } else { 1.0 },
+        };
+        gate.set_threshold_db(threshold_db);
+        gate
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        if self.enabled != enabled {
+            self.enabled = enabled;
+            if !enabled {
+                self.gain = 1.0;
+                self.is_open = false;
+                self.hold_remaining = 0;
+            }
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn set_threshold_db(&mut self, threshold_db: f32) {
+        let clamped = if threshold_db.is_finite() {
+            threshold_db.clamp(NOISE_GATE_MIN_THRESHOLD_DB, NOISE_GATE_MAX_THRESHOLD_DB)
+        } else {
+            NOISE_GATE_DEFAULT_THRESHOLD_DB
+        };
+        self.threshold_db = clamped;
+        self.open_threshold = db_to_gain(clamped);
+        self.close_threshold = db_to_gain(clamped - NOISE_GATE_HYSTERESIS_DB);
+    }
+
+    pub fn threshold_db(&self) -> f32 {
+        self.threshold_db
+    }
+
+    pub fn reset(&mut self) {
+        self.is_open = false;
+        self.hold_remaining = 0;
+        self.gain = if self.enabled { 0.0 } else { 1.0 };
+    }
+
+    #[inline(always)]
+    pub fn process_frame(&mut self, frame: &mut [f32; CHANNELS]) {
+        if !self.enabled {
+            return;
+        }
+        let level = frame[0].abs().max(frame[1].abs());
+        if level >= self.open_threshold {
+            self.is_open = true;
+            self.hold_remaining = self.hold_samples;
+        } else if self.is_open {
+            if level >= self.close_threshold {
+                self.hold_remaining = self.hold_samples;
+            } else if self.hold_remaining > 0 {
+                self.hold_remaining -= 1;
+            } else {
+                self.is_open = false;
+            }
+        }
+        let target = if self.is_open { 1.0 } else { 0.0 };
+        let coef = if target > self.gain { self.attack } else { self.release };
+        self.gain = target + (self.gain - target) * coef;
+        if self.gain < 1e-6 {
+            self.gain = 0.0;
+        }
+        frame[0] *= self.gain;
+        frame[1] *= self.gain;
+    }
+
+    pub fn process(&mut self, frames: &mut [[f32; CHANNELS]]) {
+        if !self.enabled {
+            return;
+        }
+        for frame in frames {
+            self.process_frame(frame);
+        }
+    }
+}
+
+/// Cadena de la voz: paso alto, noise gate opcional y compresor.
 #[derive(Clone, Copy)]
 pub struct VoiceChain {
     high_pass: HighPass,
+    noise_gate: NoiseGate,
     compressor: Compressor,
 }
 
 impl Default for VoiceChain {
     fn default() -> Self {
-        Self { high_pass: HighPass::new(HIGH_PASS_HZ), compressor: Compressor::new() }
+        Self {
+            high_pass: HighPass::new(HIGH_PASS_HZ),
+            noise_gate: NoiseGate::default(),
+            compressor: Compressor::new(),
+        }
     }
 }
 
 impl VoiceChain {
     pub fn reset(&mut self) {
         self.high_pass.reset();
+        self.noise_gate.reset();
         self.compressor.reset();
+    }
+
+    pub fn set_noise_gate(&mut self, enabled: bool, threshold_db: f32) {
+        self.noise_gate.set_threshold_db(threshold_db);
+        self.noise_gate.set_enabled(enabled);
+    }
+
+    #[allow(dead_code)]
+    pub fn noise_gate_enabled(&self) -> bool {
+        self.noise_gate.enabled()
+    }
+
+    #[allow(dead_code)]
+    pub fn noise_gate_threshold_db(&self) -> f32 {
+        self.noise_gate.threshold_db()
     }
 
     pub fn process(&mut self, frames: &mut [[f32; CHANNELS]]) {
         for frame in frames {
             self.high_pass.process(frame);
+            self.noise_gate.process_frame(frame);
             self.compressor.process(frame);
         }
     }
@@ -403,5 +549,56 @@ mod tests {
         // Un recorte que cruza dos paquetes cuenta una vez.
         detector.reset();
         assert_eq!(detector.scan(&[[1.0, 0.0]; 2]) + detector.scan(&[[1.0, 0.0]; 2]), 1);
+    }
+
+    #[test]
+    fn noise_gate_attenuates_background_noise_and_passes_clean_voice() {
+        let mut gate = NoiseGate::new(true, -36.0);
+        // 1. Ruido de fondo a −50 dBFS (muy por debajo de −36 dB): debe atenuarse a silencio.
+        let noise_amp = db_to_gain(-50.0);
+        let mut noise = sine(200.0, noise_amp, SAMPLE_RATE as usize / 2);
+        gate.process(&mut noise);
+        assert!(
+            rms(&noise) < noise_amp * 0.01,
+            "ruido bajo umbral debería silenciarse, rms={}",
+            rms(&noise)
+        );
+
+        // 2. Voz limpia a −18 dBFS (por encima de −36 dB): debe pasar intacta tras el ataque suave.
+        let voice_amp = db_to_gain(-18.0);
+        let ref_voice = sine(440.0, voice_amp, SAMPLE_RATE as usize / 2);
+        let mut voice = ref_voice.clone();
+        gate.process(&mut voice);
+        let steady_ratio = rms(&voice[SAMPLE_RATE as usize / 4..]) / rms(&ref_voice[SAMPLE_RATE as usize / 4..]);
+        assert!(
+            (steady_ratio - 1.0).abs() < 0.01,
+            "voz sobre umbral debe pasar limpia, ratio={steady_ratio}"
+        );
+
+        // 3. Vuelve el ruido de fondo: tras hold (80 ms) + release (120 ms), vuelve a cerrar.
+        let mut tail = sine(200.0, noise_amp, SAMPLE_RATE as usize);
+        gate.process(&mut tail);
+        assert!(
+            rms(&tail[SAMPLE_RATE as usize * 3 / 4..]) < noise_amp * 0.05,
+            "gate debe volver a atenuar ruido tras soltar voz, rms={}",
+            rms(&tail[SAMPLE_RATE as usize * 3 / 4..])
+        );
+    }
+
+    #[test]
+    fn voice_chain_noise_gate_keeps_background_quiet_and_voice_clean() {
+        let mut chain = VoiceChain::default();
+        chain.set_noise_gate(true, -35.0);
+        let mut noise = sine(250.0, db_to_gain(-55.0), SAMPLE_RATE as usize);
+        chain.process(&mut noise);
+        assert!(
+            peak(&noise[SAMPLE_RATE as usize * 3 / 4..]) < 1e-4,
+            "ruido en VoiceChain con gate: {}",
+            peak(&noise[SAMPLE_RATE as usize * 3 / 4..])
+        );
+
+        let mut voice = sine(400.0, db_to_gain(-20.0), SAMPLE_RATE as usize / 2);
+        chain.process(&mut voice);
+        assert!(rms(&voice[SAMPLE_RATE as usize / 4..]) > db_to_gain(-20.0) * 0.5);
     }
 }

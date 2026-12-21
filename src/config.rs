@@ -513,6 +513,8 @@ pub struct OutputSettings {
     pub record_dir: String,
     pub record_quality: RecordQuality,
     pub record_codec: RecordCodec,
+    /// Grabar pistas de audio separadas en el MP4 (Mezcla + Juego + Micrófono).
+    pub multitrack_audio: bool,
     /// Reintentar la conexión automáticamente si un destino se cae.
     pub auto_reconnect: bool,
     /// Reintentos de la conexión de Twitch Enhanced antes de pedir a Twitch
@@ -540,6 +542,7 @@ impl Default for OutputSettings {
             record_dir,
             record_quality: RecordQuality::High,
             record_codec: RecordCodec::Hevc,
+            multitrack_audio: false,
             auto_reconnect: true,
             // ≈10 minutos de reintentos (ver `output::retry_delay`).
             max_reconnect_attempts: 60,
@@ -561,6 +564,10 @@ pub struct AudioSettings {
     /// Filtro de graves y compresor en el micrófono (evitan los golpes de aire
     /// y que la voz sature al acercarse o subir el tono).
     pub voice_processing: bool,
+    /// Puerta de ruido (Noise Gate) DSP en el micrófono.
+    pub noise_gate_enabled: bool,
+    /// Umbral del Noise Gate en dBFS (−70 a −10 dB).
+    pub noise_gate_threshold_db: f32,
     pub system_enabled: bool,
     pub system_volume: f32,
     pub system_muted: bool,
@@ -574,6 +581,8 @@ impl Default for AudioSettings {
             mic_volume: 1.0,
             mic_muted: false,
             voice_processing: true,
+            noise_gate_enabled: false,
+            noise_gate_threshold_db: crate::engine::voice::NOISE_GATE_DEFAULT_THRESHOLD_DB,
             // Desactivado de serie: requiere el permiso de grabación de pantalla y
             // es mejor pedirlo cuando el usuario lo activa, no al primer arranque.
             system_enabled: false,

@@ -1175,6 +1175,7 @@ fn start_recording_session(
             height: profile.height,
             fps: profile.fps,
             bitrate_bps: profile.video_kbps * 1000,
+            hevc: false,
         },
     )?;
 

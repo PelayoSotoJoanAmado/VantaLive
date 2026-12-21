@@ -400,6 +400,7 @@ fn run_windows_selftest(
         height,
         fps,
         bitrate_bps: bitrate_kbps * 1000,
+        hevc: false,
     };
     let mut encoder = WindowsH264Encoder::new(&gpu, cfg)?;
     println!(

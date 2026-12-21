@@ -8,9 +8,9 @@ use std::collections::VecDeque;
 /// Configuración del mezclador de audio de Windows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MixerConfig {
-    /// Ganancia lineal del audio del sistema (loopback), acotada a `0.0..=4.0`.
+    /// Ganancia lineal del audio del sistema (loopback), acotada a `0.0..=10.0`.
     pub system_gain: f32,
-    /// Ganancia lineal del micrófono, acotada a `0.0..=4.0`.
+    /// Ganancia lineal del micrófono, acotada a `0.0..=10.0` (hasta +20 dB).
     pub mic_gain: f32,
     /// Silencia el audio del sistema sin detener el drenado de su cola.
     pub system_muted: bool,
@@ -40,11 +40,14 @@ pub struct MixerPeaks {
     pub master: [f32; 2],
 }
 
-/// Normaliza una ganancia lineal: valores no finitos pasan a `1.0`, finitos a `0.0..=4.0`.
+/// Ganancia lineal máxima permitida (+20 dB = 10.0x, protegida por `Limiter`).
+pub const MAX_LINEAR_GAIN: f32 = 10.0;
+
+/// Normaliza una ganancia lineal: valores no finitos pasan a `1.0`, finitos a `0.0..=10.0`.
 #[inline]
 pub fn sanitize_gain(gain: f32) -> f32 {
     if gain.is_finite() {
-        gain.clamp(0.0, 4.0)
+        gain.clamp(0.0, MAX_LINEAR_GAIN)
     } else {
         1.0
     }
@@ -201,6 +204,39 @@ impl WindowsAudioMixer {
             self.peaks.master[0] = self.peaks.master[0].max(l.abs());
             self.peaks.master[1] = self.peaks.master[1].max(r.abs());
             out_f32.push([l, r]);
+        }
+        frames
+    }
+
+    /// Emite exactamente `frames` sincronizados para grabación multipista:
+    /// `out_mix` (Mezcla), `out_sys` (Sistema/Juego) y `out_mic` (Micrófono).
+    pub fn mix_exact_f32_multitrack(
+        &mut self,
+        frames: usize,
+        out_mix: &mut Vec<[f32; 2]>,
+        out_sys: &mut Vec<[f32; 2]>,
+        out_mic: &mut Vec<[f32; 2]>,
+    ) -> usize {
+        out_mix.reserve(frames);
+        out_sys.reserve(frames);
+        out_mic.reserve(frames);
+        let sg = if self.config.system_muted { 0.0 } else { self.config.system_gain };
+        let mg = if self.config.mic_muted { 0.0 } else { self.config.mic_gain };
+
+        for _ in 0..frames {
+            let s = self.system_queue.pop_front().unwrap_or([0.0, 0.0]);
+            let m = self.mic_queue.pop_front().unwrap_or([0.0, 0.0]);
+            let sl = s[0] * sg;
+            let sr = s[1] * sg;
+            let ml = m[0] * mg;
+            let mr = m[1] * mg;
+            let l = sl + ml;
+            let r = sr + mr;
+            self.peaks.master[0] = self.peaks.master[0].max(l.abs());
+            self.peaks.master[1] = self.peaks.master[1].max(r.abs());
+            out_sys.push([sl, sr]);
+            out_mic.push([ml, mr]);
+            out_mix.push([l, r]);
         }
         frames
     }
@@ -367,7 +403,7 @@ mod tests {
         mixer.set_system_gain(f32::NAN);
         mixer.set_mic_gain(100.0);
         assert_eq!(mixer.config().system_gain, 1.0);
-        assert_eq!(mixer.config().mic_gain, 4.0);
+        assert_eq!(mixer.config().mic_gain, MAX_LINEAR_GAIN);
         mixer.push_system(&[[0.25, -0.25]]);
         mixer.push_mic(&[[0.5, 0.5]]);
         out.clear();
