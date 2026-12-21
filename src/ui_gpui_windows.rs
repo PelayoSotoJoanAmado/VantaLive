@@ -1552,6 +1552,8 @@ impl ActivePipeline {
 struct EngineRuntime {
     cmd_tx: Sender<EngineCommand>,
     snapshot: Arc<Mutex<EngineSnapshot>>,
+    preview_slot: PreviewFrameSlot,
+    preview_v_slot: PreviewFrameSlot,
     preview_frame: Arc<Mutex<Option<PreviewBgraFrame>>>,
     preview_target_size: Arc<AtomicU64>,
     preview_wake: Arc<(Mutex<u64>, Condvar)>,
@@ -1696,11 +1698,12 @@ impl EngineRuntime {
         let preview_paused_worker = Arc::clone(&preview_paused);
         let preview_stop_worker = Arc::clone(&preview_stop);
 
+        let preview_slot_worker = preview_slot.clone();
         let preview_thread = std::thread::Builder::new()
             .name("midulive-gpui-preview".to_string())
             .spawn(move || {
                 preview_readback_loop(
-                    preview_slot,
+                    preview_slot_worker,
                     PREVIEW_WIDTH,
                     PREVIEW_HEIGHT,
                     preview_frame_worker,
@@ -1717,12 +1720,13 @@ impl EngineRuntime {
         let preview_v_wake_worker = Arc::clone(&preview_v_wake);
         let preview_v_paused_worker = Arc::clone(&preview_paused);
         let preview_v_stop_worker = Arc::clone(&preview_stop);
+        let preview_v_slot_worker = preview_v_slot.clone();
 
         let preview_v_thread = std::thread::Builder::new()
             .name("midulive-gpui-preview-v".to_string())
             .spawn(move || {
                 preview_readback_loop(
-                    preview_v_slot,
+                    preview_v_slot_worker,
                     VERTICAL_PREVIEW_WIDTH,
                     VERTICAL_PREVIEW_HEIGHT,
                     preview_v_frame_worker,
@@ -1738,6 +1742,8 @@ impl EngineRuntime {
             Self {
                 cmd_tx,
                 snapshot,
+                preview_slot,
+                preview_v_slot,
                 preview_frame,
                 preview_target_size,
                 preview_wake,
@@ -1788,24 +1794,22 @@ fn preview_readback_loop(
     paused: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) {
-    let mut renderer = match preview.create_offscreen_renderer(init_w, init_h) {
-        Ok(r) => r,
-        Err(err) => {
-            log::warn!("GPUI preview offscreen renderer failed to initialize: {err}");
-            return;
-        }
-    };
+    // El renderizador offscreen (readback GPU→CPU) sólo se crea bajo demanda si el adaptador
+    // no soporta handles DXGI compartidos; en modo zero-copy `PaintSurface` queda en `None`.
+    let mut renderer: Option<::platform::windows::preview::PreviewRenderer> = None;
 
     let mut last_seq = 0u64;
     let mut last_target = 0u64;
     let mut last_wake = 0u64;
     let mut emitted_seq = 0u64;
     while !stop.load(Ordering::Acquire) {
-        // Modo Gaming / ventana minimizada: suspende por completo el readback GPU→CPU
-        // para mantener 0 % de tráfico PCIe extra y 100 % del vídeo en VRAM.
-        if paused.load(Ordering::Acquire) {
+        // Modo Gaming / ventana minimizada / zero-copy DXGI activo: suspende por completo el
+        // readback GPU→CPU para mantener 0 % de tráfico PCIe extra y 100 % del vídeo en VRAM.
+        if paused.load(Ordering::Acquire) || preview.shared_bgra_preview().is_some() {
             let guard = wake.0.lock().unwrap_or_else(|e| e.into_inner());
-            if paused.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+            if (paused.load(Ordering::Acquire) || preview.shared_bgra_preview().is_some())
+                && !stop.load(Ordering::Acquire)
+            {
                 let (g, _) = wake
                     .1
                     .wait_timeout(guard, Duration::from_millis(250))
@@ -1817,8 +1821,18 @@ fn preview_readback_loop(
         let seq = preview.frame_seq();
         let packed_target = target_size.load(Ordering::Relaxed);
         if seq != 0 && (seq != last_seq || packed_target != last_target) {
+            let renderer_ref = match renderer.as_mut() {
+                Some(r) => r,
+                None => match preview.create_offscreen_renderer(init_w, init_h) {
+                    Ok(r) => renderer.insert(r),
+                    Err(err) => {
+                        log::warn!("GPUI preview offscreen renderer failed to initialize: {err}");
+                        return;
+                    }
+                },
+            };
             let (tw, th) = unpack_preview_size(packed_target);
-            match preview.read_bgra_for_size(&mut renderer, tw, th) {
+            match preview.read_bgra_for_size(renderer_ref, tw, th) {
                 Ok(Some((width, height, bytes))) => {
                     last_seq = seq;
                     last_target = packed_target;
@@ -4668,6 +4682,9 @@ struct MiduliveWindowsShell {
     last_revision: u64,
     last_preview_seq: u64,
     last_preview_v_seq: u64,
+    preview_surface_h: Option<WindowsDxgiSurface>,
+    preview_surface_v: Option<WindowsDxgiSurface>,
+    zerocopy_logged: bool,
     preview_image: Option<Arc<RenderImage>>,
     preview_image_v: Option<Arc<RenderImage>>,
     preview_bounds_h: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -4932,6 +4949,9 @@ impl MiduliveWindowsShell {
             last_revision: 0,
             last_preview_seq: 0,
             last_preview_v_seq: 0,
+            preview_surface_h: None,
+            preview_surface_v: None,
+            zerocopy_logged: false,
             preview_image: None,
             preview_image_v: None,
             preview_bounds_h: Rc::new(Cell::new(None)),
@@ -5060,38 +5080,87 @@ impl MiduliveWindowsShell {
         }
 
         if !should_pause_preview {
-            let next_frame = engine
-                .preview_frame
-                .try_lock()
-                .ok()
-                .and_then(|mut guard| guard.take());
-            if let Some(frame) = next_frame
-                && frame.seq != self.last_preview_seq
-                && let Some(render_img) =
-                    bgra_frame_to_render_image(frame.width, frame.height, frame.bytes)
-            {
-                self.last_preview_seq = frame.seq;
-                if let Some(old_img) = self.preview_image.replace(render_img) {
-                    let _ = window.drop_image(old_img);
+            if let Some(shared) = engine.preview_slot.shared_bgra_preview() {
+                if !self.zerocopy_logged {
+                    self.zerocopy_logged = true;
+                    log::info!("[PREVIEW] Zero-copy DXGI PaintSurface active (readback=off)");
+                    eprintln!("[PREVIEW] Zero-copy DXGI PaintSurface active (readback=off)");
                 }
-                changed = true;
+                let next_surface = WindowsDxgiSurface {
+                    shared_handle: shared.handle,
+                    width: shared.width,
+                    height: shared.height,
+                };
+                if self.preview_surface_h != Some(next_surface)
+                    || shared.frame_seq != self.last_preview_seq
+                {
+                    self.preview_surface_h = Some(next_surface);
+                    self.last_preview_seq = shared.frame_seq;
+                    if let Some(old_img) = self.preview_image.take() {
+                        let _ = window.drop_image(old_img);
+                    }
+                    changed = true;
+                }
+            } else {
+                if self.preview_surface_h.is_some() {
+                    self.preview_surface_h = None;
+                    changed = true;
+                }
+                let next_frame = engine
+                    .preview_frame
+                    .try_lock()
+                    .ok()
+                    .and_then(|mut guard| guard.take());
+                if let Some(frame) = next_frame
+                    && frame.seq != self.last_preview_seq
+                    && let Some(render_img) =
+                        bgra_frame_to_render_image(frame.width, frame.height, frame.bytes)
+                {
+                    self.last_preview_seq = frame.seq;
+                    if let Some(old_img) = self.preview_image.replace(render_img) {
+                        let _ = window.drop_image(old_img);
+                    }
+                    changed = true;
+                }
             }
 
-            let next_v_frame = engine
-                .preview_v_frame
-                .try_lock()
-                .ok()
-                .and_then(|mut guard| guard.take());
-            if let Some(frame) = next_v_frame
-                && frame.seq != self.last_preview_v_seq
-                && let Some(render_img) =
-                    bgra_frame_to_render_image(frame.width, frame.height, frame.bytes)
-            {
-                self.last_preview_v_seq = frame.seq;
-                if let Some(old_img) = self.preview_image_v.replace(render_img) {
-                    let _ = window.drop_image(old_img);
+            if let Some(shared) = engine.preview_v_slot.shared_bgra_preview() {
+                let next_surface = WindowsDxgiSurface {
+                    shared_handle: shared.handle,
+                    width: shared.width,
+                    height: shared.height,
+                };
+                if self.preview_surface_v != Some(next_surface)
+                    || shared.frame_seq != self.last_preview_v_seq
+                {
+                    self.preview_surface_v = Some(next_surface);
+                    self.last_preview_v_seq = shared.frame_seq;
+                    if let Some(old_img) = self.preview_image_v.take() {
+                        let _ = window.drop_image(old_img);
+                    }
+                    changed = true;
                 }
-                changed = true;
+            } else {
+                if self.preview_surface_v.is_some() {
+                    self.preview_surface_v = None;
+                    changed = true;
+                }
+                let next_v_frame = engine
+                    .preview_v_frame
+                    .try_lock()
+                    .ok()
+                    .and_then(|mut guard| guard.take());
+                if let Some(frame) = next_v_frame
+                    && frame.seq != self.last_preview_v_seq
+                    && let Some(render_img) =
+                        bgra_frame_to_render_image(frame.width, frame.height, frame.bytes)
+                {
+                    self.last_preview_v_seq = frame.seq;
+                    if let Some(old_img) = self.preview_image_v.replace(render_img) {
+                        let _ = window.drop_image(old_img);
+                    }
+                    changed = true;
+                }
             }
         }
 
@@ -6036,6 +6105,7 @@ impl MiduliveWindowsShell {
             self.active_canvas = CanvasId::Vertical;
         } else {
             self.active_canvas = CanvasId::Horizontal;
+            self.preview_surface_v = None;
             self.preview_image_v = None;
             self.last_preview_v_seq = 0;
         }
@@ -6466,12 +6536,22 @@ impl Render for MiduliveWindowsShell {
             );
 
         // --- Preview / Stage (Horizontal 16:9, Vertical 9:16 o ambos lado a lado) ---
+        #[derive(Clone)]
+        enum CanvasPreviewSource {
+            DxgiSurface(WindowsDxgiSurface),
+            CpuImage(Arc<RenderImage>),
+        }
+
         let build_canvas_pane = |canvas_id: CanvasId, cx: &mut Context<Self>| -> Div {
             let is_vert = canvas_id == CanvasId::Vertical;
-            let preview_img_opt = if is_vert {
-                self.preview_image_v.clone()
+            let preview_src_opt = if is_vert {
+                self.preview_surface_v
+                    .map(CanvasPreviewSource::DxgiSurface)
+                    .or_else(|| self.preview_image_v.clone().map(CanvasPreviewSource::CpuImage))
             } else {
-                self.preview_image.clone()
+                self.preview_surface_h
+                    .map(CanvasPreviewSource::DxgiSurface)
+                    .or_else(|| self.preview_image.clone().map(CanvasPreviewSource::CpuImage))
             };
             let bounds_cell = if is_vert {
                 self.preview_bounds_v.clone()
@@ -6512,7 +6592,7 @@ impl Render for MiduliveWindowsShell {
                 "preview-interactive-canvas-h"
             };
 
-            if let Some(preview_img_paint) = preview_img_opt {
+            if let Some(preview_src_paint) = preview_src_opt {
                 let interactive_canvas = div()
                     .id(pane_id)
                     .relative()
@@ -6575,14 +6655,21 @@ impl Render for MiduliveWindowsShell {
                                     origin: point(x, y),
                                     size: size(w, h),
                                 };
-                                let _ = window.paint_image(
-                                    canvas_rect,
-                                    canvas_rect,
-                                    Corners::default(),
-                                    preview_img_paint.clone(),
-                                    0,
-                                    false,
-                                );
+                                match &preview_src_paint {
+                                    CanvasPreviewSource::DxgiSurface(surface) => {
+                                        window.paint_surface(canvas_rect, *surface);
+                                    }
+                                    CanvasPreviewSource::CpuImage(img) => {
+                                        let _ = window.paint_image(
+                                            canvas_rect,
+                                            canvas_rect,
+                                            Corners::default(),
+                                            img.clone(),
+                                            0,
+                                            false,
+                                        );
+                                    }
+                                }
                                 let ct = px(1.0);
                                 let cl = canvas_rect.origin.x;
                                 let cr_top = canvas_rect.origin.y;

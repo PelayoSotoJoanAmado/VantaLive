@@ -17,7 +17,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
     D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_READ, D3D11_CULL_NONE,
     D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_RASTERIZER_DESC, D3D11_SAMPLER_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC,
+    D3D11_RASTERIZER_DESC, D3D11_RESOURCE_MISC_SHARED, D3D11_SAMPLER_DESC,
+    D3D11_SHADER_RESOURCE_VIEW_DESC,
     D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_SRV,
     D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
     D3D11_VIEWPORT, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
@@ -31,7 +32,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_WAS_STILL_DRAWING, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_STRETCH,
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGIResource,
+    IDXGISwapChain1,
 };
 use windows::core::{Interface, PCSTR};
 
@@ -130,11 +132,91 @@ struct PreviewCbData {
     _pad: f32,
 }
 
+/// Descriptor seguro de una textura BGRA (`B8G8R8A8_UNORM`) compartida por DXGI en VRAM
+/// para renderizar zero-copy en otro dispositivo D3D11 (p. ej. GPUI `PaintSurface`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SharedDxgiPreview {
+    /// Valor numérico del `HANDLE` DXGI (`IDXGIResource::GetSharedHandle`).
+    pub handle: usize,
+    pub width: u32,
+    pub height: u32,
+    pub frame_seq: u64,
+}
+
+/// Crea una textura BGRA `B8G8R8A8_UNORM` en VRAM intentando habilitar `D3D11_RESOURCE_MISC_SHARED`
+/// para compartirla zero-copy entre dispositivos D3D11. Si el adaptador no soporta recursos
+/// compartidos, degrada limpiamente a una textura local (`MiscFlags = 0`, `handle = None`).
+fn create_bgra_preview_texture(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+) -> Result<(ID3D11Texture2D, Option<usize>), String> {
+    let shared_desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
+    };
+    let mut shared_tex: Option<ID3D11Texture2D> = None;
+    // SAFETY: `device` es COM válido; `shared_desc` describe una textura BGRA compartible en VRAM.
+    let shared_res = unsafe { device.CreateTexture2D(&shared_desc, None, Some(&mut shared_tex)) };
+    if let Ok(()) = shared_res
+        && let Some(tex) = shared_tex
+    {
+        if let Ok(dxgi_res) = tex.cast::<IDXGIResource>() {
+            // SAFETY: `dxgi_res` proviene de una textura creada con `D3D11_RESOURCE_MISC_SHARED`.
+            match unsafe { dxgi_res.GetSharedHandle() } {
+                Ok(handle) if !handle.is_invalid() && !handle.0.is_null() => {
+                    return Ok((tex, Some(handle.0 as usize)));
+                }
+                Ok(_) => {
+                    log::warn!(
+                        "PreviewFrameSlot: GetSharedHandle returned null for {}x{}; falling back to CPU preview",
+                        width,
+                        height
+                    );
+                }
+                Err(err) => {
+                    log::warn!(
+                        "PreviewFrameSlot: GetSharedHandle failed ({err}); falling back to CPU preview"
+                    );
+                }
+            }
+        }
+    } else if let Err(err) = shared_res {
+        log::warn!(
+            "PreviewFrameSlot: CreateTexture2D(MISC_SHARED) failed ({err}); falling back to CPU preview"
+        );
+    }
+
+    let fallback_desc = D3D11_TEXTURE2D_DESC {
+        MiscFlags: 0,
+        ..shared_desc
+    };
+    let mut fallback_tex: Option<ID3D11Texture2D> = None;
+    // SAFETY: `device` es COM válido; `fallback_desc` describe una textura BGRA local en VRAM.
+    unsafe {
+        device
+            .CreateTexture2D(&fallback_desc, None, Some(&mut fallback_tex))
+            .map_err(|e| format!("CreateTexture2D(PreviewFrameSlot BGRA) failed: {e}"))?;
+    }
+    let tex = fallback_tex
+        .ok_or_else(|| "CreateTexture2D(PreviewFrameSlot BGRA) returned null".to_string())?;
+    Ok((tex, None))
+}
+
 struct PreviewSlotState {
     texture: Option<ID3D11Texture2D>,
     tex_size: Option<(u32, u32)>,
     bgra_texture: Option<ID3D11Texture2D>,
     bgra_size: Option<(u32, u32)>,
+    bgra_shared_handle: Option<usize>,
     has_frame: bool,
 }
 
@@ -182,6 +264,7 @@ impl PreviewFrameSlot {
                     tex_size: None,
                     bgra_texture: None,
                     bgra_size: None,
+                    bgra_shared_handle: None,
                     has_frame: false,
                 }),
                 frame_seq: AtomicU64::new(0),
@@ -211,6 +294,23 @@ impl PreviewFrameSlot {
         }
     }
 
+    /// Devuelve el descriptor del `HANDLE` DXGI compartido si existe un frame BGRA válido
+    /// en VRAM y el adaptador soporta `D3D11_RESOURCE_MISC_SHARED`.
+    pub fn shared_bgra_preview(&self) -> Option<SharedDxgiPreview> {
+        let guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.has_frame {
+            return None;
+        }
+        let handle = guard.bgra_shared_handle?;
+        let (width, height) = guard.bgra_size?;
+        Some(SharedDxgiPreview {
+            handle,
+            width,
+            height,
+            frame_seq: self.frame_seq(),
+        })
+    }
+
     pub fn clear(&self) {
         let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.has_frame = false;
@@ -218,6 +318,7 @@ impl PreviewFrameSlot {
         guard.texture = None;
         guard.bgra_size = None;
         guard.bgra_texture = None;
+        guard.bgra_shared_handle = None;
     }
 
     /// Copia `src` (`DXGI_FORMAT_NV12`, `D3D11_USAGE_DEFAULT`) a la textura NV12 interna
@@ -279,6 +380,7 @@ impl PreviewFrameSlot {
         }
         guard.bgra_texture = None;
         guard.bgra_size = None;
+        guard.bgra_shared_handle = None;
         guard.has_frame = true;
         self.inner.frame_seq.fetch_add(1, Ordering::Release);
         Ok(())
@@ -360,30 +462,11 @@ impl PreviewFrameSlot {
         }
 
         if guard.bgra_texture.is_none() || guard.bgra_size != Some(bgra_dims) {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: bgra_desc.Width,
-                Height: bgra_desc.Height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
-            };
-            let mut dst: Option<ID3D11Texture2D> = None;
-            // SAFETY: `self.inner.device` es COM válido; `desc` describe una textura BGRA en VRAM.
-            unsafe {
-                self.inner
-                    .device
-                    .CreateTexture2D(&desc, None, Some(&mut dst))
-                    .map_err(|e| format!("CreateTexture2D(PreviewFrameSlot BGRA) failed: {e}"))?;
-            }
-            guard.bgra_texture = Some(
-                dst.ok_or_else(|| "CreateTexture2D(PreviewFrameSlot BGRA) returned null".to_string())?,
-            );
+            let (tex, shared_handle) =
+                create_bgra_preview_texture(&self.inner.device, bgra_desc.Width, bgra_desc.Height)?;
+            guard.bgra_texture = Some(tex);
             guard.bgra_size = Some(bgra_dims);
+            guard.bgra_shared_handle = shared_handle;
         }
 
         if let Some(dst) = guard.texture.as_ref() {
@@ -398,6 +481,13 @@ impl PreviewFrameSlot {
             // dimensiones idénticas, y el contexto está protegido por `ID3D11Multithread` + `Mutex`.
             unsafe {
                 self.inner.context.CopyResource(dst, bgra_src);
+            }
+            if guard.bgra_shared_handle.is_some() {
+                // SAFETY: `Flush` envía la copia en VRAM al scheduler GPU para que otro
+                // dispositivo D3D11 (GPUI `OpenSharedResource`) vea el frame actualizado sin stalls.
+                unsafe {
+                    self.inner.context.Flush();
+                }
             }
         }
         guard.has_frame = true;
@@ -430,30 +520,11 @@ impl PreviewFrameSlot {
         let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
 
         if guard.bgra_texture.is_none() || guard.bgra_size != Some(bgra_dims) {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: bgra_desc.Width,
-                Height: bgra_desc.Height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
-            };
-            let mut dst: Option<ID3D11Texture2D> = None;
-            // SAFETY: `self.inner.device` es COM válido; `desc` describe una textura BGRA en VRAM.
-            unsafe {
-                self.inner
-                    .device
-                    .CreateTexture2D(&desc, None, Some(&mut dst))
-                    .map_err(|e| format!("CreateTexture2D(PreviewFrameSlot BGRA) failed: {e}"))?;
-            }
-            guard.bgra_texture = Some(
-                dst.ok_or_else(|| "CreateTexture2D(PreviewFrameSlot BGRA) returned null".to_string())?,
-            );
+            let (tex, shared_handle) =
+                create_bgra_preview_texture(&self.inner.device, bgra_desc.Width, bgra_desc.Height)?;
+            guard.bgra_texture = Some(tex);
             guard.bgra_size = Some(bgra_dims);
+            guard.bgra_shared_handle = shared_handle;
         }
 
         if let Some(dst) = guard.bgra_texture.as_ref() {
@@ -461,6 +532,12 @@ impl PreviewFrameSlot {
             // dimensiones idénticas, y el contexto está protegido por `ID3D11Multithread` + `Mutex`.
             unsafe {
                 self.inner.context.CopyResource(dst, bgra_src);
+            }
+            if guard.bgra_shared_handle.is_some() {
+                // SAFETY: `Flush` envía la copia en VRAM al scheduler GPU para visibilidad cross-device.
+                unsafe {
+                    self.inner.context.Flush();
+                }
             }
         }
         guard.texture = None;
@@ -1669,5 +1746,144 @@ mod tests {
             .expect("slot should return BGRA frame");
         assert_eq!((rw, rh), (w, h));
         assert_eq!(bytes, bgra_src, "direct BGRA readback must be bit-exact without 4:2:0 blur");
+    }
+
+    #[test]
+    fn preview_frame_slot_exports_and_opens_shared_dxgi_handle_cross_device() {
+        let gpu_producer = GpuDevice::new().expect("producer D3D11 GPU should initialize");
+        let gpu_consumer = GpuDevice::new().expect("consumer D3D11 GPU should initialize");
+        let slot = PreviewFrameSlot::new(&gpu_producer);
+        let w = 64u32;
+        let h = 32u32;
+
+        // Patrón BGRA distinguible (rojo puro, verde puro, azul puro) para verificar canales.
+        let mut bgra_src = vec![0u8; (w * h * 4) as usize];
+        for y in 0..(h as usize) {
+            for x in 0..(w as usize) {
+                let off = (y * (w as usize) + x) * 4;
+                let px = match (x / 16) % 3 {
+                    0 => [0u8, 0, 255, 255],   // Rojo puro en BGRA
+                    1 => [0u8, 255, 0, 255],   // Verde puro en BGRA
+                    _ => [255u8, 0, 0, 255],   // Azul puro en BGRA
+                };
+                bgra_src[off..off + 4].copy_from_slice(&px);
+            }
+        }
+
+        let src_desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: bgra_src.as_ptr().cast::<c_void>(),
+            SysMemPitch: w * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut bgra_tex: Option<ID3D11Texture2D> = None;
+        // SAFETY: `gpu_producer.device()` es COM válido y `bgra_src` tiene `w * h * 4` bytes.
+        unsafe {
+            gpu_producer
+                .device()
+                .CreateTexture2D(&src_desc, Some(&init), Some(&mut bgra_tex))
+                .expect("CreateTexture2D(BGRA) should succeed");
+        }
+        let bgra_tex = bgra_tex.expect("BGRA texture should be non-null");
+
+        slot.update_from_bgra(&bgra_tex)
+            .expect("update_from_bgra should succeed");
+
+        let shared = slot
+            .shared_bgra_preview()
+            .expect("hardware GPU must expose a DXGI shared preview handle");
+        assert_ne!(shared.handle, 0, "DXGI shared handle must be non-zero");
+        assert_eq!((shared.width, shared.height), (w, h));
+        assert_eq!(shared.frame_seq, 1);
+
+        // Abrir el HANDLE DXGI en un segundo ID3D11Device independiente (simulando GPUI).
+        let mut opened: Option<ID3D11Texture2D> = None;
+        // SAFETY: `shared.handle` es un handle válido emitido por `IDXGIResource::GetSharedHandle`
+        // en el mismo adaptador físico y la textura origen sigue viva en `slot`.
+        unsafe {
+            gpu_consumer
+                .device()
+                .OpenSharedResource::<ID3D11Texture2D>(
+                    windows::Win32::Foundation::HANDLE(shared.handle as *mut c_void),
+                    &mut opened,
+                )
+                .expect("OpenSharedResource cross-device should succeed");
+        }
+        let opened_tex = opened.expect("opened shared texture should be non-null");
+
+        // Verificar creación de SRV (lo que hace GPUI `draw_surfaces`).
+        let mut srv: Option<ID3D11ShaderResourceView> = None;
+        // SAFETY: `opened_tex` tiene `D3D11_BIND_SHADER_RESOURCE` y formato `B8G8R8A8_UNORM`.
+        unsafe {
+            gpu_consumer
+                .device()
+                .CreateShaderResourceView(&opened_tex, None, Some(&mut srv))
+                .expect("CreateShaderResourceView on shared texture should succeed");
+        }
+        assert!(srv.is_some());
+
+        // Leer los píxeles desde el dispositivo consumidor para confirmar visibilidad cross-device.
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut staging: Option<ID3D11Texture2D> = None;
+        // SAFETY: `gpu_consumer.device()` es COM válido; crea textura staging para verificación.
+        unsafe {
+            gpu_consumer
+                .device()
+                .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+                .expect("CreateTexture2D(staging) should succeed");
+        }
+        let staging = staging.expect("staging texture should be non-null");
+        // SAFETY: `opened_tex` y `staging` pertenecen a `gpu_consumer` con igual formato/tamaño.
+        unsafe {
+            gpu_consumer.context().CopyResource(&staging, &opened_tex);
+        }
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: `staging` tiene `D3D11_USAGE_STAGING` y `D3D11_CPU_ACCESS_READ`.
+        unsafe {
+            gpu_consumer
+                .context()
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .expect("Map(staging) should succeed");
+        }
+        let row_bytes = (w * 4) as usize;
+        let mut readback = vec![0u8; row_bytes * (h as usize)];
+        // SAFETY: `mapped.pData` es válido por `h` filas de `mapped.RowPitch` bytes.
+        unsafe {
+            let src_ptr = mapped.pData as *const u8;
+            for y in 0..(h as usize) {
+                std::ptr::copy_nonoverlapping(
+                    src_ptr.add(y * mapped.RowPitch as usize),
+                    readback.as_mut_ptr().add(y * row_bytes),
+                    row_bytes,
+                );
+            }
+            gpu_consumer.context().Unmap(&staging, 0);
+        }
+        assert_eq!(
+            readback, bgra_src,
+            "cross-device DXGI shared texture pixels must match producer bit-for-bit"
+        );
     }
 }

@@ -763,6 +763,18 @@ impl From<PolychromeSprite> for Primitive {
     }
 }
 
+/// Shared DXGI `B8G8R8A8_UNORM` texture handle for zero-copy GPU surface painting on Windows.
+#[cfg(target_os = "windows")]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct WindowsDxgiSurface {
+    /// Raw DXGI shared `HANDLE` (`IDXGIResource::GetSharedHandle`).
+    pub shared_handle: usize,
+    /// Texture width in pixels.
+    pub width: u32,
+    /// Texture height in pixels.
+    pub height: u32,
+}
+
 #[derive(Clone, Debug)]
 #[allow(missing_docs)]
 pub struct PaintSurface {
@@ -771,6 +783,8 @@ pub struct PaintSurface {
     pub content_mask: ContentMask<ScaledPixels>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
+    #[cfg(target_os = "windows")]
+    pub dxgi_surface: WindowsDxgiSurface,
 }
 
 impl From<PaintSurface> for Primitive {

@@ -14,12 +14,22 @@ pub enum SurfaceSource {
     /// A CoreVideo image buffer
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     Surface(CFRetained<CVPixelBuffer>),
+    /// A Windows DXGI shared GPU texture handle
+    #[cfg(target_os = "windows")]
+    DxgiSurface(crate::WindowsDxgiSurface),
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 impl From<CFRetained<CVPixelBuffer>> for SurfaceSource {
     fn from(value: CFRetained<CVPixelBuffer>) -> Self {
         SurfaceSource::Surface(value)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl From<crate::WindowsDxgiSurface> for SurfaceSource {
+    fn from(value: crate::WindowsDxgiSurface) -> Self {
+        SurfaceSource::DxgiSurface(value)
     }
 }
 
@@ -31,7 +41,7 @@ pub struct Surface {
 }
 
 /// Create a new surface element.
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "windows"))]
 pub fn surface(source: impl Into<SurfaceSource>) -> Surface {
     Surface {
         source: source.into(),
@@ -89,14 +99,14 @@ impl Element for Surface {
         _global_id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         #[cfg_attr(
-            not(any(target_os = "macos", target_os = "ios")),
+            not(any(target_os = "macos", target_os = "ios", target_os = "windows")),
             allow(unused_variables)
         )]
         bounds: Bounds<Pixels>,
         _: &mut Self::RequestLayoutState,
         _: &mut Self::PrepaintState,
         #[cfg_attr(
-            not(any(target_os = "macos", target_os = "ios")),
+            not(any(target_os = "macos", target_os = "ios", target_os = "windows")),
             allow(unused_variables)
         )]
         window: &mut Window,
@@ -112,6 +122,12 @@ impl Element for Surface {
                 let new_bounds = self.object_fit.get_bounds(bounds, size);
                 // TODO: Add support for corner_radii
                 window.paint_surface(new_bounds, surface.clone());
+            }
+            #[cfg(target_os = "windows")]
+            SurfaceSource::DxgiSurface(surface) => {
+                let size = crate::size(surface.width.into(), surface.height.into());
+                let new_bounds = self.object_fit.get_bounds(bounds, size);
+                window.paint_surface(new_bounds, *surface);
             }
             #[allow(unreachable_patterns)]
             _ => {}
