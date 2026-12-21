@@ -6,10 +6,16 @@
 //!
 //! 100% Rust seguro (`#![forbid(unsafe_code)]`). Modo por defecto en Windows (`cargo run`).
 
-use crate::config::{Canvas, Config, Destination, Platform, RecordCodec, next_save_seq};
+use crate::config::{
+    Canvas, Config, Destination, HotkeySettings, Platform, RecordCodec, next_save_seq,
+};
 use crate::engine::flv::{self, StreamInfo};
 use crate::engine::output::{BroadcastOptions, Broadcaster, DestState, Headers, OutputWorkers};
 use crate::engine::recorder::Recorder;
+use crate::engine::replay_buffer::{
+    DEFAULT_REPLAY_BUFFER_SECS, REPLAY_BUFFER_DURATIONS, ReplayBuffer, estimated_ram_mb,
+    sanitize_duration_secs, save_snapshot_to_dir,
+};
 use crate::engine::voice::{
     ClipDetector, LIMITER_LOOKAHEAD, Limiter, NOISE_GATE_DEFAULT_THRESHOLD_DB,
     NOISE_GATE_MAX_THRESHOLD_DB, NOISE_GATE_MIN_THRESHOLD_DB, VoiceChain,
@@ -52,6 +58,10 @@ use ::platform::windows::devices::{
 };
 use ::platform::windows::gpu::GpuDevice;
 use ::platform::windows::h264_encoder::{EncodedFrame, H264EncoderConfig, WindowsH264Encoder};
+use ::platform::windows::hotkeys::{
+    FeedbackTone, GlobalHotkeyManager, HotkeyAction, HotkeyCombo, HotkeyRegistrationStatus,
+    format_keystroke_combo, play_feedback_tone,
+};
 use ::platform::windows::mixer::{self, MixerConfig, MixerPeaks, WindowsAudioMixer};
 use ::platform::windows::preview::PreviewFrameSlot;
 use smallvec::smallvec;
@@ -847,6 +857,16 @@ pub struct GpuiRecorderState {
     pub stream_bitrate_kbps: Option<u32>,
     pub separate_stream_encoder: bool,
     pub pause_preview_on_record: bool,
+    pub replay_buffer_enabled: bool,
+    pub replay_buffer_secs: u32,
+    pub replay_active: bool,
+    pub replay_buffered_secs: u32,
+    pub replay_saving: bool,
+    pub last_replay_clip_name: Option<String>,
+    pub last_replay_saved_seq: u64,
+    pub last_replay_error: Option<String>,
+    pub hotkey_feedback_sound: bool,
+    pub hotkeys: HotkeySettings,
     pub output_dir: String,
     pub free_space_bytes: Option<u64>,
     pub peaks: MixerPeaks,
@@ -911,6 +931,16 @@ impl GpuiRecorderState {
             stream_bitrate_kbps: None,
             separate_stream_encoder: false,
             pause_preview_on_record: false,
+            replay_buffer_enabled: false,
+            replay_buffer_secs: DEFAULT_REPLAY_BUFFER_SECS,
+            replay_active: false,
+            replay_buffered_secs: 0,
+            replay_saving: false,
+            last_replay_clip_name: None,
+            last_replay_saved_seq: 0,
+            last_replay_error: None,
+            hotkey_feedback_sound: true,
+            hotkeys: HotkeySettings::default(),
             output_dir,
             free_space_bytes,
             peaks: MixerPeaks::default(),
@@ -1307,6 +1337,8 @@ enum EngineCommand {
     SetRecordVertical(bool),
     SetStreamBitrate(Option<u32>),
     SetSeparateStreamEncoder(bool),
+    SetReplayBuffer { enabled: bool, secs: u32 },
+    SaveReplayClip,
     StartRecording,
     StopRecording,
     StartStreaming(Vec<Destination>),
@@ -1523,6 +1555,7 @@ struct ActivePipeline {
     headers: Headers,
     recorder: Option<ActiveRecorder>,
     broadcaster: Option<ActiveBroadcaster>,
+    replay_buffer: Option<ReplayBuffer>,
     started: Instant,
     frame_idx: u32,
     encoded_video_frames: u32,
@@ -1994,6 +2027,8 @@ fn gpui_engine_loop(
     }
 
     let mut active: Option<ActivePipeline> = None;
+    let replay_save_result: Arc<Mutex<Option<Result<PathBuf, String>>>> =
+        Arc::new(Mutex::new(None));
     let mut next_capture_retry = if desktop.is_none() {
         let wait = capture_retry_backoff(capture_retry_attempts);
         capture_retry_attempts = capture_retry_attempts.saturating_add(1);
@@ -2010,6 +2045,31 @@ fn gpui_engine_loop(
         let mut cmd_dirty = false;
         let mut peak_dirty = false;
         let mut pending_transform: Option<CaptureTransform> = None;
+        if let Some(save_res) = replay_save_result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            state.replay_saving = false;
+            match save_res {
+                Ok(path) => {
+                    let clip_name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.display().to_string());
+                    log::info!("Replay Buffer clip saved: {}", path.display());
+                    state.last_replay_clip_name = Some(clip_name);
+                    state.last_replay_saved_seq = state.last_replay_saved_seq.wrapping_add(1);
+                    state.last_replay_error = None;
+                    state.free_space_bytes = free_space_bytes(Path::new(&state.output_dir));
+                }
+                Err(err) => {
+                    log::error!("Replay Buffer clip save failed: {err}");
+                    state.last_replay_error = Some(err);
+                }
+            }
+            cmd_dirty = true;
+        }
         let mut pending_layers: Option<(Vec<LayerSpec>, bool, Vec<LayerSpec>)> = None;
         let woke_from_cmd = woke_cmd.is_some();
         while let Some(cmd) = woke_cmd.take().or_else(|| cmd_rx.try_recv().ok()) {
@@ -2103,6 +2163,44 @@ fn gpui_engine_loop(
                                 let wait = capture_retry_backoff(capture_retry_attempts);
                                 capture_retry_attempts = capture_retry_attempts.saturating_add(1);
                                 next_capture_retry = Instant::now() + wait;
+                            }
+                        }
+                        // Si el Replay Buffer está activo en solitario, lo reiniciamos con la nueva configuración.
+                        if state.replay_buffer_enabled
+                            && active.as_ref().is_some_and(|p| {
+                                p.replay_buffer.is_some()
+                                    && p.recorder.is_none()
+                                    && p.broadcaster.is_none()
+                            })
+                        {
+                            if let Some(old) = active.take() {
+                                let _ = finalize_pipeline(old);
+                            }
+                            match create_pipeline(
+                                &gpu,
+                                &state,
+                                desktop.as_mut(),
+                                &mut audio_monitor,
+                                false,
+                                None,
+                            ) {
+                                Ok(mut pipeline) => {
+                                    let mut rb = ReplayBuffer::new(state.replay_buffer_secs);
+                                    for h in pipeline.headers.video.iter().chain(&pipeline.headers.audio) {
+                                        rb.push(h);
+                                    }
+                                    pipeline.replay_buffer = Some(rb);
+                                    active = Some(pipeline);
+                                    next_tick = Instant::now();
+                                    state.replay_active = true;
+                                    state.replay_buffered_secs = 0;
+                                }
+                                Err(err) => {
+                                    log::error!("Replay Buffer restart failed after video change: {err}");
+                                    state.replay_active = false;
+                                    state.replay_buffered_secs = 0;
+                                    state.last_replay_error = Some(err);
+                                }
                             }
                         }
                         cmd_dirty = true;
@@ -2226,6 +2324,110 @@ fn gpui_engine_loop(
                         cmd_dirty = true;
                     }
                 }
+                EngineCommand::SetReplayBuffer { enabled, secs } => {
+                    let secs = sanitize_duration_secs(secs);
+                    state.replay_buffer_enabled = enabled;
+                    state.replay_buffer_secs = secs;
+                    state.last_replay_error = None;
+                    if enabled {
+                        if let Some(pipeline) = active.as_mut() {
+                            if let Some(rb) = pipeline.replay_buffer.as_mut() {
+                                rb.set_duration_secs(secs);
+                            } else {
+                                let mut rb = ReplayBuffer::new(secs);
+                                for h in pipeline.headers.video.iter().chain(&pipeline.headers.audio) {
+                                    rb.push(h);
+                                }
+                                pipeline.replay_buffer = Some(rb);
+                            }
+                            state.replay_active = true;
+                        } else {
+                            match create_pipeline(
+                                &gpu,
+                                &state,
+                                desktop.as_mut(),
+                                &mut audio_monitor,
+                                false,
+                                None,
+                            ) {
+                                Ok(mut pipeline) => {
+                                    let mut rb = ReplayBuffer::new(secs);
+                                    for h in pipeline.headers.video.iter().chain(&pipeline.headers.audio) {
+                                        rb.push(h);
+                                    }
+                                    pipeline.replay_buffer = Some(rb);
+                                    active = Some(pipeline);
+                                    next_tick = Instant::now();
+                                    state.replay_active = true;
+                                    state.replay_buffered_secs = 0;
+                                }
+                                Err(err) => {
+                                    log::error!("Failed to start Replay Buffer pipeline: {err}");
+                                    state.replay_buffer_enabled = false;
+                                    state.replay_active = false;
+                                    state.replay_buffered_secs = 0;
+                                    state.last_replay_error = Some(err);
+                                }
+                            }
+                        }
+                    } else {
+                        state.replay_active = false;
+                        state.replay_buffered_secs = 0;
+                        if let Some(pipeline) = active.as_mut() {
+                            pipeline.replay_buffer = None;
+                            let has_other = pipeline.recorder.is_some()
+                                || pipeline.broadcaster.is_some()
+                                || pipeline.vertical.as_ref().is_some_and(|v| {
+                                    v.recorder.is_some() || v.broadcaster.is_some()
+                                });
+                            if !has_other && let Some(pipeline_owned) = active.take() {
+                                stop_pipeline_session(pipeline_owned, &mut state, &snapshot);
+                            }
+                        }
+                    }
+                    cmd_dirty = true;
+                }
+                EngineCommand::SaveReplayClip => {
+                    if !state.replay_saving {
+                        if let Some(pipeline) = active.as_ref()
+                            && let Some(rb) = pipeline.replay_buffer.as_ref()
+                        {
+                            if let Some(snap) = rb.snapshot_for_save(Some(&pipeline.headers)) {
+                                state.replay_saving = true;
+                                state.last_replay_error = None;
+                                let out_dir = PathBuf::from(&state.output_dir);
+                                let info = pipeline.stream_info();
+                                let out_cell = Arc::clone(&replay_save_result);
+                                ::platform::windows::spawn_detached(
+                                    "val-live-replay-save",
+                                    move || {
+                                        let res = save_snapshot_to_dir(&snap, &out_dir, &info)
+                                            .map_err(|e| e.to_string());
+                                        *out_cell.lock().unwrap_or_else(|e| e.into_inner()) =
+                                            Some(res);
+                                    },
+                                );
+                            } else {
+                                state.last_replay_error = Some(
+                                    tr(
+                                        "Aún no hay suficientes fotogramas en el Replay Buffer.",
+                                        "Not enough frames in Replay Buffer yet.",
+                                    )
+                                    .to_string(),
+                                );
+                            }
+                        } else {
+                            state.last_replay_error = Some(
+                                tr(
+                                    "Activa el Replay Buffer en Ajustes → Grabación para guardar clips.",
+                                    "Enable Replay Buffer in Settings → Recording to save clips.",
+                                )
+                                .to_string(),
+                            );
+                        }
+                        cmd_dirty = true;
+                    }
+                }
                 EngineCommand::StartRecording => {
                     if state.phase == RecordingPhase::Idle {
                         state.free_space_bytes = free_space_bytes(Path::new(&state.output_dir));
@@ -2270,12 +2472,13 @@ fn gpui_engine_loop(
                     if let Some(pipeline) = active.as_mut()
                         && pipeline.recorder.is_some()
                     {
-                        let has_stream = pipeline.broadcaster.is_some()
+                        let has_other = pipeline.broadcaster.is_some()
+                            || pipeline.replay_buffer.is_some()
                             || pipeline
                                 .vertical
                                 .as_ref()
                                 .is_some_and(|v| v.broadcaster.is_some());
-                        if has_stream {
+                        if has_other {
                             detach_recorder_only(pipeline, &mut state, &snapshot);
                         } else if let Some(pipeline_owned) = active.take() {
                             stop_pipeline_session(pipeline_owned, &mut state, &snapshot);
@@ -2349,7 +2552,7 @@ fn gpui_engine_loop(
                                 .as_ref()
                                 .is_some_and(|v| v.broadcaster.is_some()))
                     {
-                        if pipeline.recorder.is_some() {
+                        if pipeline.recorder.is_some() || pipeline.replay_buffer.is_some() {
                             detach_broadcaster_only(pipeline, &mut state, &snapshot);
                         } else if let Some(pipeline_owned) = active.take() {
                             stop_pipeline_session(pipeline_owned, &mut state, &snapshot);
@@ -2541,11 +2744,13 @@ fn gpui_engine_loop(
                 state.stream_elapsed_secs = 0;
                 state.stream_dropped_frames = 0;
                 state.dest_statuses.clear();
+                state.replay_active = false;
+                state.replay_buffered_secs = 0;
                 state.fail_to_idle(err);
                 cmd_dirty = true;
             } else if let Some(err) = async_rec_err {
                 log::error!("GPUI recorder background writer error: {err}");
-                if pipeline.broadcaster.is_some() {
+                if pipeline.broadcaster.is_some() || pipeline.replay_buffer.is_some() {
                     detach_recorder_only(pipeline, &mut state, &snapshot);
                     state.last_error = Some(err);
                 } else {
@@ -2820,6 +3025,7 @@ fn create_pipeline(
         headers,
         recorder: None,
         broadcaster: None,
+        replay_buffer: None,
         started: Instant::now(),
         frame_idx: 0,
         encoded_video_frames: 0,
@@ -3212,6 +3418,7 @@ fn push_encoded_frames(
     headers: &mut Headers,
     recorder: Option<&Recorder>,
     broadcaster: Option<&Broadcaster>,
+    mut replay_buffer: Option<&mut ReplayBuffer>,
     frames: Vec<EncodedFrame>,
     encoded_count: &mut u32,
 ) {
@@ -3224,6 +3431,9 @@ fn push_encoded_frames(
             }
             if let Some(bc) = broadcaster {
                 bc.push(&hdr);
+            }
+            if let Some(rb) = replay_buffer.as_deref_mut() {
+                rb.push(&hdr);
             }
         }
         if let Some(pkt) = flv::video_frame_track(
@@ -3243,6 +3453,9 @@ fn push_encoded_frames(
             }
             if let Some(bc) = broadcaster {
                 bc.push(&pkt);
+            }
+            if let Some(rb) = replay_buffer.as_deref_mut() {
+                rb.push(&pkt);
             }
             *encoded_count += 1;
         }
@@ -3277,6 +3490,7 @@ fn step_pipeline_frame(
         &mut pipeline.headers,
         primary_rec,
         primary_bc,
+        pipeline.replay_buffer.as_mut(),
         frames,
         &mut pipeline.encoded_video_frames,
     );
@@ -3289,6 +3503,7 @@ fn step_pipeline_frame(
                     &mut sec.headers,
                     None,
                     pipeline.broadcaster.as_ref().map(|b| &b.broadcaster),
+                    None,
                     sec_frames,
                     &mut sec_count,
                 );
@@ -3297,6 +3512,7 @@ fn step_pipeline_frame(
                 push_encoded_frames(
                     &mut sec.headers,
                     pipeline.recorder.as_ref().map(|r| &r.recorder),
+                    None,
                     None,
                     sec_frames,
                     &mut sec_count,
@@ -3313,6 +3529,7 @@ fn step_pipeline_frame(
             &mut vert.headers,
             vert.recorder.as_ref().map(|r| &r.recorder),
             vert.broadcaster.as_ref().map(|b| &b.broadcaster),
+            None,
             v_frames,
             &mut vert.encoded_frames,
         );
@@ -3360,6 +3577,9 @@ fn step_pipeline_frame(
             }
             if let Some(bc) = pipeline.broadcaster.as_ref() {
                 bc.broadcaster.push(&media_pkt);
+            }
+            if let Some(rb) = pipeline.replay_buffer.as_mut() {
+                rb.push(&media_pkt);
             }
             if let Some(vert) = pipeline.vertical.as_ref() {
                 if let Some(vrec) = vert.recorder.as_ref() {
@@ -3410,6 +3630,13 @@ fn step_pipeline_frame(
         state.elapsed_secs = rec.started.elapsed().as_secs();
         state.bytes_written = rec.recorder_bytes.load(Ordering::Relaxed);
     }
+    if let Some(rb) = pipeline.replay_buffer.as_ref() {
+        state.replay_active = true;
+        state.replay_buffered_secs = rb.buffered_ms() / 1000;
+    } else {
+        state.replay_active = false;
+        state.replay_buffered_secs = 0;
+    }
     if pipeline.broadcaster.is_some()
         || pipeline
             .vertical
@@ -3441,7 +3668,7 @@ fn detach_recorder_only(
         && let Ok(tail) = sec.encoder.finish()
     {
         let mut c = 0u32;
-        push_encoded_frames(&mut sec.headers, Some(&rec.recorder), None, tail, &mut c);
+        push_encoded_frames(&mut sec.headers, Some(&rec.recorder), None, None, tail, &mut c);
     }
     if let Some(vert) = pipeline.vertical.as_mut()
         && let Some(vrec) = vert.recorder.take()
@@ -3452,6 +3679,7 @@ fn detach_recorder_only(
             push_encoded_frames(
                 &mut vert.headers,
                 Some(&vrec.recorder),
+                None,
                 None,
                 tail,
                 &mut vert.encoded_frames,
@@ -3501,7 +3729,7 @@ fn detach_broadcaster_only(
             && let Ok(tail) = sec.encoder.finish()
         {
             let mut c = 0u32;
-            push_encoded_frames(&mut sec.headers, None, Some(&bc.broadcaster), tail, &mut c);
+            push_encoded_frames(&mut sec.headers, None, Some(&bc.broadcaster), None, tail, &mut c);
         }
         bc.broadcaster.stop();
         bc.workers.wait();
@@ -3515,6 +3743,7 @@ fn detach_broadcaster_only(
                 &mut vert.headers,
                 None,
                 Some(&vbc.broadcaster),
+                None,
                 tail,
                 &mut vert.encoded_frames,
             );
@@ -3556,6 +3785,7 @@ fn finalize_pipeline(mut pipeline: ActivePipeline) -> (Option<Result<PathBuf, St
                 &mut pipeline.headers,
                 primary_rec,
                 primary_bc,
+                None,
                 tail,
                 &mut pipeline.encoded_video_frames,
             );
@@ -3573,12 +3803,14 @@ fn finalize_pipeline(mut pipeline: ActivePipeline) -> (Option<Result<PathBuf, St
                         &mut sec.headers,
                         None,
                         pipeline.broadcaster.as_ref().map(|b| &b.broadcaster),
+                        None,
                         tail,
                         &mut c,
                     ),
                     SecondaryTarget::Recorder => push_encoded_frames(
                         &mut sec.headers,
                         pipeline.recorder.as_ref().map(|r| &r.recorder),
+                        None,
                         None,
                         tail,
                         &mut c,
@@ -3692,6 +3924,7 @@ fn finalize_pipeline(mut pipeline: ActivePipeline) -> (Option<Result<PathBuf, St
                 &mut vert.headers,
                 vert.recorder.as_ref().map(|r| &r.recorder),
                 vert.broadcaster.as_ref().map(|b| &b.broadcaster),
+                None,
                 tail,
                 &mut vert.encoded_frames,
             );
@@ -3780,6 +4013,8 @@ fn stop_pipeline_session(
         state.stream_dropped_frames = 0;
         state.dest_statuses.clear();
     }
+    state.replay_active = false;
+    state.replay_buffered_secs = 0;
     publish_snapshot(snapshot, state);
 }
 
@@ -3817,6 +4052,8 @@ fn persist_shell_config(
     cfg.output.record_vertical = state.record_vertical;
     cfg.output.stream_bitrate_kbps = state.stream_bitrate_kbps;
     cfg.output.separate_stream_encoder = state.separate_stream_encoder;
+    cfg.output.replay_buffer_enabled = state.replay_buffer_enabled;
+    cfg.output.replay_buffer_secs = sanitize_duration_secs(state.replay_buffer_secs);
     cfg.output.record_dir = state.output_dir.clone();
     cfg.audio.system_muted = !state.system_audio_enabled;
     cfg.audio.mic_muted = !state.mic_enabled;
@@ -3829,6 +4066,8 @@ fn persist_shell_config(
     cfg.audio.mic_device = state.selected_mic_device_id.clone();
     cfg.ui.language = language;
     cfg.ui.pause_preview_on_record = state.pause_preview_on_record;
+    cfg.ui.hotkey_feedback_sound = state.hotkey_feedback_sound;
+    cfg.ui.hotkeys = state.hotkeys.clone();
     for item in destinations {
         let updated = item.to_config_dest();
         if let Some(existing) = cfg
@@ -4459,16 +4698,18 @@ enum SettingsTab {
     Stream,
     Recording,
     Audio,
+    Hotkeys,
     General,
     About,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Video,
         Self::Stream,
         Self::Recording,
         Self::Audio,
+        Self::Hotkeys,
         Self::General,
         Self::About,
     ];
@@ -4479,6 +4720,7 @@ impl SettingsTab {
             Self::Stream => "Stream",
             Self::Recording => tr("Grabación", "Recording"),
             Self::Audio => "Audio",
+            Self::Hotkeys => tr("Atajos", "Hotkeys"),
             Self::General => "General",
             Self::About => tr("Acerca de", "About"),
         }
@@ -4495,12 +4737,16 @@ impl SettingsTab {
                 "Configure stream keys, custom RTMP URL, and live multistreaming.",
             ),
             Self::Recording => tr(
-                "Modo Simple con presets en 1 clic o Modo Avanzado completo.",
-                "Simple Mode with 1-click presets or full Advanced Mode.",
+                "Modo Simple con presets en 1 clic, Replay Buffer o Modo Avanzado completo.",
+                "Simple Mode with 1-click presets, Replay Buffer, or full Advanced Mode.",
             ),
             Self::Audio => tr(
                 "Dispositivos WASAPI, supresión de ruido IA y procesado de voz.",
                 "WASAPI devices, AI noise suppression, and voice processing.",
+            ),
+            Self::Hotkeys => tr(
+                "Atajos globales de Windows (funcionan dentro de juegos en pantalla completa) y sonido de confirmación.",
+                "Global Windows hotkeys (work inside fullscreen games) and confirmation sound.",
             ),
             Self::General => tr(
                 "Idioma de la interfaz y restablecimiento de encuadre.",
@@ -4519,6 +4765,7 @@ impl SettingsTab {
             Self::Stream => AppIcon::Radio.icon(),
             Self::Recording => AppIcon::Record.icon(),
             Self::Audio => AppIcon::Volume.icon(),
+            Self::Hotkeys => Icon::new(IconName::Settings2),
             Self::General => Icon::new(IconName::Settings),
             Self::About => AppIcon::BadgeCheck.icon(),
         }
@@ -4710,6 +4957,12 @@ struct MiduliveWindowsShell {
     settings_tab: SettingsTab,
     settings_mode: SettingsMode,
     selected_stream_dest: usize,
+    hotkey_manager: Option<GlobalHotkeyManager>,
+    hotkey_status: HotkeyRegistrationStatus,
+    capturing_hotkey: Option<HotkeyAction>,
+    hotkey_capture_error: Option<String>,
+    replay_toast: Option<(String, Instant)>,
+    last_seen_replay_seq: u64,
     preview_paused: bool,
     preview_paused_for_gaming: bool,
     closing: bool,
@@ -4796,6 +5049,27 @@ impl MiduliveWindowsShell {
             }
         };
         state.pause_preview_on_record = cfg.ui.pause_preview_on_record;
+        state.replay_buffer_enabled = cfg.output.replay_buffer_enabled;
+        state.replay_buffer_secs = sanitize_duration_secs(cfg.output.replay_buffer_secs);
+        state.hotkey_feedback_sound = cfg.ui.hotkey_feedback_sound;
+        state.hotkeys = cfg.ui.hotkeys.clone();
+
+        let initial_bindings = vec![
+            (HotkeyAction::SaveReplay, state.hotkeys.save_replay.clone()),
+            (
+                HotkeyAction::ToggleRecording,
+                state.hotkeys.toggle_recording.clone(),
+            ),
+            (
+                HotkeyAction::ToggleMicMute,
+                state.hotkeys.toggle_mic_mute.clone(),
+            ),
+            (
+                HotkeyAction::ToggleStreaming,
+                state.hotkeys.toggle_streaming.clone(),
+            ),
+        ];
+        let (hotkey_mgr, hotkey_status) = GlobalHotkeyManager::start(&initial_bindings);
 
         let mic_slider = cx.new(|_| {
             SliderState::new()
@@ -4973,10 +5247,24 @@ impl MiduliveWindowsShell {
             editing_source: None,
             available_cameras: Vec::new(),
             available_windows: Vec::new(),
-            show_settings: false,
-            settings_tab: SettingsTab::Recording,
+            show_settings: std::env::var("VAL_LIVE_VERIFY_TAB").is_ok(),
+            settings_tab: match std::env::var("VAL_LIVE_VERIFY_TAB")
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "hotkeys" => SettingsTab::Hotkeys,
+                "recording" => SettingsTab::Recording,
+                _ => SettingsTab::Recording,
+            },
             settings_mode: SettingsMode::Simple,
             selected_stream_dest: 0,
+            hotkey_manager: Some(hotkey_mgr),
+            hotkey_status,
+            capturing_hotkey: None,
+            hotkey_capture_error: None,
+            replay_toast: None,
+            last_seen_replay_seq: 0,
             preview_paused: false,
             preview_paused_for_gaming: false,
             closing: false,
@@ -4986,6 +5274,12 @@ impl MiduliveWindowsShell {
             poll_task: Some(poll_task),
         };
         shell.sync_layers_to_engine();
+        if shell.state.replay_buffer_enabled {
+            shell.send_cmd(EngineCommand::SetReplayBuffer {
+                enabled: true,
+                secs: shell.state.replay_buffer_secs,
+            });
+        }
         shell.scenes_dirty_since = None;
         shell
     }
@@ -5008,6 +5302,7 @@ impl MiduliveWindowsShell {
             self.flush_persisted_scenes();
         }
         drop(self.poll_task.take());
+        drop(self.hotkey_manager.take());
         drop(self.engine.take());
     }
 
@@ -5015,31 +5310,66 @@ impl MiduliveWindowsShell {
         if self.closing {
             return false;
         }
-        let Some(engine) = self.engine.as_ref() else {
-            return false;
-        };
 
         let mut changed = false;
+
+        let mut triggered_actions = Vec::new();
+        if let Some(mgr) = self.hotkey_manager.as_ref() {
+            while let Some(act) = mgr.try_recv() {
+                triggered_actions.push(act);
+            }
+        }
+        if !triggered_actions.is_empty() && self.capturing_hotkey.is_none() {
+            for act in triggered_actions {
+                self.handle_global_hotkey(act, cx);
+            }
+            changed = true;
+        }
+
+        let Some(engine) = self.engine.as_ref() else {
+            return changed;
+        };
 
         if let Ok(guard) = engine.snapshot.try_lock()
             && guard.revision != self.last_revision
         {
             self.last_revision = guard.revision;
             let pause_preview_on_record = self.state.pause_preview_on_record;
+            let hotkey_feedback_sound = self.state.hotkey_feedback_sound;
+            let hotkeys = self.state.hotkeys.clone();
             self.state = guard.state.clone();
             self.state.pause_preview_on_record = pause_preview_on_record;
+            self.state.hotkey_feedback_sound = hotkey_feedback_sound;
+            self.state.hotkeys = hotkeys;
+            if self.state.last_replay_saved_seq != self.last_seen_replay_seq {
+                self.last_seen_replay_seq = self.state.last_replay_saved_seq;
+                let clip_label = self
+                    .state
+                    .last_replay_clip_name
+                    .clone()
+                    .unwrap_or_else(|| tr("Clip guardado", "Clip saved").to_string());
+                self.replay_toast = Some((clip_label, Instant::now()));
+                self.play_tone(FeedbackTone::ClipSaved);
+            }
+            changed = true;
+        }
+
+        if let Some((_, at)) = self.replay_toast.as_ref()
+            && at.elapsed() >= Duration::from_secs(4)
+        {
+            self.replay_toast = None;
             changed = true;
         }
 
         // Optimización Gaming / Valorant: si la ventana está minimizada/oculta o si el toggle
-        // "Pausar preview al grabar" está activo durante una grabación, suspendemos el readback
-        // GPU→CPU (`preview_readback_loop`) y evitamos copias/subidas de `bgra_output` a GPUI.
+        // "Pausar preview al grabar" está activo durante una grabación o Replay Buffer, suspendemos
+        // el readback GPU→CPU (`preview_readback_loop`) y evitamos copias/subidas de `bgra_output`.
         let vp = window.viewport_size();
         let window_hidden = vp.width <= px(1.)
             || vp.height <= px(1.)
             || ::platform::windows::window::is_process_window_minimized_or_hidden();
-        let recording_pause =
-            self.state.pause_preview_on_record && self.state.phase == RecordingPhase::Recording;
+        let recording_pause = self.state.pause_preview_on_record
+            && (self.state.phase == RecordingPhase::Recording || self.state.replay_active);
         let should_pause_preview = window_hidden || recording_pause;
 
         if self.preview_paused != should_pause_preview {
@@ -6209,7 +6539,10 @@ impl MiduliveWindowsShell {
 
     fn toggle_settings(&mut self, cx: &mut Context<Self>) {
         self.show_settings = !self.show_settings;
-        if self.show_settings {
+        if !self.show_settings {
+            self.capturing_hotkey = None;
+            self.hotkey_capture_error = None;
+        } else {
             self.send_cmd(EngineCommand::RefreshAudioDevices);
         }
         cx.notify();
@@ -6258,6 +6591,171 @@ impl MiduliveWindowsShell {
                 cx.notify();
             }
             StreamPhase::Stopping => {}
+        }
+    }
+
+    fn play_tone(&self, tone: FeedbackTone) {
+        if self.state.hotkey_feedback_sound {
+            play_feedback_tone(tone);
+        }
+    }
+
+    fn hotkey_bindings(&self) -> Vec<(HotkeyAction, String)> {
+        vec![
+            (HotkeyAction::SaveReplay, self.state.hotkeys.save_replay.clone()),
+            (
+                HotkeyAction::ToggleRecording,
+                self.state.hotkeys.toggle_recording.clone(),
+            ),
+            (
+                HotkeyAction::ToggleMicMute,
+                self.state.hotkeys.toggle_mic_mute.clone(),
+            ),
+            (
+                HotkeyAction::ToggleStreaming,
+                self.state.hotkeys.toggle_streaming.clone(),
+            ),
+        ]
+    }
+
+    fn hotkey_value(&self, action: HotkeyAction) -> &str {
+        match action {
+            HotkeyAction::SaveReplay => &self.state.hotkeys.save_replay,
+            HotkeyAction::ToggleRecording => &self.state.hotkeys.toggle_recording,
+            HotkeyAction::ToggleMicMute => &self.state.hotkeys.toggle_mic_mute,
+            HotkeyAction::ToggleStreaming => &self.state.hotkeys.toggle_streaming,
+        }
+    }
+
+    fn set_hotkey_value(&mut self, action: HotkeyAction, value: String, cx: &mut Context<Self>) {
+        match action {
+            HotkeyAction::SaveReplay => self.state.hotkeys.save_replay = value,
+            HotkeyAction::ToggleRecording => self.state.hotkeys.toggle_recording = value,
+            HotkeyAction::ToggleMicMute => self.state.hotkeys.toggle_mic_mute = value,
+            HotkeyAction::ToggleStreaming => self.state.hotkeys.toggle_streaming = value,
+        }
+        self.hotkey_capture_error = None;
+        self.apply_hotkeys(cx);
+    }
+
+    fn apply_hotkeys(&mut self, cx: &mut Context<Self>) {
+        let bindings = self.hotkey_bindings();
+        if let Some(mgr) = self.hotkey_manager.as_ref() {
+            self.hotkey_status = mgr.update_bindings(&bindings);
+        }
+        persist_shell_config(&self.state, &self.destinations, self.language);
+        cx.notify();
+    }
+
+    fn reset_default_hotkeys(&mut self, cx: &mut Context<Self>) {
+        self.capturing_hotkey = None;
+        self.hotkey_capture_error = None;
+        self.state.hotkeys = HotkeySettings::default();
+        self.apply_hotkeys(cx);
+    }
+
+    fn toggle_hotkey_feedback_sound(&mut self, cx: &mut Context<Self>) {
+        self.state.hotkey_feedback_sound = !self.state.hotkey_feedback_sound;
+        if self.state.hotkey_feedback_sound {
+            play_feedback_tone(FeedbackTone::ClipSaved);
+        }
+        persist_shell_config(&self.state, &self.destinations, self.language);
+        cx.notify();
+    }
+
+    fn duplicate_hotkey_actions(&self) -> Vec<HotkeyAction> {
+        let parsed: Vec<(HotkeyAction, Option<HotkeyCombo>)> = HotkeyAction::ALL
+            .into_iter()
+            .map(|a| (a, HotkeyCombo::parse(self.hotkey_value(a)).ok().flatten()))
+            .collect();
+        let mut dups = Vec::new();
+        for (i, (act_a, combo_a)) in parsed.iter().enumerate() {
+            let Some(ca) = combo_a else { continue };
+            for (j, (_, combo_b)) in parsed.iter().enumerate() {
+                if i != j && combo_b.is_some_and(|cb| cb == *ca) {
+                    dups.push(*act_a);
+                    break;
+                }
+            }
+        }
+        dups
+    }
+
+    fn toggle_replay_buffer(&mut self, cx: &mut Context<Self>) {
+        let next = !self.state.replay_buffer_enabled;
+        let secs = sanitize_duration_secs(self.state.replay_buffer_secs);
+        self.state.replay_buffer_enabled = next;
+        self.state.replay_buffer_secs = secs;
+        self.send_cmd(EngineCommand::SetReplayBuffer {
+            enabled: next,
+            secs,
+        });
+        persist_shell_config(&self.state, &self.destinations, self.language);
+        cx.notify();
+    }
+
+    fn set_replay_buffer_secs(&mut self, secs: u32, cx: &mut Context<Self>) {
+        let secs = sanitize_duration_secs(secs);
+        if self.state.replay_buffer_secs == secs {
+            return;
+        }
+        self.state.replay_buffer_secs = secs;
+        if self.state.replay_buffer_enabled {
+            self.send_cmd(EngineCommand::SetReplayBuffer {
+                enabled: true,
+                secs,
+            });
+        }
+        persist_shell_config(&self.state, &self.destinations, self.language);
+        cx.notify();
+    }
+
+    fn save_replay_clip(&mut self, cx: &mut Context<Self>) {
+        if !self.state.replay_buffer_enabled && !self.state.replay_active {
+            self.play_tone(FeedbackTone::Error);
+            return;
+        }
+        self.send_cmd(EngineCommand::SaveReplayClip);
+        cx.notify();
+    }
+
+    fn handle_global_hotkey(&mut self, action: HotkeyAction, cx: &mut Context<Self>) {
+        match action {
+            HotkeyAction::SaveReplay => {
+                self.save_replay_clip(cx);
+            }
+            HotkeyAction::ToggleRecording => {
+                let starting = self.state.phase == RecordingPhase::Idle;
+                let stopping = self.state.phase == RecordingPhase::Recording;
+                self.toggle_recording(cx);
+                if starting {
+                    self.play_tone(FeedbackTone::RecordingStarted);
+                } else if stopping {
+                    self.play_tone(FeedbackTone::RecordingStopped);
+                }
+            }
+            HotkeyAction::ToggleMicMute => {
+                let next_enabled = !self.state.mic_enabled;
+                self.state.set_mic_enabled(next_enabled);
+                self.send_cmd(EngineCommand::SetMicEnabled(next_enabled));
+                persist_shell_config(&self.state, &self.destinations, self.language);
+                self.play_tone(if next_enabled {
+                    FeedbackTone::MicUnmuted
+                } else {
+                    FeedbackTone::MicMuted
+                });
+                cx.notify();
+            }
+            HotkeyAction::ToggleStreaming => {
+                let starting = self.state.stream_phase == StreamPhase::Idle;
+                let stopping = self.state.stream_phase == StreamPhase::Live;
+                self.toggle_streaming(cx);
+                if starting {
+                    self.play_tone(FeedbackTone::StreamStarted);
+                } else if stopping {
+                    self.play_tone(FeedbackTone::StreamStopped);
+                }
+            }
         }
     }
 }
@@ -7636,6 +8134,147 @@ impl Render for MiduliveWindowsShell {
                             !is_simple,
                         ));
 
+                    let make_replay_buffer_card = || {
+                        let replay_on = self.state.replay_buffer_enabled;
+                        let replay_secs = sanitize_duration_secs(self.state.replay_buffer_secs);
+                        let est_mb = estimated_ram_mb(
+                            replay_secs,
+                            video.video_bitrate_kbps,
+                            video.audio_bitrate_kbps,
+                        );
+                        let save_key = self.state.hotkeys.save_replay.trim();
+                        let save_hint = if save_key.is_empty() {
+                            tr(
+                                "0 escrituras a disco hasta que guardes el clip en «clips/».",
+                                "0 disk writes until you save a clip to 'clips/'.",
+                            )
+                            .to_string()
+                        } else if i18n::is_english() {
+                            format!(
+                                "0 disk writes until you press {save_key} — clips save to 'clips/'."
+                            )
+                        } else {
+                            format!(
+                                "0 escrituras a disco hasta pulsar {save_key} — los clips se guardan en «clips/»."
+                            )
+                        };
+
+                        let dur_pills = REPLAY_BUFFER_DURATIONS.into_iter().map(|secs| {
+                            let selected = replay_secs == secs;
+                            div()
+                                .id(SharedString::from(format!("replay-dur-{secs}")))
+                                .flex_1()
+                                .h(px(32.))
+                                .rounded(theme.radius)
+                                .border_1()
+                                .border_color(if selected {
+                                    palette::accent()
+                                } else {
+                                    theme.border
+                                })
+                                .bg(if selected {
+                                    palette::row_selected()
+                                } else {
+                                    palette::panel()
+                                })
+                                .cursor_pointer()
+                                .when(!selected, |el| el.hover(|s| s.bg(palette::row_hover())))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(13.))
+                                .font_semibold()
+                                .font_features(tabular_figures())
+                                .text_color(if selected {
+                                    theme.foreground
+                                } else {
+                                    theme.muted_foreground
+                                })
+                                .child(format!("{secs} s"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_replay_buffer_secs(secs, cx);
+                                }))
+                        });
+
+                        settings_group(
+                            tr(
+                                "Replay Buffer (Clips rápidos)",
+                                "Replay Buffer (Instant Clips)",
+                            ),
+                            v_flex()
+                                .gap_2p5()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_3()
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.5))
+                                                        .font_medium()
+                                                        .text_color(theme.foreground)
+                                                        .child(tr(
+                                                            "Mantener los últimos segundos en RAM",
+                                                            "Keep the last seconds in RAM",
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(save_hint),
+                                                ),
+                                        )
+                                        .child(
+                                            Switch::new("toggle-replay-buffer")
+                                                .checked(replay_on)
+                                                .on_change(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_replay_buffer(cx);
+                                                })),
+                                        ),
+                                )
+                                .child(h_flex().gap_2().children(dur_pills))
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(tr(
+                                                    "Comparte el mismo encoder hardware (0% pérdida extra de FPS).",
+                                                    "Shares the same hardware encoder (0% extra FPS loss).",
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded(theme.radius)
+                                                .bg(palette::panel())
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .text_xs()
+                                                .font_semibold()
+                                                .font_features(tabular_figures())
+                                                .text_color(theme.foreground)
+                                                .child(format!("~{est_mb} MB RAM")),
+                                        ),
+                                ),
+                        )
+                    };
+
                     let gaming_mode_card = settings_group(
                         tr("Modo Gaming (Valorant / competitivo)", "Gaming Mode (Valorant / competitive)"),
                         h_flex()
@@ -8021,6 +8660,7 @@ impl Render for MiduliveWindowsShell {
                                 v_flex().gap_2().children(preset_cards),
                             ))
                             .child(codec_card)
+                            .child(make_replay_buffer_card())
                             .child(multitrack_card)
                             .child(make_vertical_record_card())
                             .child(gaming_mode_card)
@@ -8372,6 +9012,7 @@ impl Render for MiduliveWindowsShell {
                                 tr("Bitrate de audio (AAC-LC)", "Audio bitrate (AAC-LC)"),
                                 h_flex().gap_2().children(aac_pills),
                             ))
+                            .child(make_replay_buffer_card())
                             .child(multitrack_card)
                             .child(make_vertical_record_card())
                             .child(gaming_mode_card)
@@ -8765,6 +9406,298 @@ impl Render for MiduliveWindowsShell {
                                                     || !self.state.noise_gate_enabled,
                                             ),
                                         ),
+                                ),
+                        ))
+                }
+                SettingsTab::Hotkeys => {
+                    let duplicates = self.duplicate_hotkey_actions();
+                    let capturing = self.capturing_hotkey;
+                    let sound_on = self.state.hotkey_feedback_sound;
+
+                    let action_meta = |action: HotkeyAction| -> (&'static str, &'static str) {
+                        match action {
+                            HotkeyAction::SaveReplay => (
+                                tr("Guardar clip (Replay Buffer)", "Save clip (Replay Buffer)"),
+                                tr(
+                                    "Vuelca los últimos segundos en RAM a «clips/» sin salir del juego.",
+                                    "Dumps the last seconds in RAM to 'clips/' without leaving your game.",
+                                ),
+                            ),
+                            HotkeyAction::ToggleRecording => (
+                                tr("Iniciar / detener grabación", "Start / stop recording"),
+                                tr(
+                                    "Alterna la grabación MP4 local en cualquier momento.",
+                                    "Toggles local MP4 recording at any time.",
+                                ),
+                            ),
+                            HotkeyAction::ToggleMicMute => (
+                                tr("Silenciar / activar micrófono", "Mute / unmute microphone"),
+                                tr(
+                                    "Silencia o reactiva el micrófono globalmente.",
+                                    "Mutes or unmutes your microphone globally.",
+                                ),
+                            ),
+                            HotkeyAction::ToggleStreaming => (
+                                tr("Iniciar / detener transmisión", "Start / stop streaming"),
+                                tr(
+                                    "Alterna la emisión en directo a los destinos activos.",
+                                    "Toggles live streaming to enabled destinations.",
+                                ),
+                            ),
+                        }
+                    };
+
+                    let hotkey_rows = HotkeyAction::ALL.into_iter().map(|action| {
+                        let (title, desc) = action_meta(action);
+                        let current_val = self.hotkey_value(action).trim().to_string();
+                        let is_capturing = capturing == Some(action);
+                        let is_dup = duplicates.contains(&action);
+                        let has_os_err = self
+                            .hotkey_status
+                            .failed
+                            .iter()
+                            .any(|(a, _)| *a == action);
+                        let btn_label = if is_capturing {
+                            tr(
+                                "Pulsa una combinación… · Esc para cancelar",
+                                "Press a key combo… · Esc to cancel",
+                            )
+                            .to_string()
+                        } else if current_val.is_empty() {
+                            tr("Sin asignar", "Unassigned").to_string()
+                        } else {
+                            current_val.clone()
+                        };
+
+                        h_flex()
+                            .w_full()
+                            .px_3()
+                            .py_2p5()
+                            .gap_3()
+                            .justify_between()
+                            .items_center()
+                            .rounded(theme.radius)
+                            .bg(palette::panel())
+                            .border_1()
+                            .border_color(if is_capturing {
+                                palette::accent()
+                            } else if is_dup || has_os_err {
+                                palette::warn().opacity(0.65)
+                            } else {
+                                theme.border
+                            })
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .font_medium()
+                                            .text_color(theme.foreground)
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(desc),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_none()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "hotkey-bind-{action:?}"
+                                        )))
+                                        .small()
+                                        .when(is_capturing, |b| b.primary())
+                                        .when(!is_capturing, |b| b.outline())
+                                        .label(btn_label)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.hotkey_capture_error = None;
+                                            if this.capturing_hotkey == Some(action) {
+                                                this.capturing_hotkey = None;
+                                            } else {
+                                                this.capturing_hotkey = Some(action);
+                                                this.focus_handle.focus(window, cx);
+                                            }
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "hotkey-clear-{action:?}"
+                                        )))
+                                        .small()
+                                        .ghost()
+                                        .disabled(current_val.is_empty() && !is_capturing)
+                                        .label("×")
+                                        .tooltip(tr("Borrar atajo", "Clear hotkey"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.capturing_hotkey = None;
+                                            this.set_hotkey_value(action, String::new(), cx);
+                                        })),
+                                    ),
+                            )
+                    });
+
+                    let os_failures: Vec<String> = self
+                        .hotkey_status
+                        .failed
+                        .iter()
+                        .map(|(act, msg)| format!("{}: {msg}", action_meta(*act).0))
+                        .collect();
+
+                    v_flex()
+                        .gap_4()
+                        .when(!duplicates.is_empty(), |el| {
+                            el.child(
+                                h_flex()
+                                    .px_3()
+                                    .py_2()
+                                    .gap_2()
+                                    .items_center()
+                                    .rounded(theme.radius)
+                                    .bg(palette::warn().opacity(0.14))
+                                    .border_1()
+                                    .border_color(palette::warn().opacity(0.45))
+                                    .text_xs()
+                                    .text_color(palette::warn())
+                                    .child(Icon::new(IconName::TriangleAlert).small())
+                                    .child(
+                                        div().flex_1().min_w_0().child(tr(
+                                            "Hay dos acciones con la misma combinación de teclas. Cambia una para evitar conflictos.",
+                                            "Two actions share the same key combination. Change one to avoid conflicts.",
+                                        )),
+                                    ),
+                            )
+                        })
+                        .when(!os_failures.is_empty(), |el| {
+                            el.child(
+                                h_flex()
+                                    .px_3()
+                                    .py_2()
+                                    .gap_2()
+                                    .items_center()
+                                    .rounded(theme.radius)
+                                    .bg(palette::live().opacity(0.12))
+                                    .border_1()
+                                    .border_color(palette::live().opacity(0.4))
+                                    .text_xs()
+                                    .text_color(palette::live())
+                                    .child(Icon::new(IconName::TriangleAlert).small())
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(format!(
+                                                "{}: {}",
+                                                tr(
+                                                    "Windows no pudo registrar",
+                                                    "Windows could not register",
+                                                ),
+                                                os_failures.join(" · ")
+                                            )),
+                                    ),
+                            )
+                        })
+                        .when_some(self.hotkey_capture_error.clone(), |el, err| {
+                            el.child(
+                                h_flex()
+                                    .px_3()
+                                    .py_2()
+                                    .gap_2()
+                                    .items_center()
+                                    .rounded(theme.radius)
+                                    .bg(palette::warn().opacity(0.12))
+                                    .border_1()
+                                    .border_color(palette::warn().opacity(0.35))
+                                    .text_xs()
+                                    .text_color(palette::warn())
+                                    .child(Icon::new(IconName::TriangleAlert).small())
+                                    .child(div().flex_1().min_w_0().child(err)),
+                            )
+                        })
+                        .child(settings_group(
+                            tr("Atajos globales (Windows)", "Global hotkeys (Windows)"),
+                            v_flex()
+                                .gap_2()
+                                .children(hotkey_rows)
+                                .child(
+                                    h_flex()
+                                        .pt_1()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(tr(
+                                                    "Haz clic en un atajo y pulsa la nueva combinación (ej. Alt+F10, Ctrl+Shift+M).",
+                                                    "Click a shortcut and press a new key combo (e.g. Alt+F10, Ctrl+Shift+M).",
+                                                )),
+                                        )
+                                        .child(
+                                            Button::new("hotkeys-reset-defaults")
+                                                .small()
+                                                .outline()
+                                                .label(tr(
+                                                    "Restablecer predeterminados",
+                                                    "Reset defaults",
+                                                ))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.reset_default_hotkeys(cx);
+                                                })),
+                                        ),
+                                ),
+                        ))
+                        .child(settings_group(
+                            tr("Confirmación sonora", "Audio feedback"),
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_size(px(13.5))
+                                                .font_medium()
+                                                .text_color(theme.foreground)
+                                                .child(tr(
+                                                    "Sonido de confirmación",
+                                                    "Confirmation sound",
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(tr(
+                                                    "Emite tonos cortos y sutiles al guardar un clip, iniciar/detener grabación o silenciar el micro sin salir del juego.",
+                                                    "Plays short subtle tones when saving a clip, starting/stopping recording, or muting mic without Alt+Tab.",
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    Switch::new("toggle-hotkey-feedback-sound")
+                                        .checked(sound_on)
+                                        .on_change(cx.listener(|this, _, _, cx| {
+                                            this.toggle_hotkey_feedback_sound(cx);
+                                        })),
                                 ),
                         ))
                 }
@@ -9954,12 +10887,92 @@ impl Render for MiduliveWindowsShell {
         }
         .on_click(cx.listener(|this, _, _, cx| this.toggle_recording(cx)));
 
+        let replay_enabled = self.state.replay_buffer_enabled || self.state.replay_active;
+        let replay_save_hotkey = self.state.hotkeys.save_replay.trim();
+        let replay_btn_label = if self.state.replay_saving {
+            tr("Guardando clip...", "Saving clip...").to_string()
+        } else if replay_save_hotkey.is_empty() {
+            tr("Guardar clip", "Save clip").to_string()
+        } else {
+            format!("{} ({replay_save_hotkey})", tr("Guardar clip", "Save clip"))
+        };
+
+        let replay_status_row = if let Some((ref clip_name, _)) = self.replay_toast {
+            Some(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(palette::ok())
+                    .child(Icon::new(IconName::Check).xsmall())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("{}: {clip_name}", tr("Guardado", "Saved"))),
+                    ),
+            )
+        } else if let Some(ref err) = self.state.last_replay_error {
+            Some(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(palette::warn())
+                    .child(Icon::new(IconName::TriangleAlert).xsmall())
+                    .child(div().min_w_0().truncate().child(err.clone())),
+            )
+        } else if replay_enabled {
+            Some(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .font_features(tabular_figures())
+                    .text_color(theme.muted_foreground)
+                    .child(
+                        div()
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(if self.state.replay_active {
+                                palette::ok()
+                            } else {
+                                theme.muted_foreground
+                            }),
+                    )
+                    .child(format!(
+                        "Replay · {}s",
+                        sanitize_duration_secs(self.state.replay_buffer_secs)
+                    )),
+            )
+        } else {
+            None
+        };
+
         let controls_body = v_flex()
             .size_full()
             .p_3()
-            .gap_2()
+            .gap_1p5()
             .child(stream_btn)
             .child(record_btn)
+            .when(replay_enabled, |el| {
+                el.child(
+                    Button::new("save-replay-clip")
+                        .w_full()
+                        .small()
+                        .outline()
+                        .disabled(self.state.replay_saving)
+                        .label(replay_btn_label)
+                        .on_click(cx.listener(|this, _, _, cx| this.save_replay_clip(cx))),
+                )
+            })
+            .when_some(replay_status_row, |el, row| el.child(row))
             .child(div().flex_1())
             .child(
                 div()
@@ -11653,6 +12666,43 @@ impl Render for MiduliveWindowsShell {
             .text_size(theme.font_size)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let key = ev.keystroke.key.as_str();
+                if let Some(action) = this.capturing_hotkey {
+                    if key == "escape" {
+                        this.capturing_hotkey = None;
+                        this.hotkey_capture_error = None;
+                        cx.notify();
+                        return;
+                    }
+                    if matches!(
+                        key,
+                        "control" | "alt" | "shift" | "platform" | "super" | "meta" | "function"
+                    ) {
+                        return;
+                    }
+                    match format_keystroke_combo(
+                        ev.keystroke.modifiers.control,
+                        ev.keystroke.modifiers.alt,
+                        ev.keystroke.modifiers.shift,
+                        ev.keystroke.modifiers.platform,
+                        key,
+                    ) {
+                        Ok(combo_str) => {
+                            this.capturing_hotkey = None;
+                            this.set_hotkey_value(action, combo_str, cx);
+                        }
+                        Err(_) => {
+                            this.hotkey_capture_error = Some(
+                                tr(
+                                    "Usa una tecla F1–F12 o combina con Ctrl, Alt, Shift o Win.",
+                                    "Use an F1–F12 key or combine with Ctrl, Alt, Shift, or Win.",
+                                )
+                                .to_string(),
+                            );
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
                 if key == "escape" && this.has_open_modal() {
                     this.show_add_source_menu = false;
                     this.context_menu = None;

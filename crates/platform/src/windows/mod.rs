@@ -13,6 +13,7 @@ pub mod compositor;
 pub mod devices;
 pub mod gpu;
 pub mod h264_encoder;
+pub mod hotkeys;
 pub mod mf;
 pub mod mixer;
 pub mod preview;

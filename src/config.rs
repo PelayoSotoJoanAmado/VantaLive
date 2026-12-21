@@ -523,6 +523,10 @@ pub struct OutputSettings {
     /// Usar un segundo encoder hardware independiente al grabar y streamear a la vez.
     /// `false` (por defecto) comparte 1 solo encoder (~0% pérdida de FPS).
     pub separate_stream_encoder: bool,
+    /// Replay Buffer en RAM para guardar los últimos N segundos como clip MP4.
+    pub replay_buffer_enabled: bool,
+    /// Duración del Replay Buffer en segundos (`30`, `60`, `90`, `120`).
+    pub replay_buffer_secs: u32,
     /// Reintentar la conexión automáticamente si un destino se cae.
     pub auto_reconnect: bool,
     /// Reintentos de la conexión de Twitch Enhanced antes de pedir a Twitch
@@ -554,6 +558,8 @@ impl Default for OutputSettings {
             record_vertical: false,
             stream_bitrate_kbps: None,
             separate_stream_encoder: false,
+            replay_buffer_enabled: false,
+            replay_buffer_secs: 60,
             auto_reconnect: true,
             // ≈10 minutos de reintentos (ver `output::retry_delay`).
             max_reconnect_attempts: 60,
@@ -1809,8 +1815,29 @@ impl TwitchAccount {
     }
 }
 
+/// Atajos globales de teclado editables (Windows).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeySettings {
+    pub save_replay: String,
+    pub toggle_recording: String,
+    pub toggle_mic_mute: String,
+    pub toggle_streaming: String,
+}
+
+impl Default for HotkeySettings {
+    fn default() -> Self {
+        Self {
+            save_replay: "Alt+F10".to_string(),
+            toggle_recording: "Alt+F9".to_string(),
+            toggle_mic_mute: "Alt+M".to_string(),
+            toggle_streaming: String::new(),
+        }
+    }
+}
+
 /// Preferencias de la ventana que se recuerdan entre sesiones.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiSettings {
     /// Anchos (px) de las columnas del panel inferior, de izquierda a derecha.
@@ -1831,6 +1858,27 @@ pub struct UiSettings {
     /// Modo Gaming (Windows): suspende el readback del preview durante la
     /// grabación para mantener el 100 % del vídeo en VRAM sin pérdida de FPS.
     pub pause_preview_on_record: bool,
+    /// Reproducir sonido sutil al activar un atajo global o guardar un clip.
+    pub hotkey_feedback_sound: bool,
+    /// Atajos globales configurables.
+    pub hotkeys: HotkeySettings,
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        Self {
+            dock_columns: Vec::new(),
+            dock_height: 0.0,
+            twitch_panel: false,
+            chat_zoom: 0,
+            twitch_badges: false,
+            hidden_canvases: Vec::new(),
+            language: crate::i18n::Language::default(),
+            pause_preview_on_record: false,
+            hotkey_feedback_sound: true,
+            hotkeys: HotkeySettings::default(),
+        }
+    }
 }
 
 impl Default for Config {
@@ -2725,5 +2773,34 @@ mod countdown_tests {
         old.save_seq(old_seq).unwrap();
         let loaded = Config::load();
         assert_eq!(loaded.scenes[0].name, "Nueva");
+    }
+
+    #[core::prelude::v1::test]
+    fn replay_and_hotkeys_deserialize_backward_compatibly() {
+        // JSON antiguo sin campos de replay_buffer ni hotkeys.
+        let legacy_json = r#"{"output":{"video_bitrate_kbps":8000},"ui":{"pause_preview_on_record":true}}"#;
+        let cfg: Config = serde_json::from_str(legacy_json).expect("legacy json should parse");
+        assert!(!cfg.output.replay_buffer_enabled);
+        assert_eq!(cfg.output.replay_buffer_secs, 60);
+        assert!(cfg.ui.hotkey_feedback_sound);
+        assert_eq!(cfg.ui.hotkeys.save_replay, "Alt+F10");
+        assert_eq!(cfg.ui.hotkeys.toggle_recording, "Alt+F9");
+        assert_eq!(cfg.ui.hotkeys.toggle_mic_mute, "Alt+M");
+        assert_eq!(cfg.ui.hotkeys.toggle_streaming, "");
+
+        // Roundtrip con valores personalizados.
+        let mut custom = cfg;
+        custom.output.replay_buffer_enabled = true;
+        custom.output.replay_buffer_secs = 120;
+        custom.ui.hotkey_feedback_sound = false;
+        custom.ui.hotkeys.save_replay = "Ctrl+Shift+F10".into();
+        custom.ui.hotkeys.toggle_streaming = "Alt+F12".into();
+        let encoded = serde_json::to_string(&custom).expect("serialize");
+        let decoded: Config = serde_json::from_str(&encoded).expect("deserialize");
+        assert!(decoded.output.replay_buffer_enabled);
+        assert_eq!(decoded.output.replay_buffer_secs, 120);
+        assert!(!decoded.ui.hotkey_feedback_sound);
+        assert_eq!(decoded.ui.hotkeys.save_replay, "Ctrl+Shift+F10");
+        assert_eq!(decoded.ui.hotkeys.toggle_streaming, "Alt+F12");
     }
 }

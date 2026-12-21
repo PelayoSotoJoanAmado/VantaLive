@@ -189,6 +189,40 @@ impl Recorder {
     }
 }
 
+/// Escribe un conjunto de paquetes ya codificados (`headers` + `packets`) en un
+/// archivo MP4 completo y reproducible (`ftyp` + `mdat` + `moov`), devolviendo
+/// los bytes escritos. Usado por el Replay Buffer para volcar clips en segundo plano.
+pub fn write_mp4_packets(
+    path: &Path,
+    info: &StreamInfo,
+    headers: &Headers,
+    packets: &[MediaPacket],
+) -> Result<u64> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| {
+            trf!(
+                "No se pudo crear la carpeta {}",
+                "Could not create the folder {}",
+                parent.display()
+            )
+        })?;
+        check_free_space(parent)?;
+    }
+    let file = File::create(path)
+        .with_context(|| trf!("No se pudo crear {}", "Could not create {}", path.display()))?;
+    let writer = BufWriter::with_capacity(1 << 20, file);
+    let mut container = Mp4Writer::new(writer, info)?;
+    let mut state = Rebase::default();
+    for pkt in headers.video.iter().filter(|p| p.track == 0).chain(&headers.audio) {
+        state.feed(pkt, &mut container)?;
+    }
+    for pkt in packets {
+        state.feed(pkt, &mut container)?;
+    }
+    container.finish()?;
+    Ok(container.bytes_written())
+}
+
 /// Con menos espacio libre que esto se cierra la grabación (aún cabe su índice
 /// y el sistema, y el directo, siguen funcionando con el disco sin llenar).
 const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;

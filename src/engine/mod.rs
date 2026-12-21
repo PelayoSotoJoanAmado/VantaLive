@@ -21,6 +21,7 @@ pub mod gpu;
 pub mod media;
 pub mod output;
 pub mod recorder;
+pub mod replay_buffer;
 pub mod rtmp;
 #[cfg(target_os = "macos")]
 pub mod segment;
