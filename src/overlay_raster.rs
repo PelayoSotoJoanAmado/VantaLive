@@ -784,7 +784,7 @@ impl SceneManager {
             LayerLayout::uniform(0.14, -0.76, -0.84, 16.0, CaptureScaleMode::Fit),
         );
         let code_editor = self.make_source(
-            "Code editor",
+            "Display",
             SourceKind::Display { display_index },
             LayerLayout::uniform(0.88, -0.06, -0.02, 14.0, CaptureScaleMode::Fit),
             LayerLayout::uniform(0.94, 0.0, -0.10, 12.0, CaptureScaleMode::Fit),
@@ -824,7 +824,7 @@ impl SceneManager {
         };
 
         let display = self.make_source(
-            "Code editor",
+            "Display",
             SourceKind::Display { display_index },
             LayerLayout::uniform(0.92, 0.0, 0.0, 12.0, CaptureScaleMode::Fit),
             LayerLayout::uniform(0.94, 0.0, 0.0, 12.0, CaptureScaleMode::Fit),
@@ -2154,7 +2154,7 @@ mod tests {
                 "Checklist",
                 "Title",
                 "Logo",
-                "Code editor",
+                "Display",
                 "Background",
             ]
         );

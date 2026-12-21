@@ -3932,7 +3932,7 @@ fn hit_test_scene_source(
     live_sizes: Option<&HashMap<u64, (u32, u32)>>,
 ) -> Option<u64> {
     for src in &scene.sources {
-        if !src.visible {
+        if !src.visible || matches!(src.kind, SourceKind::Background(_)) {
             continue;
         }
         let rect = source_rect_on_canvas(src, canvas, desktop_size, canvas_size, live_sizes);
@@ -4144,7 +4144,7 @@ fn source_kind_icon(kind: &SourceKind) -> AppIcon {
 fn source_preset_label(preset: SourcePreset) -> &'static str {
     match preset {
         SourcePreset::Background => tr("Fondo", "Background"),
-        SourcePreset::Display => tr("Editor / Pantalla", "Code editor"),
+        SourcePreset::Display => tr("Pantalla completa", "Display capture"),
         SourcePreset::Window => tr("Ventana", "Window"),
         SourcePreset::Camera => tr("Cámara", "Camera"),
         SourcePreset::Web => tr("Navegador / Web", "Web / Browser"),
@@ -4643,6 +4643,7 @@ struct MiduliveWindowsShell {
     preview_paused_for_gaming: bool,
     closing: bool,
     scenes_dirty_since: Option<Instant>,
+    focus_handle: FocusHandle,
     _subs: Vec<Subscription>,
     poll_task: Option<Task<()>>,
 }
@@ -4862,6 +4863,9 @@ impl MiduliveWindowsShell {
             };
         scenes.ensure_rasters_fresh();
 
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+
         let mut shell = Self {
             state,
             engine,
@@ -4902,6 +4906,7 @@ impl MiduliveWindowsShell {
             preview_paused_for_gaming: false,
             closing: false,
             scenes_dirty_since: None,
+            focus_handle,
             _subs: subs,
             poll_task: Some(poll_task),
         };
@@ -5367,6 +5372,7 @@ impl MiduliveWindowsShell {
         if self.has_open_modal() {
             return;
         }
+        window.focus(&self.focus_handle, cx);
         let Some((pos, scale)) = self.window_pos_to_canvas(canvas, ev.position) else {
             return;
         };
@@ -9058,6 +9064,7 @@ impl Render for MiduliveWindowsShell {
                         .when(!selected, |el| el.hover(|s| s.bg(palette::row_hover())))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                            window.focus(&this.focus_handle, cx);
                             this.select_source(id, cx);
                             if ev.click_count() >= 2 {
                                 this.open_source_editor(id, window, cx);
@@ -10102,7 +10109,7 @@ impl Render for MiduliveWindowsShell {
                                         .child(
                                             Button::new("ed-cam-fit-fill")
                                                 .outline()
-                                                .xsmall()
+                                                .small()
                                                 .label(if is_fill { "Fill" } else { "Fit" })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     let canvas = this.active_canvas;
@@ -10124,7 +10131,7 @@ impl Render for MiduliveWindowsShell {
                                         .child(
                                             Button::new("ed-cam-refresh")
                                                 .outline()
-                                                .xsmall()
+                                                .small()
                                                 .icon(AppIcon::RotateCcw.icon())
                                                 .label(tr("Actualizar", "Refresh"))
                                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -10344,7 +10351,7 @@ impl Render for MiduliveWindowsShell {
                                                 .child(
                                                     Button::new("ed-win-fit-fill")
                                                         .outline()
-                                                        .xsmall()
+                                                        .small()
                                                         .label(if is_fill { "Fill" } else { "Fit" })
                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                             let canvas = this.active_canvas;
@@ -10366,7 +10373,7 @@ impl Render for MiduliveWindowsShell {
                                                 .child(
                                                     Button::new("ed-win-refresh")
                                                         .outline()
-                                                        .xsmall()
+                                                        .small()
                                                         .icon(AppIcon::RotateCcw.icon())
                                                         .label(tr("Actualizar", "Refresh"))
                                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -11282,6 +11289,7 @@ impl Render for MiduliveWindowsShell {
         v_flex()
             .relative()
             .size_full()
+            .track_focus(&self.focus_handle)
             .bg(theme.background)
             .text_color(theme.foreground)
             .font_family(theme.font_family.clone())
