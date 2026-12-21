@@ -9,7 +9,9 @@ use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use windows::Win32::Foundation::{HWND, LPARAM, PROPERTYKEY, RECT, TRUE};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+};
 use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_NOT_FOUND, IDXGIAdapter, IDXGIDevice};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
@@ -450,9 +452,22 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
     }
 
     let mut rect = RECT::default();
-    // SAFETY: `rect` es una estructura POD escribible.
-    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
-        return TRUE;
+    // Usar los bordes visibles reales de DWM (`DWMWA_EXTENDED_FRAME_BOUNDS`) para descontar
+    // los ~16 px invisibles de borde de redimensionado de Windows 11, con fallback a `GetWindowRect`.
+    // SAFETY: `rect` es una estructura POD escribible del tamaño exacto de `RECT`.
+    let dwm_bounds_res = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut rect as *mut RECT).cast::<c_void>(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    };
+    if dwm_bounds_res.is_err() {
+        // SAFETY: `rect` es una estructura POD escribible.
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+            return TRUE;
+        }
     }
     let width = (rect.right - rect.left).max(0) as u32;
     let height = (rect.bottom - rect.top).max(0) as u32;

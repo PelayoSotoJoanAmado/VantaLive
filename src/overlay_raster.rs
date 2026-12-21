@@ -1056,6 +1056,45 @@ impl SceneManager {
         true
     }
 
+    /// Mueve una fuente al frente de toda la escena (`sources[0]`).
+    pub fn bring_source_to_front(&mut self, id: u64) -> bool {
+        let sources = &mut self.scenes[self.active_scene].sources;
+        let Some(pos) = sources.iter().position(|s| s.id == id) else {
+            return false;
+        };
+        if pos == 0 {
+            return false;
+        }
+        let item = sources.remove(pos);
+        sources.insert(0, item);
+        true
+    }
+
+    /// Envía una fuente al fondo de la escena (justo encima de `Background` si existe,
+    /// o al final de la lista si la propia fuente es `Background` o no hay fondo).
+    pub fn send_source_to_back(&mut self, id: u64) -> bool {
+        let sources = &mut self.scenes[self.active_scene].sources;
+        let Some(pos) = sources.iter().position(|s| s.id == id) else {
+            return false;
+        };
+        let is_bg = matches!(sources[pos].kind, SourceKind::Background(_));
+        let item = sources.remove(pos);
+        let target = if is_bg {
+            sources.len()
+        } else {
+            sources
+                .iter()
+                .position(|s| matches!(s.kind, SourceKind::Background(_)))
+                .unwrap_or(sources.len())
+        };
+        if target == pos {
+            sources.insert(pos, item);
+            return false;
+        }
+        sources.insert(target, item);
+        true
+    }
+
     /// Acceso mutable al layout de una fuente para el lienzo dado.
     pub fn layout_mut(&mut self, id: u64, canvas: CanvasId) -> Option<&mut LayerLayout> {
         self.scenes[self.active_scene]

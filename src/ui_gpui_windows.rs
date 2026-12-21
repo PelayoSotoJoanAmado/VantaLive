@@ -4269,6 +4269,17 @@ fn point_in_capture_rect(pos: (f32, f32), rect: CaptureRect) -> bool {
         && pos.1 <= rect.bottom as f32
 }
 
+/// Detecta si el cursor está sobre el perímetro (borde) de un rectángulo con margen `margin`.
+fn point_on_rect_border(pos: (f32, f32), rect: CaptureRect, margin: f32) -> bool {
+    let l = rect.left as f32;
+    let r = rect.right as f32;
+    let t = rect.top as f32;
+    let b = rect.bottom as f32;
+    let in_outer = pos.0 >= l - margin && pos.0 <= r + margin && pos.1 >= t - margin && pos.1 <= b + margin;
+    let in_inner = pos.0 > l + margin && pos.0 < r - margin && pos.1 > t + margin && pos.1 < b - margin;
+    in_outer && !in_inner
+}
+
 fn opposite_handle_anchor(handle: ResizeHandle, rect: CaptureRect) -> (f32, f32) {
     let mid_x = (rect.left + rect.right) as f32 * 0.5;
     let mid_y = (rect.top + rect.bottom) as f32 * 0.5;
@@ -4603,6 +4614,11 @@ fn load_destinations_from_config(cfg: &Config) -> Vec<DestinationItem> {
     items
 }
 
+struct SourceContextMenu {
+    source_id: u64,
+    position: Point<Pixels>,
+}
+
 struct MiduliveWindowsShell {
     state: GpuiRecorderState,
     engine: Option<EngineRuntime>,
@@ -4631,6 +4647,7 @@ struct MiduliveWindowsShell {
     show_horizontal: bool,
     show_vertical: bool,
     show_add_source_menu: bool,
+    context_menu: Option<SourceContextMenu>,
     editing_scene_rename: Option<Entity<InputState>>,
     editing_source: Option<SourceEditorState>,
     available_cameras: Vec<CameraDeviceInfo>,
@@ -4894,6 +4911,7 @@ impl MiduliveWindowsShell {
             show_horizontal: true,
             show_vertical: restored_vertical,
             show_add_source_menu: false,
+            context_menu: None,
             editing_scene_rename: None,
             editing_source: None,
             available_cameras: Vec::new(),
@@ -5357,9 +5375,75 @@ impl MiduliveWindowsShell {
 
     fn has_open_modal(&self) -> bool {
         self.show_add_source_menu
+            || self.context_menu.is_some()
             || self.editing_source.is_some()
             || self.show_settings
             || self.editing_scene_rename.is_some()
+    }
+
+    fn fit_source_to_screen(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(layout) = self.scenes.layout_mut(id, self.active_canvas) {
+            *layout = LayerLayout::uniform(1.0, 0.0, 0.0, 0.0, CaptureScaleMode::Fit);
+            self.sync_layers_to_engine();
+            cx.notify();
+        }
+    }
+
+    fn bring_source_to_front(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.scenes.bring_source_to_front(id) {
+            self.sync_layers_to_engine();
+            cx.notify();
+        }
+    }
+
+    fn send_source_to_back(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.scenes.send_source_to_back(id) {
+            self.sync_layers_to_engine();
+            cx.notify();
+        }
+    }
+
+    fn preview_right_click(
+        &mut self,
+        canvas: CanvasId,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editing_source.is_some() || self.show_settings || self.editing_scene_rename.is_some() {
+            return;
+        }
+        self.show_add_source_menu = false;
+        window.focus(&self.focus_handle, cx);
+        let Some((pos, _scale)) = self.window_pos_to_canvas(canvas, ev.position) else {
+            return;
+        };
+        self.active_canvas = canvas;
+        let canvas_u32 = self.canvas_size_u32(canvas);
+        let desktop_size = self.state.active_desktop_size;
+
+        let target_id = if let Some((sel_id, _, rect)) = self.selected_source_rect_on(canvas)
+            && point_in_capture_rect(pos, rect)
+        {
+            Some(sel_id)
+        } else {
+            hit_test_scene_source(
+                self.scenes.active_scene(),
+                canvas,
+                pos,
+                desktop_size,
+                canvas_u32,
+                Some(&self.state.live_source_sizes),
+            )
+        };
+        if let Some(id) = target_id {
+            self.scenes.selected_source_id = Some(id);
+            self.context_menu = Some(SourceContextMenu {
+                source_id: id,
+                position: ev.position,
+            });
+            cx.notify();
+        }
     }
 
     fn preview_mouse_down(
@@ -5381,14 +5465,31 @@ impl MiduliveWindowsShell {
         let desktop_size = self.state.active_desktop_size;
 
         if ev.click_count >= 2 {
-            let target_id = hit_test_scene_source(
-                self.scenes.active_scene(),
-                canvas,
-                pos,
-                desktop_size,
-                canvas_u32,
-                Some(&self.state.live_source_sizes),
-            )
+            // Doble clic en borde o manija de la fuente seleccionada → ajustar a pantalla (100%).
+            if let Some((sel_id, false, rect)) = self.selected_source_rect_on(canvas) {
+                let border_margin = HANDLE_HIT_RADIUS * scale;
+                if hit_test_handle(pos, rect, border_margin).is_some()
+                    || point_on_rect_border(pos, rect, border_margin)
+                {
+                    self.source_drag = None;
+                    self.fit_source_to_screen(sel_id, cx);
+                    return;
+                }
+            }
+            let target_id = if let Some((sel_id, false, rect)) = self.selected_source_rect_on(canvas)
+                && point_in_capture_rect(pos, rect)
+            {
+                Some(sel_id)
+            } else {
+                hit_test_scene_source(
+                    self.scenes.active_scene(),
+                    canvas,
+                    pos,
+                    desktop_size,
+                    canvas_u32,
+                    Some(&self.state.live_source_sizes),
+                )
+            }
             .or(self.scenes.selected_source_id);
             if let Some(id) = target_id
                 && let Some(src) = self.scenes.active_scene().source(id)
@@ -5397,7 +5498,7 @@ impl MiduliveWindowsShell {
                 self.scenes.selected_source_id = Some(id);
                 self.source_drag = None;
                 if is_display {
-                    self.reset_selected_source_layout(cx);
+                    self.fit_source_to_screen(id, cx);
                 } else {
                     self.open_source_editor(id, window, cx);
                 }
@@ -5405,42 +5506,61 @@ impl MiduliveWindowsShell {
             return;
         }
 
-        // 1. Si hay fuente seleccionada visible y desbloqueada, priorizar sus 8 manijas.
+        // 1. Si hay fuente seleccionada visible y desbloqueada, priorizar sus 8 manijas (resize)
+        //    y su área interior (mover) incluso si otra capa como Display está encima (estilo OBS).
         if let Some((sel_id, false, rect)) = self.selected_source_rect_on(canvas)
-            && let Some(handle) = hit_test_handle(pos, rect, HANDLE_HIT_RADIUS * scale)
             && let Some(src) = self.scenes.active_scene().source(sel_id)
         {
-            let layout = src.layout(canvas).sanitized();
-            let (nat_w, nat_h) = source_natural_size(
-                src,
-                desktop_size,
-                canvas_u32,
-                Some(&self.state.live_source_sizes),
-            );
-            let base_rect = compute_layer_rect(
-                nat_w,
-                nat_h,
-                canvas_u32.0,
-                canvas_u32.1,
-                layout.mode,
-                false,
-                1.0,
-                1.0,
-                0.0,
-                0.0,
-            );
-            self.source_drag = Some(SourceDrag {
-                canvas,
-                source_id: sel_id,
-                kind: SourceDragKind::Resize(handle),
-                start_mouse: pos,
-                start_layout: layout,
-                start_rect: rect,
-                base_size: (base_rect.width() as f32, base_rect.height() as f32),
-                anchor: opposite_handle_anchor(handle, rect),
-            });
-            cx.notify();
-            return;
+            if let Some(handle) = hit_test_handle(pos, rect, HANDLE_HIT_RADIUS * scale) {
+                let layout = src.layout(canvas).sanitized();
+                let (nat_w, nat_h) = source_natural_size(
+                    src,
+                    desktop_size,
+                    canvas_u32,
+                    Some(&self.state.live_source_sizes),
+                );
+                let base_rect = compute_layer_rect(
+                    nat_w,
+                    nat_h,
+                    canvas_u32.0,
+                    canvas_u32.1,
+                    layout.mode,
+                    false,
+                    1.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                );
+                self.source_drag = Some(SourceDrag {
+                    canvas,
+                    source_id: sel_id,
+                    kind: SourceDragKind::Resize(handle),
+                    start_mouse: pos,
+                    start_layout: layout,
+                    start_rect: rect,
+                    base_size: (base_rect.width() as f32, base_rect.height() as f32),
+                    anchor: opposite_handle_anchor(handle, rect),
+                });
+                cx.notify();
+                return;
+            }
+            if !matches!(src.kind, SourceKind::Background(_))
+                && point_in_capture_rect(pos, rect)
+            {
+                let layout = src.layout(canvas).sanitized();
+                self.source_drag = Some(SourceDrag {
+                    canvas,
+                    source_id: sel_id,
+                    kind: SourceDragKind::Move,
+                    start_mouse: pos,
+                    start_layout: layout,
+                    start_rect: rect,
+                    base_size: (rect.width() as f32, rect.height() as f32),
+                    anchor: (0.0, 0.0),
+                });
+                cx.notify();
+                return;
+            }
         }
 
         // 2. Hit-test de cualquier fuente visible y desbloqueada en orden Z (frente → fondo).
@@ -6144,7 +6264,7 @@ fn format_free_gb(bytes: Option<u64>) -> String {
 }
 
 impl Render for MiduliveWindowsShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let is_recording = self.state.phase == RecordingPhase::Recording;
         let is_stopping = self.state.phase == RecordingPhase::Stopping;
@@ -6365,6 +6485,12 @@ impl Render for MiduliveWindowsShell {
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                             this.preview_mouse_down(canvas_id, ev, window, cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            this.preview_right_click(canvas_id, ev, window, cx);
                         }),
                     )
                     .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
@@ -9070,6 +9196,19 @@ impl Render for MiduliveWindowsShell {
                                 this.open_source_editor(id, window, cx);
                             }
                         }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                window.focus(&this.focus_handle, cx);
+                                this.show_add_source_menu = false;
+                                this.scenes.selected_source_id = Some(id);
+                                this.context_menu = Some(SourceContextMenu {
+                                    source_id: id,
+                                    position: ev.position,
+                                });
+                                cx.notify();
+                            }),
+                        )
                         .child(icon.icon().small().text_color(if selected {
                             palette::accent()
                         } else {
@@ -10515,9 +10654,6 @@ impl Render for MiduliveWindowsShell {
                     let cur_layout = src.layout(self.active_canvas);
                     let is_fill = cur_layout.mode == CaptureScaleMode::Fill;
                     let webview_ok = is_webview2_available();
-                    let ia = input_a.clone();
-                    let ib = input_b.clone();
-                    let ic = input_c.clone();
                     let cur_w = *active_w;
                     let cur_h = *active_h;
                     let has_url = !active_url.trim().is_empty();
@@ -10565,7 +10701,7 @@ impl Render for MiduliveWindowsShell {
                                 .child(
                                     Button::new("ed-web-fit-fill")
                                         .outline()
-                                        .xsmall()
+                                        .small()
                                         .label(if is_fill { "Fill" } else { "Fit" })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let canvas = this.active_canvas;
@@ -10653,7 +10789,7 @@ impl Render for MiduliveWindowsShell {
                                     let ib_p = input_b.clone();
                                     let ic_p = input_c.clone();
                                     Button::new(SharedString::from(format!("ed-web-sz-{pw}x{ph}")))
-                                        .xsmall()
+                                        .small()
                                         .map(|b| if active { b.primary() } else { b.outline() })
                                         .label(label)
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -10696,7 +10832,7 @@ impl Render for MiduliveWindowsShell {
                                 .min_w_0()
                                 .pt_1()
                                 .items_center()
-                                .justify_between()
+                                .justify_start()
                                 .gap_2()
                                 .child(
                                     Button::new("ed-web-reload")
@@ -10712,80 +10848,6 @@ impl Render for MiduliveWindowsShell {
                                                 s.mark_dirty();
                                                 this.sync_layers_to_engine();
                                                 cx.notify();
-                                            }
-                                        })),
-                                )
-                                .child(
-                                    Button::new("ed-web-apply")
-                                        .primary()
-                                        .small()
-                                        .label(tr("Aplicar cambios", "Apply changes"))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            let raw_url = ia.read(cx).value().to_string();
-                                            let parsed_w = ib
-                                                .read(cx)
-                                                .value()
-                                                .trim()
-                                                .parse::<u32>()
-                                                .unwrap_or(cur_w);
-                                            let parsed_h = ic
-                                                .read(cx)
-                                                .value()
-                                                .trim()
-                                                .parse::<u32>()
-                                                .unwrap_or(cur_h);
-                                            let (san_w, san_h) =
-                                                sanitize_web_dimensions(parsed_w, parsed_h);
-                                            match normalize_web_url(&raw_url) {
-                                                Ok(clean_url) => {
-                                                    ia.update(cx, |st, cx| {
-                                                        st.set_value(
-                                                            clean_url.clone(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                    ib.update(cx, |st, cx| {
-                                                        st.set_value(
-                                                            san_w.to_string(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                    ic.update(cx, |st, cx| {
-                                                        st.set_value(
-                                                            san_h.to_string(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                    if let Some(ed) = this.editing_source.as_mut() {
-                                                        ed.web_error = None;
-                                                    }
-                                                    if let Some(s) = this
-                                                        .scenes
-                                                        .active_scene_mut()
-                                                        .source_mut(src_id)
-                                                        && let SourceKind::Web {
-                                                            url,
-                                                            width,
-                                                            height,
-                                                        } = &mut s.kind
-                                                    {
-                                                        *url = clean_url;
-                                                        *width = san_w;
-                                                        *height = san_h;
-                                                        s.mark_dirty();
-                                                        this.sync_layers_to_engine();
-                                                        cx.notify();
-                                                    }
-                                                }
-                                                Err(err) => {
-                                                    if let Some(ed) = this.editing_source.as_mut() {
-                                                        ed.web_error = Some(err);
-                                                    }
-                                                    cx.notify();
-                                                }
                                             }
                                         })),
                                 ),
@@ -11256,6 +11318,49 @@ impl Render for MiduliveWindowsShell {
                                             .small()
                                             .label(tr("Aceptar", "Apply"))
                                             .on_click(cx.listener(|this, _, window, cx| {
+                                                let web_apply = this.editing_source.as_ref().and_then(|ed| {
+                                                    let src = this.scenes.active_scene().source(ed.source_id)?;
+                                                    if let SourceKind::Web { width, height, .. } = src.kind {
+                                                        Some((
+                                                            ed.source_id,
+                                                            ed.input_a.read(cx).value().to_string(),
+                                                            ed.input_b.read(cx).value().trim().parse::<u32>().unwrap_or(width),
+                                                            ed.input_c.read(cx).value().trim().parse::<u32>().unwrap_or(height),
+                                                        ))
+                                                    } else {
+                                                        None
+                                                    }
+                                                });
+                                                if let Some((web_id, raw_url, w, h)) = web_apply {
+                                                    let (san_w, san_h) = sanitize_web_dimensions(w, h);
+                                                    match normalize_web_url(&raw_url) {
+                                                        Ok(clean_url) => {
+                                                            if let Some(s) = this
+                                                                .scenes
+                                                                .active_scene_mut()
+                                                                .source_mut(web_id)
+                                                                && let SourceKind::Web {
+                                                                    url,
+                                                                    width,
+                                                                    height,
+                                                                } = &mut s.kind
+                                                            {
+                                                                *url = clean_url;
+                                                                *width = san_w;
+                                                                *height = san_h;
+                                                                s.mark_dirty();
+                                                                this.sync_layers_to_engine();
+                                                            }
+                                                        }
+                                                        Err(err) => {
+                                                            if let Some(ed) = this.editing_source.as_mut() {
+                                                                ed.web_error = Some(err);
+                                                            }
+                                                            cx.notify();
+                                                            return;
+                                                        }
+                                                    }
+                                                }
                                                 if let Some(ed) = this.editing_source.take() {
                                                     if let Some(old_img) = ed.window_preview_image {
                                                         let _ = window.drop_image(old_img);
@@ -11277,9 +11382,137 @@ impl Render for MiduliveWindowsShell {
                                                         this.sync_layers_to_engine();
                                                     }
                                                 }
+                                                window.focus(&this.focus_handle, cx);
                                                 cx.notify();
                                             })),
                                     ),
+                            ),
+                    ),
+            )
+        });
+
+        // --- Menú contextual flotante (clic derecho sobre una fuente) ---
+        let context_menu_modal = self.context_menu.as_ref().and_then(|menu| {
+            let src_id = menu.source_id;
+            let src = self.scenes.active_scene().source(src_id)?;
+            let is_bg = matches!(src.kind, SourceKind::Background(_));
+            let vp = window.viewport_size();
+            let menu_w = 216.0f32;
+            let menu_h = 228.0f32;
+            let max_x = (f32::from(vp.width) - menu_w - 8.0).max(8.0);
+            let max_y = (f32::from(vp.height) - menu_h - 8.0).max(8.0);
+            let pos_x = f32::from(menu.position.x).clamp(8.0, max_x);
+            let pos_y = f32::from(menu.position.y).clamp(8.0, max_y);
+
+            let menu_row = |id: &'static str, label: &'static str, danger: bool| {
+                h_flex()
+                    .id(id)
+                    .w_full()
+                    .h(px(30.))
+                    .px_2p5()
+                    .items_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .text_size(px(13.))
+                    .font_medium()
+                    .text_color(if danger {
+                        palette::live()
+                    } else {
+                        theme.foreground
+                    })
+                    .hover(|s| s.bg(palette::row_hover()))
+                    .child(label)
+            };
+
+            Some(
+                div()
+                    .id("source-context-menu-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.context_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.context_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        v_flex()
+                            .id("source-context-menu-card")
+                            .absolute()
+                            .left(px(pos_x))
+                            .top(px(pos_y))
+                            .w(px(menu_w))
+                            .p_1p5()
+                            .gap_0p5()
+                            .rounded(px(10.))
+                            .bg(theme.popover)
+                            .border_1()
+                            .border_color(theme.border)
+                            .shadow_xl()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                menu_row("ctx-edit", tr("Editar propiedades", "Edit properties"), false)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.context_menu = None;
+                                        this.open_source_editor(src_id, window, cx);
+                                    })),
+                            )
+                            .when(!is_bg, |el| {
+                                el.child(
+                                    menu_row(
+                                        "ctx-fit",
+                                        tr("Ajustar a pantalla (100%)", "Fit to screen (100%)"),
+                                        false,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.context_menu = None;
+                                        this.fit_source_to_screen(src_id, cx);
+                                    })),
+                                )
+                                .child(
+                                    menu_row(
+                                        "ctx-reset",
+                                        tr("Restablecer tamaño", "Reset transform"),
+                                        false,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.context_menu = None;
+                                        this.scenes.selected_source_id = Some(src_id);
+                                        this.reset_selected_source_layout(cx);
+                                    })),
+                                )
+                                .child(div().my_1().h(px(1.)).bg(theme.border))
+                                .child(
+                                    menu_row("ctx-front", tr("Traer al frente", "Bring to front"), false)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.context_menu = None;
+                                            this.bring_source_to_front(src_id, cx);
+                                        })),
+                                )
+                                .child(
+                                    menu_row("ctx-back", tr("Enviar al fondo", "Send to back"), false)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.context_menu = None;
+                                            this.send_source_to_back(src_id, cx);
+                                        })),
+                                )
+                            })
+                            .child(div().my_1().h(px(1.)).bg(theme.border))
+                            .child(
+                                menu_row("ctx-delete", tr("Eliminar fuente", "Delete source"), true)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.context_menu = None;
+                                        this.remove_source(src_id, cx);
+                                    })),
                             ),
                     ),
             )
@@ -11298,6 +11531,7 @@ impl Render for MiduliveWindowsShell {
                 let key = ev.keystroke.key.as_str();
                 if key == "escape" && this.has_open_modal() {
                     this.show_add_source_menu = false;
+                    this.context_menu = None;
                     if let Some(ed) = this.editing_source.take()
                         && let Some(old_img) = ed.window_preview_image
                     {
@@ -11386,6 +11620,7 @@ impl Render for MiduliveWindowsShell {
             .children(rename_scene_modal)
             .children(add_source_modal)
             .children(source_editor_modal)
+            .children(context_menu_modal)
     }
 }
 
