@@ -7485,6 +7485,7 @@ impl Render for MiduliveWindowsShell {
                             .child(
                                 v_flex()
                                     .flex_1()
+                                    .min_w_0()
                                     .gap_0p5()
                                     .child(
                                         div()
@@ -7526,6 +7527,7 @@ impl Render for MiduliveWindowsShell {
                                 .child(
                                     v_flex()
                                         .flex_1()
+                                        .min_w_0()
                                         .gap_0p5()
                                         .child(
                                             div()
@@ -7542,8 +7544,8 @@ impl Render for MiduliveWindowsShell {
                                                 .text_xs()
                                                 .text_color(theme.muted_foreground)
                                                 .child(tr(
-                                                    "Guarda un segundo clip 9:16 en la subcarpeta «vertical/» cuando el lienzo Vertical está activo (listo para TikTok, Reels y Shorts).",
-                                                    "Saves a second 9:16 clip in the 'vertical/' subfolder when the Vertical canvas is active (ready for TikTok, Reels, and Shorts).",
+                                                    "Guarda un segundo clip 9:16 en «vertical/» si el lienzo Vertical está activo (listo para TikTok, Reels y Shorts).",
+                                                    "Saves a second 9:16 clip in 'vertical/' when the Vertical canvas is active (for TikTok, Reels & Shorts).",
                                                 )),
                                         ),
                                 )
