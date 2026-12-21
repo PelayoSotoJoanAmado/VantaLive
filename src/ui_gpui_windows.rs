@@ -3765,8 +3765,8 @@ impl SettingsTab {
     fn label(self) -> &'static str {
         match self {
             Self::Video => tr("Vídeo", "Video"),
-            Self::Stream => tr("Destinos / Stream", "Destinations / Stream"),
-            Self::Recording => tr("Grabación / Salida", "Recording / Output"),
+            Self::Stream => "Stream",
+            Self::Recording => tr("Grabación", "Recording"),
             Self::Audio => "Audio",
             Self::General => "General",
             Self::About => tr("Acerca de", "About"),
@@ -3825,6 +3825,7 @@ struct DestinationItem {
     enabled: bool,
     server: String,
     key: String,
+    bandwidth_test: bool,
 }
 
 impl DestinationItem {
@@ -3847,7 +3848,7 @@ impl DestinationItem {
             },
             enhanced: false,
             enhanced_vertical: false,
-            bandwidth_test: false,
+            bandwidth_test: self.bandwidth_test,
         }
     }
 }
@@ -3864,6 +3865,7 @@ fn default_destinations() -> Vec<DestinationItem> {
             enabled: false,
             server: Platform::YouTube.default_server().to_string(),
             key: String::new(),
+            bandwidth_test: false,
         },
         DestinationItem {
             id: "twitch",
@@ -3875,6 +3877,7 @@ fn default_destinations() -> Vec<DestinationItem> {
             enabled: false,
             server: Platform::Twitch.default_server().to_string(),
             key: String::new(),
+            bandwidth_test: false,
         },
         DestinationItem {
             id: "kick",
@@ -3886,6 +3889,7 @@ fn default_destinations() -> Vec<DestinationItem> {
             enabled: false,
             server: Platform::Kick.default_server().to_string(),
             key: String::new(),
+            bandwidth_test: false,
         },
         DestinationItem {
             id: "tiktok",
@@ -3897,6 +3901,7 @@ fn default_destinations() -> Vec<DestinationItem> {
             enabled: false,
             server: Platform::TikTok.default_server().to_string(),
             key: String::new(),
+            bandwidth_test: false,
         },
         DestinationItem {
             id: "instagram",
@@ -3908,6 +3913,7 @@ fn default_destinations() -> Vec<DestinationItem> {
             enabled: false,
             server: Platform::Instagram.default_server().to_string(),
             key: String::new(),
+            bandwidth_test: false,
         },
         DestinationItem {
             id: "custom",
@@ -3919,6 +3925,7 @@ fn default_destinations() -> Vec<DestinationItem> {
             enabled: false,
             server: String::new(),
             key: String::new(),
+            bandwidth_test: false,
         },
     ]
 }
@@ -3941,6 +3948,7 @@ fn load_destinations_from_config(cfg: &Config) -> Vec<DestinationItem> {
                 item.server = saved.server.clone();
             }
             item.key = saved.key.clone();
+            item.bandwidth_test = saved.bandwidth_test;
         }
     }
     items
@@ -3981,6 +3989,7 @@ struct MiduliveWindowsShell {
     show_settings: bool,
     settings_tab: SettingsTab,
     settings_mode: SettingsMode,
+    selected_stream_dest: usize,
     preview_paused: bool,
     preview_paused_for_gaming: bool,
     closing: bool,
@@ -4227,6 +4236,7 @@ impl MiduliveWindowsShell {
             show_settings: false,
             settings_tab: SettingsTab::Recording,
             settings_mode: SettingsMode::Simple,
+            selected_stream_dest: 0,
             preview_paused: false,
             preview_paused_for_gaming: false,
             closing: false,
@@ -6049,10 +6059,74 @@ impl Render for MiduliveWindowsShell {
                 }
                 SettingsTab::Stream => {
                     let is_streaming_now = self.state.stream_phase != StreamPhase::Idle;
-                    let dest_cards = self.destinations.iter().enumerate().map(|(ix, dest)| {
+                    let selected_ix = self
+                        .selected_stream_dest
+                        .min(self.destinations.len().saturating_sub(1));
+
+                    // Barra compacta horizontal de plataformas (sin tener que hacer scroll por 6 tarjetas).
+                    let platform_tabs = self.destinations.iter().enumerate().map(|(ix, dest)| {
+                        let is_selected = ix == selected_ix;
+                        let ready = dest.enabled && dest.is_configured();
+                        let short_name = if dest.platform == Platform::Custom {
+                            "Custom"
+                        } else {
+                            dest.name
+                        };
+                        h_flex()
+                            .id(SharedString::from(format!("stream-tab-{ix}")))
+                            .px_2p5()
+                            .py_1p5()
+                            .gap_1p5()
+                            .items_center()
+                            .rounded(theme.radius)
+                            .border_1()
+                            .border_color(if is_selected {
+                                theme.foreground.opacity(0.28)
+                            } else {
+                                theme.border
+                            })
+                            .bg(if is_selected {
+                                theme.muted
+                            } else {
+                                palette::panel()
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.muted))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.selected_stream_dest = ix;
+                                cx.notify();
+                            }))
+                            .child(img(dest.logo_path).flex_none().size(px(15.)))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(if is_selected {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .child(short_name),
+                            )
+                            .when(ready, |el| {
+                                el.child(
+                                    div()
+                                        .w(px(6.))
+                                        .h(px(6.))
+                                        .rounded_full()
+                                        .bg(palette::ok()),
+                                )
+                            })
+                    });
+
+                    // Una sola tarjeta limpia para el destino seleccionado.
+                    let active_card = self.destinations.get(selected_ix).map(|dest| {
                         let dest_id = dest.id;
                         let enabled = dest.enabled;
                         let configured = dest.is_configured();
+                        let bw_test = dest.bandwidth_test;
+                        let is_twitch = dest.platform == Platform::Twitch;
+                        let is_youtube = dest.platform == Platform::YouTube;
                         let live = self
                             .state
                             .dest_statuses
@@ -6091,16 +6165,12 @@ impl Render for MiduliveWindowsShell {
                         let key_input = self.dest_key_inputs.get(dest_id).cloned();
 
                         v_flex()
-                            .p_3()
-                            .gap_2p5()
-                            .rounded(theme.radius)
+                            .p_4()
+                            .gap_3()
+                            .rounded(theme.radius_lg)
                             .bg(palette::panel())
                             .border_1()
-                            .border_color(if enabled && configured {
-                                palette::accent().opacity(0.6)
-                            } else {
-                                theme.border
-                            })
+                            .border_color(theme.border)
                             .child(
                                 h_flex()
                                     .justify_between()
@@ -6108,12 +6178,12 @@ impl Render for MiduliveWindowsShell {
                                     .gap_2()
                                     .child(
                                         h_flex()
-                                            .gap_2()
+                                            .gap_2p5()
                                             .items_center()
-                                            .child(img(dest.logo_path).flex_none().size(px(18.)))
+                                            .child(img(dest.logo_path).flex_none().size(px(20.)))
                                             .child(
                                                 div()
-                                                    .text_size(px(13.5))
+                                                    .text_sm()
                                                     .font_semibold()
                                                     .text_color(theme.foreground)
                                                     .child(if dest.platform == Platform::Custom {
@@ -6150,7 +6220,7 @@ impl Render for MiduliveWindowsShell {
                                     )
                                     .child(
                                         Switch::new(SharedString::from(format!(
-                                            "settings-dest-switch-{ix}"
+                                            "settings-dest-switch-{selected_ix}"
                                         )))
                                         .small()
                                         .checked(enabled)
@@ -6159,19 +6229,6 @@ impl Render for MiduliveWindowsShell {
                                         })),
                                     ),
                             )
-                            .when_some(server_input, |el, inp| {
-                                el.child(
-                                    v_flex()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child(tr("URL del servidor RTMP", "RTMP server URL")),
-                                        )
-                                        .child(Input::new(&inp).small().disabled(is_streaming_now)),
-                                )
-                            })
                             .when_some(key_input, |el, inp| {
                                 el.child(
                                     v_flex()
@@ -6179,6 +6236,7 @@ impl Render for MiduliveWindowsShell {
                                         .child(
                                             div()
                                                 .text_xs()
+                                                .font_medium()
                                                 .text_color(theme.muted_foreground)
                                                 .child(tr("Clave de emisión (Stream Key)", "Stream key")),
                                         )
@@ -6190,38 +6248,133 @@ impl Render for MiduliveWindowsShell {
                                         ),
                                 )
                             })
+                            .when_some(server_input, |el, inp| {
+                                el.child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(theme.muted_foreground)
+                                                .child(tr("Servidor RTMP / RTMPS", "RTMP / RTMPS server")),
+                                        )
+                                        .child(Input::new(&inp).small().disabled(is_streaming_now)),
+                                )
+                            })
+                            .when(is_twitch, |el| {
+                                el.child(
+                                    h_flex()
+                                        .pt_1()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_3()
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_medium()
+                                                        .text_color(theme.foreground)
+                                                        .child(tr(
+                                                            "Modo prueba de ancho de banda (sin salir en vivo)",
+                                                            "Bandwidth test mode (without going live)",
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(tr(
+                                                            "Prueba tu bitrate real en inspector.twitch.tv sin notificar a nadie.",
+                                                            "Test real bitrate on inspector.twitch.tv without notifying followers.",
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            Switch::new("twitch-bandwidth-test")
+                                                .small()
+                                                .checked(bw_test)
+                                                .disabled(is_streaming_now)
+                                                .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                                    if let Some(d) = this
+                                                        .destinations
+                                                        .iter_mut()
+                                                        .find(|d| d.platform == Platform::Twitch)
+                                                    {
+                                                        d.bandwidth_test = *on;
+                                                        persist_shell_config(
+                                                            &this.state,
+                                                            &this.destinations,
+                                                            this.language,
+                                                        );
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        ),
+                                )
+                            })
+                            .when(is_youtube, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(theme.muted_foreground)
+                                        .child(tr(
+                                            "Tip: para probar sin salir público, pon tu emisión como Privada u Oculta en YouTube Studio.",
+                                            "Tip: to test privately, set your broadcast visibility to Private or Unlisted in YouTube Studio.",
+                                        )),
+                                )
+                            })
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(11.5))
                                     .text_color(theme.muted_foreground)
                                     .child(dest.platform.hint()),
                             )
                     });
 
                     v_flex()
-                        .gap_4()
+                        .gap_3p5()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .children(platform_tabs),
+                        )
+                        .children(active_card)
                         .child(
                             h_flex()
                                 .px_3()
-                                .py_2()
-                                .gap_2()
-                                .items_center()
+                                .py_2p5()
+                                .gap_2p5()
+                                .items_start()
                                 .rounded(theme.radius)
-                                .bg(palette::accent().opacity(0.10))
+                                .bg(theme.muted.opacity(0.6))
                                 .border_1()
-                                .border_color(palette::accent().opacity(0.30))
-                                .text_xs()
-                                .text_color(theme.foreground)
-                                .child(AppIcon::Radio.icon().small().text_color(palette::accent()))
-                                .child(tr(
-                                    "Un solo encode hardware alimenta todos los destinos RTMP y la grabación MP4 simultáneamente. Si algún destino no admite HEVC, RTMP usa H.264 automáticamente.",
-                                    "A single hardware encode feeds all RTMP destinations and MP4 recording simultaneously. If any destination lacks HEVC support, RTMP uses H.264 automatically.",
-                                )),
+                                .border_color(theme.border)
+                                .child(
+                                    AppIcon::Radio
+                                        .icon()
+                                        .small()
+                                        .mt(px(1.))
+                                        .text_color(theme.muted_foreground),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(tr(
+                                            "Un solo encode hardware alimenta todos los destinos RTMP y la grabación MP4 a la vez. Si un destino no admite HEVC, RTMP usa H.264 automáticamente.",
+                                            "A single hardware encode feeds all RTMP destinations and MP4 recording at once. If a destination lacks HEVC support, RTMP switches to H.264 automatically.",
+                                        )),
+                                ),
                         )
-                        .child(settings_group(
-                            tr("Destinos de emisión (RTMP / RTMPS)", "Streaming destinations (RTMP / RTMPS)"),
-                            v_flex().gap_3().children(dest_cards),
-                        ))
                 }
                 SettingsTab::Recording => {
                     let is_simple = self.settings_mode == SettingsMode::Simple;
