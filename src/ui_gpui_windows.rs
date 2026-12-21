@@ -7303,7 +7303,7 @@ impl Render for MiduliveWindowsShell {
                 SourceKind::Background(bg) => {
                     let cur_idx = bg.preset_index;
                     v_flex()
-                        .gap_2()
+                        .gap_3()
                         .child(
                             div()
                                 .text_xs()
@@ -7312,7 +7312,14 @@ impl Render for MiduliveWindowsShell {
                                 .child(tr("COLOR / GRADIENTE", "COLOR / GRADIENT")),
                         )
                         .child(
-                            v_flex().gap_1p5().children(BACKGROUND_PRESETS.iter().enumerate().map(
+                            v_flex()
+                                .p_1p5()
+                                .gap_1()
+                                .rounded(theme.radius)
+                                .bg(palette::panel())
+                                .border_1()
+                                .border_color(theme.border.opacity(0.55))
+                                .children(BACKGROUND_PRESETS.iter().enumerate().map(
                                 |(p_idx, preset)| {
                                     let selected = cur_idx == p_idx;
                                     let c0 = rgba(
@@ -7323,21 +7330,24 @@ impl Render for MiduliveWindowsShell {
                                     );
                                     h_flex()
                                         .id(SharedString::from(format!("bg-preset-{p_idx}")))
-                                        .px_3()
-                                        .py_2()
-                                        .gap_2p5()
+                                        .px_3p5()
+                                        .py_2p5()
+                                        .gap_3()
                                         .items_center()
-                                        .rounded(theme.radius)
+                                        .rounded(px(6.))
                                         .border_1()
                                         .border_color(if selected {
-                                            palette::accent()
+                                            rgba(0xFFFFFF1A).into()
                                         } else {
-                                            theme.border
+                                            gpui_kit::transparent_black()
                                         })
                                         .bg(if selected {
-                                            palette::row_selected()
+                                            rgba(0xFFFFFF0F).into()
                                         } else {
-                                            theme.muted
+                                            gpui_kit::transparent_black()
+                                        })
+                                        .when(!selected, |el| {
+                                            el.hover(|s| s.bg(palette::row_hover()))
                                         })
                                         .cursor_pointer()
                                         .child(
@@ -7346,7 +7356,7 @@ impl Render for MiduliveWindowsShell {
                                                 .rounded(px(4.))
                                                 .bg(c0)
                                                 .border_1()
-                                                .border_color(theme.border),
+                                                .border_color(rgba(0xFFFFFF1F)),
                                         )
                                         .child(
                                             div()
@@ -7360,7 +7370,7 @@ impl Render for MiduliveWindowsShell {
                                             el.child(
                                                 Icon::new(IconName::Check)
                                                     .xsmall()
-                                                    .text_color(palette::accent()),
+                                                    .text_color(theme.foreground),
                                             )
                                         })
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -7532,31 +7542,39 @@ impl Render for MiduliveWindowsShell {
                                 .into_any_element()
                         } else {
                             v_flex()
-                                .gap_1p5()
-                                .max_h(px(220.))
+                                .p_1p5()
+                                .gap_1()
+                                .max_h(px(230.))
                                 .overflow_y_scrollbar()
                                 .pr_3()
+                                .rounded(theme.radius)
+                                .bg(palette::panel())
+                                .border_1()
+                                .border_color(theme.border.opacity(0.55))
                                 .children(cameras.into_iter().enumerate().map(|(idx, cam)| {
                                     let selected = cam.id == active_id;
                                     let cam_id = cam.id.clone();
                                     let cam_name = cam.name.clone();
                                     h_flex()
                                         .id(SharedString::from(format!("ed-cam-{idx}")))
-                                        .px_3()
-                                        .py_2()
-                                        .gap_2p5()
+                                        .px_3p5()
+                                        .py_2p5()
+                                        .gap_3()
                                         .items_center()
-                                        .rounded(theme.radius)
+                                        .rounded(px(6.))
                                         .border_1()
                                         .border_color(if selected {
-                                            palette::accent()
+                                            rgba(0xFFFFFF1A).into()
                                         } else {
-                                            theme.border
+                                            gpui_kit::transparent_black()
                                         })
                                         .bg(if selected {
-                                            palette::row_selected()
+                                            rgba(0xFFFFFF0F).into()
                                         } else {
-                                            theme.muted
+                                            gpui_kit::transparent_black()
+                                        })
+                                        .when(!selected, |el| {
+                                            el.hover(|s| s.bg(palette::row_hover()))
                                         })
                                         .cursor_pointer()
                                         .child(
@@ -7578,7 +7596,7 @@ impl Render for MiduliveWindowsShell {
                                             el.child(
                                                 Icon::new(IconName::Check)
                                                     .xsmall()
-                                                    .text_color(palette::accent()),
+                                                    .text_color(theme.foreground),
                                             )
                                         })
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -7627,7 +7645,7 @@ impl Render for MiduliveWindowsShell {
                         .rounded(theme.radius)
                         .bg(palette::stage())
                         .border_1()
-                        .border_color(theme.border)
+                        .border_color(theme.border.opacity(0.6))
                         .overflow_hidden()
                         .flex()
                         .items_center()
@@ -7688,87 +7706,93 @@ impl Render for MiduliveWindowsShell {
                         });
 
                     v_flex()
-                        .gap_2p5()
+                        .gap_3p5()
                         .child(
-                            h_flex()
-                                .items_center()
-                                .justify_between()
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(theme.muted_foreground)
+                                                .child(tr("VENTANA A CAPTURAR", "WINDOW TO CAPTURE")),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .child(
+                                                    Button::new("ed-win-fit-fill")
+                                                        .outline()
+                                                        .xsmall()
+                                                        .label(if is_fill { "Fill" } else { "Fit" })
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            let canvas = this.active_canvas;
+                                                            if let Some(layout) =
+                                                                this.scenes.layout_mut(src_id, canvas)
+                                                            {
+                                                                layout.mode = if layout.mode
+                                                                    == CaptureScaleMode::Fill
+                                                                {
+                                                                    CaptureScaleMode::Fit
+                                                                } else {
+                                                                    CaptureScaleMode::Fill
+                                                                };
+                                                                this.sync_layers_to_engine();
+                                                                cx.notify();
+                                                            }
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("ed-win-refresh")
+                                                        .outline()
+                                                        .xsmall()
+                                                        .icon(AppIcon::RotateCcw.icon())
+                                                        .label(tr("Actualizar", "Refresh"))
+                                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                                            this.refresh_windows();
+                                                            let target = this
+                                                                .editing_source
+                                                                .as_ref()
+                                                                .and_then(|ed| {
+                                                                    ed.pending_window.as_ref().map(|(h, _)| *h)
+                                                                })
+                                                                .unwrap_or(cur_hwnd);
+                                                            if target != 0 {
+                                                                this.request_window_thumbnail(
+                                                                    target, window, cx,
+                                                                );
+                                                            } else {
+                                                                cx.notify();
+                                                            }
+                                                        })),
+                                                ),
+                                        ),
+                                )
                                 .child(
                                     div()
                                         .text_xs()
-                                        .font_semibold()
                                         .text_color(theme.muted_foreground)
-                                        .child(tr("VENTANA A CAPTURAR", "WINDOW TO CAPTURE")),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .child(
-                                            Button::new("ed-win-fit-fill")
-                                                .outline()
-                                                .xsmall()
-                                                .label(if is_fill { "Fill" } else { "Fit" })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    let canvas = this.active_canvas;
-                                                    if let Some(layout) =
-                                                        this.scenes.layout_mut(src_id, canvas)
-                                                    {
-                                                        layout.mode = if layout.mode
-                                                            == CaptureScaleMode::Fill
-                                                        {
-                                                            CaptureScaleMode::Fit
-                                                        } else {
-                                                            CaptureScaleMode::Fill
-                                                        };
-                                                        this.sync_layers_to_engine();
-                                                        cx.notify();
-                                                    }
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("ed-win-refresh")
-                                                .outline()
-                                                .xsmall()
-                                                .icon(AppIcon::RotateCcw.icon())
-                                                .label(tr("Actualizar", "Refresh"))
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.refresh_windows();
-                                                    let target = this
-                                                        .editing_source
-                                                        .as_ref()
-                                                        .and_then(|ed| {
-                                                            ed.pending_window.as_ref().map(|(h, _)| *h)
-                                                        })
-                                                        .unwrap_or(cur_hwnd);
-                                                    if target != 0 {
-                                                        this.request_window_thumbnail(
-                                                            target, window, cx,
-                                                        );
-                                                    } else {
-                                                        cx.notify();
-                                                    }
-                                                })),
-                                        ),
+                                        .truncate()
+                                        .child(format!(
+                                            "{}: {}",
+                                            tr("Activa", "Active"),
+                                            active_label
+                                        )),
                                 ),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .truncate()
-                                .child(format!(
-                                    "{}: {}",
-                                    tr("Activa", "Active"),
-                                    active_label
-                                )),
                         )
                         .child(preview_box)
                         .child(if windows.is_empty() {
                             div()
-                                .px_3()
-                                .py_2p5()
+                                .px_3p5()
+                                .py_3()
                                 .rounded(theme.radius)
-                                .bg(theme.muted)
+                                .bg(palette::panel())
+                                .border_1()
+                                .border_color(theme.border.opacity(0.55))
                                 .text_size(px(13.5))
                                 .text_color(theme.muted_foreground)
                                 .child(tr(
@@ -7778,10 +7802,16 @@ impl Render for MiduliveWindowsShell {
                                 .into_any_element()
                         } else {
                             v_flex()
-                                .gap_1p5()
-                                .max_h(px(210.))
+                                .mt_1()
+                                .p_1p5()
+                                .gap_1()
+                                .max_h(px(235.))
                                 .overflow_y_scrollbar()
                                 .pr_3()
+                                .rounded(theme.radius)
+                                .bg(palette::panel())
+                                .border_1()
+                                .border_color(theme.border.opacity(0.55))
                                 .children(windows.into_iter().enumerate().map(|(idx, win)| {
                                     let selected = win.hwnd_id == effective_hwnd;
                                     let win_hwnd = win.hwnd_id;
@@ -7789,28 +7819,35 @@ impl Render for MiduliveWindowsShell {
                                     let dims = format!("{}×{}", win.width, win.height);
                                     h_flex()
                                         .id(SharedString::from(format!("ed-win-{idx}")))
-                                        .px_3()
-                                        .py_2()
-                                        .gap_2p5()
+                                        .px_3p5()
+                                        .py_2p5()
+                                        .gap_3()
                                         .items_center()
-                                        .rounded(theme.radius)
+                                        .rounded(px(6.))
                                         .border_1()
                                         .border_color(if selected {
-                                            palette::accent()
+                                            rgba(0xFFFFFF1A).into()
                                         } else {
-                                            theme.border
+                                            gpui_kit::transparent_black()
                                         })
                                         .bg(if selected {
-                                            palette::row_selected()
+                                            rgba(0xFFFFFF0F).into()
                                         } else {
-                                            theme.muted
+                                            gpui_kit::transparent_black()
+                                        })
+                                        .when(!selected, |el| {
+                                            el.hover(|s| s.bg(palette::row_hover()))
                                         })
                                         .cursor_pointer()
                                         .child(
                                             AppIcon::Window
                                                 .icon()
                                                 .xsmall()
-                                                .text_color(theme.muted_foreground),
+                                                .text_color(if selected {
+                                                    theme.foreground
+                                                } else {
+                                                    theme.muted_foreground
+                                                }),
                                         )
                                         .child(
                                             div()
@@ -7832,7 +7869,7 @@ impl Render for MiduliveWindowsShell {
                                             el.child(
                                                 Icon::new(IconName::Check)
                                                     .xsmall()
-                                                    .text_color(palette::accent()),
+                                                    .text_color(theme.foreground),
                                             )
                                         })
                                         .on_click(cx.listener(move |this, _, window, cx| {
