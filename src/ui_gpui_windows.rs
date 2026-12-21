@@ -119,6 +119,15 @@ const BITRATE_PRESETS: [(u32, &str); 6] = [
     (40_000, "40,000 kbps"),
     (50_000, "50,000 kbps"),
 ];
+
+const STREAM_BITRATE_PRESETS: &[(Option<u32>, &str)] = &[
+    (None, "Auto"),
+    (Some(4_500), "4,500"),
+    (Some(6_000), "6,000"),
+    (Some(8_000), "8,000"),
+    (Some(10_000), "10,000"),
+    (Some(14_000), "14,000"),
+];
 const TOP_HEIGHT: f32 = 42.;
 const DOCK_HEIGHT: f32 = 276.;
 const STATUS_HEIGHT: f32 = 28.;
@@ -792,6 +801,8 @@ pub struct GpuiRecorderState {
     pub noise_gate_enabled: bool,
     pub noise_gate_threshold_db: f32,
     pub multitrack_audio: bool,
+    pub stream_bitrate_kbps: Option<u32>,
+    pub separate_stream_encoder: bool,
     pub pause_preview_on_record: bool,
     pub output_dir: String,
     pub free_space_bytes: Option<u64>,
@@ -853,6 +864,8 @@ impl GpuiRecorderState {
             noise_gate_enabled: false,
             noise_gate_threshold_db: NOISE_GATE_DEFAULT_THRESHOLD_DB,
             multitrack_audio: false,
+            stream_bitrate_kbps: None,
+            separate_stream_encoder: false,
             pause_preview_on_record: false,
             output_dir,
             free_space_bytes,
@@ -1247,6 +1260,8 @@ enum EngineCommand {
     SetAiNoiseSuppression(bool),
     SetNoiseGate { enabled: bool, threshold_db: f32 },
     SetMultitrackAudio(bool),
+    SetStreamBitrate(Option<u32>),
+    SetSeparateStreamEncoder(bool),
     StartRecording,
     StopRecording,
     StartStreaming(Vec<Destination>),
@@ -1425,10 +1440,25 @@ struct ActiveBroadcaster {
     started: Instant,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SecondaryTarget {
+    Recorder,
+    Broadcaster,
+}
+
+struct SecondaryEncoder {
+    target: SecondaryTarget,
+    encoder: WindowsH264Encoder,
+    actual_hevc: bool,
+    video_kbps: u32,
+    headers: Headers,
+}
+
 struct ActivePipeline {
     video: VideoOutputConfig,
     actual_hevc: bool,
     encoder: WindowsH264Encoder,
+    secondary: Option<SecondaryEncoder>,
     aac_encoder: Option<WindowsAacEncoder>,
     aac_sys_encoder: Option<WindowsAacEncoder>,
     aac_mic_encoder: Option<WindowsAacEncoder>,
@@ -1522,6 +1552,8 @@ impl EngineRuntime {
         noise_gate_enabled: bool,
         noise_gate_threshold_db: f32,
         multitrack_audio: bool,
+        stream_bitrate_kbps: Option<u32>,
+        separate_stream_encoder: bool,
         initial_mic_device: Option<String>,
     ) -> Result<(Self, GpuiRecorderState), String> {
         let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCommand>();
@@ -1564,6 +1596,8 @@ impl EngineRuntime {
                     noise_gate_enabled,
                     noise_gate_threshold_db,
                     multitrack_audio,
+                    stream_bitrate_kbps,
+                    separate_stream_encoder,
                     initial_mic_device,
                     cmd_rx,
                     init_tx,
@@ -1781,6 +1815,8 @@ fn gpui_engine_loop(
     noise_gate_enabled: bool,
     noise_gate_threshold_db: f32,
     multitrack_audio: bool,
+    stream_bitrate_kbps: Option<u32>,
+    separate_stream_encoder: bool,
     initial_mic_device: Option<String>,
     cmd_rx: Receiver<EngineCommand>,
     init_tx: mpsc::SyncSender<Result<(GpuiRecorderState, PreviewFrameSlot, PreviewFrameSlot), String>>,
@@ -1834,6 +1870,9 @@ fn gpui_engine_loop(
     state.ai_noise_suppression = ai_noise_suppression;
     state.set_noise_gate(noise_gate_enabled, noise_gate_threshold_db);
     state.multitrack_audio = multitrack_audio;
+    state.stream_bitrate_kbps = stream_bitrate_kbps
+        .map(|k| k.clamp(VIDEO_BITRATE_MIN_KBPS, VIDEO_BITRATE_MAX_KBPS));
+    state.separate_stream_encoder = separate_stream_encoder;
 
     // Abre WASAPI (loopback del sistema + micrófono seleccionado) al arrancar el motor
     // para que los vúmetros se muevan en tiempo real desde que se abre la app.
@@ -2096,11 +2135,24 @@ fn gpui_engine_loop(
                         cmd_dirty = true;
                     }
                 }
+                EngineCommand::SetStreamBitrate(kbps) => {
+                    if state.stream_phase == StreamPhase::Idle {
+                        state.stream_bitrate_kbps =
+                            kbps.map(|k| k.clamp(VIDEO_BITRATE_MIN_KBPS, VIDEO_BITRATE_MAX_KBPS));
+                        cmd_dirty = true;
+                    }
+                }
+                EngineCommand::SetSeparateStreamEncoder(enabled) => {
+                    if state.can_change_capture_settings() {
+                        state.separate_stream_encoder = enabled;
+                        cmd_dirty = true;
+                    }
+                }
                 EngineCommand::StartRecording => {
                     if state.phase == RecordingPhase::Idle {
                         state.free_space_bytes = free_space_bytes(Path::new(&state.output_dir));
                         let res = if let Some(pipeline) = active.as_mut() {
-                            attach_recorder(pipeline, &mut state)
+                            attach_recorder(&gpu, pipeline, &mut state)
                         } else {
                             match create_pipeline(
                                 &gpu,
@@ -2110,14 +2162,16 @@ fn gpui_engine_loop(
                                 false,
                                 None,
                             ) {
-                                Ok(mut pipeline) => match attach_recorder(&mut pipeline, &mut state) {
-                                    Ok(()) => {
-                                        active = Some(pipeline);
-                                        next_tick = Instant::now();
-                                        Ok(())
+                                Ok(mut pipeline) => {
+                                    match attach_recorder(&gpu, &mut pipeline, &mut state) {
+                                        Ok(()) => {
+                                            active = Some(pipeline);
+                                            next_tick = Instant::now();
+                                            Ok(())
+                                        }
+                                        Err(err) => Err(err),
                                     }
-                                    Err(err) => Err(err),
-                                },
+                                }
                                 Err(err) => Err(err),
                             }
                         };
@@ -2143,11 +2197,13 @@ fn gpui_engine_loop(
                 EngineCommand::StartStreaming(dests) => {
                     if state.stream_phase == StreamPhase::Idle {
                         let force_h264 = !dests.iter().all(|d| d.platform.supports_hevc());
-                        let requested_kbps = state.video.sanitized().video_bitrate_kbps;
+                        let requested_kbps = state
+                            .stream_bitrate_kbps
+                            .unwrap_or_else(|| state.video.sanitized().video_bitrate_kbps);
                         let effective_kbps = effective_stream_bitrate_kbps(requested_kbps, &dests);
-                        let bitrate_override = (effective_kbps < requested_kbps).then_some(effective_kbps);
+                        let bitrate_override = Some(effective_kbps);
                         let res = if let Some(pipeline) = active.as_mut() {
-                            attach_broadcaster(pipeline, &mut state, &dests)
+                            attach_broadcaster(&gpu, pipeline, &mut state, &dests, force_h264, effective_kbps)
                         } else {
                             match create_pipeline(
                                 &gpu,
@@ -2158,7 +2214,14 @@ fn gpui_engine_loop(
                                 bitrate_override,
                             ) {
                                 Ok(mut pipeline) => {
-                                    match attach_broadcaster(&mut pipeline, &mut state, &dests) {
+                                    match attach_broadcaster(
+                                        &gpu,
+                                        &mut pipeline,
+                                        &mut state,
+                                        &dests,
+                                        force_h264,
+                                        effective_kbps,
+                                    ) {
                                         Ok(()) => {
                                             active = Some(pipeline);
                                             next_tick = Instant::now();
@@ -2544,7 +2607,7 @@ fn create_pipeline(
     desktop: Option<&mut DesktopCapture>,
     audio_monitor: &mut AudioMonitor,
     force_h264: bool,
-    max_video_bitrate_kbps: Option<u32>,
+    override_video_bitrate_kbps: Option<u32>,
 ) -> Result<ActivePipeline, String> {
     let cap = match desktop {
         Some(c) => c,
@@ -2567,16 +2630,16 @@ fn create_pipeline(
     }
 
     let mut video = state.video.sanitized();
-    if let Some(cap_kbps) = max_video_bitrate_kbps
-        && video.video_bitrate_kbps > cap_kbps
-    {
-        let clamped = cap_kbps.clamp(VIDEO_BITRATE_MIN_KBPS, VIDEO_BITRATE_MAX_KBPS);
-        log::info!(
-            "Capping stream video bitrate from {} kbps to {} kbps to match active destination limits",
-            video.video_bitrate_kbps,
-            clamped
-        );
-        video.video_bitrate_kbps = clamped;
+    if let Some(target_kbps) = override_video_bitrate_kbps {
+        let clamped = target_kbps.clamp(VIDEO_BITRATE_MIN_KBPS, VIDEO_BITRATE_MAX_KBPS);
+        if video.video_bitrate_kbps != clamped {
+            log::info!(
+                "Using stream video bitrate {} kbps (recording preset: {} kbps)",
+                clamped,
+                video.video_bitrate_kbps
+            );
+            video.video_bitrate_kbps = clamped;
+        }
     }
     audio_monitor.flush_for_recording(
         &state.system_devices,
@@ -2626,6 +2689,7 @@ fn create_pipeline(
         video,
         actual_hevc,
         encoder,
+        secondary: None,
         aac_encoder,
         aac_sys_encoder: None,
         aac_mic_encoder: None,
@@ -2646,7 +2710,60 @@ fn create_pipeline(
     })
 }
 
+fn create_secondary_encoder(
+    gpu: &GpuDevice,
+    base_video: VideoOutputConfig,
+    has_audio: bool,
+    target: SecondaryTarget,
+    bitrate_kbps: u32,
+    want_hevc: bool,
+) -> Result<SecondaryEncoder, String> {
+    let clamped_kbps = bitrate_kbps.clamp(VIDEO_BITRATE_MIN_KBPS, VIDEO_BITRATE_MAX_KBPS);
+    let encoder = WindowsH264Encoder::new(
+        gpu,
+        H264EncoderConfig {
+            width: base_video.width,
+            height: base_video.height,
+            fps: base_video.fps,
+            bitrate_bps: clamped_kbps.saturating_mul(1000),
+            hevc: want_hevc,
+        },
+    )?;
+    let actual_hevc = encoder.is_hevc();
+    let info = StreamInfo {
+        width: base_video.width,
+        height: base_video.height,
+        fps: base_video.fps,
+        video_kbps: clamped_kbps,
+        audio_kbps: if has_audio {
+            base_video.audio_bitrate_kbps
+        } else {
+            0
+        },
+        hevc: actual_hevc,
+    };
+    let mut headers = Headers::default();
+    headers.update(&flv::metadata_packet(&info));
+    if has_audio {
+        headers.update(&flv::audio_sequence_header());
+    }
+    log::info!(
+        "Started secondary hardware encoder for {:?}: {} · {} kbps",
+        target,
+        if actual_hevc { "HEVC" } else { "H.264" },
+        clamped_kbps
+    );
+    Ok(SecondaryEncoder {
+        target,
+        encoder,
+        actual_hevc,
+        video_kbps: clamped_kbps,
+        headers,
+    })
+}
+
 fn attach_recorder(
+    gpu: &GpuDevice,
     pipeline: &mut ActivePipeline,
     state: &mut GpuiRecorderState,
 ) -> Result<(), String> {
@@ -2660,13 +2777,50 @@ fn attach_recorder(
     }
     pipeline.multitrack_audio = multitrack_audio;
 
+    // Si ya hay un directo activo y el usuario activó el modo de 2 encoders separados,
+    // abrimos un encoder dedicado con los ajustes de grabación (códec/bitrate propio).
+    let rec_video = state.video.sanitized();
+    let need_separate_rec = pipeline.broadcaster.is_some()
+        && state.separate_stream_encoder
+        && pipeline.secondary.is_none()
+        && (rec_video.video_bitrate_kbps != pipeline.video.video_bitrate_kbps
+            || rec_video.hevc != pipeline.actual_hevc);
+
+    let (rec_info, rec_headers) = if need_separate_rec {
+        let sec = create_secondary_encoder(
+            gpu,
+            pipeline.video,
+            pipeline.aac_encoder.is_some(),
+            SecondaryTarget::Recorder,
+            rec_video.video_bitrate_kbps,
+            rec_video.hevc,
+        )?;
+        let info = StreamInfo {
+            width: pipeline.video.width,
+            height: pipeline.video.height,
+            fps: pipeline.video.fps,
+            video_kbps: sec.video_kbps,
+            audio_kbps: if pipeline.aac_encoder.is_some() {
+                pipeline.video.audio_bitrate_kbps
+            } else {
+                0
+            },
+            hevc: sec.actual_hevc,
+        };
+        let hdrs = sec.headers.clone();
+        pipeline.secondary = Some(sec);
+        (info, hdrs)
+    } else {
+        (pipeline.stream_info(), pipeline.headers.clone())
+    };
+
     let workers = OutputWorkers::default();
     let noop_kf = Arc::new(|_, _| {});
     let audio_tracks = if multitrack_audio { 3 } else { 1 };
     let recorder = Recorder::start_with_audio_tracks(
         &state.output_dir,
-        pipeline.stream_info(),
-        pipeline.headers.clone(),
+        rec_info,
+        rec_headers,
         noop_kf,
         &workers,
         audio_tracks,
@@ -2688,9 +2842,12 @@ fn attach_recorder(
 }
 
 fn attach_broadcaster(
+    gpu: &GpuDevice,
     pipeline: &mut ActivePipeline,
     state: &mut GpuiRecorderState,
     dests: &[Destination],
+    force_h264: bool,
+    effective_kbps: u32,
 ) -> Result<(), String> {
     let active_dests: Vec<Destination> = dests
         .iter()
@@ -2704,17 +2861,42 @@ fn attach_broadcaster(
         )
         .to_string());
     }
-    if pipeline.actual_hevc && !active_dests.iter().all(|d| d.platform.supports_hevc()) {
-        return Err(tr(
-            "La grabación actual usa HEVC (H.265), pero un destino solo admite H.264. Detén la grabación o cambia a H.264.",
-            "Current recording uses HEVC (H.265), but a destination only supports H.264. Stop recording or switch to H.264.",
-        )
-        .to_string());
-    }
+
+    let need_separate_stream = pipeline.recorder.is_some()
+        && state.separate_stream_encoder
+        && pipeline.secondary.is_none()
+        && ((force_h264 && pipeline.actual_hevc)
+            || effective_kbps != pipeline.video.video_bitrate_kbps);
+
+    let (bc_hevc, bc_headers) = if need_separate_stream {
+        let want_hevc = state.video.hevc && !force_h264;
+        let sec = create_secondary_encoder(
+            gpu,
+            pipeline.video,
+            pipeline.aac_encoder.is_some(),
+            SecondaryTarget::Broadcaster,
+            effective_kbps,
+            want_hevc,
+        )?;
+        let actual_hevc = sec.actual_hevc;
+        let hdrs = sec.headers.clone();
+        pipeline.secondary = Some(sec);
+        (actual_hevc, hdrs)
+    } else {
+        if pipeline.actual_hevc && !active_dests.iter().all(|d| d.platform.supports_hevc()) {
+            return Err(tr(
+                "La grabación actual usa HEVC (H.265), pero un destino solo admite H.264. Detén la grabación, cambia a H.264 o activa «Encoder separado» en Configuración → Stream.",
+                "Current recording uses HEVC (H.265), but a destination only supports H.264. Stop recording, switch to H.264, or enable 'Separate encoder' in Settings → Stream.",
+            )
+            .to_string());
+        }
+        (pipeline.actual_hevc, pipeline.headers.clone())
+    };
+
     let workers = OutputWorkers::default();
     let noop_kf = Arc::new(|_, _| {});
     let options = BroadcastOptions {
-        hevc: pipeline.actual_hevc,
+        hevc: bc_hevc,
         auto_reconnect: true,
         max_reconnect_attempts: None,
         video_tracks: 1,
@@ -2723,7 +2905,7 @@ fn attach_broadcaster(
         workers.clone(),
         &active_dests,
         options,
-        pipeline.headers.clone(),
+        bc_headers,
         noop_kf,
     );
     let bc = ActiveBroadcaster {
@@ -2817,13 +2999,51 @@ fn step_pipeline_frame(
     let pts_ms = (u64::from(pipeline.frame_idx) * 1000 / fps) as u32;
     // Encode 100% zero-copy en GPU directamente desde la textura NV12 en VRAM.
     let frames = pipeline.encoder.encode_texture(cap.nv12_texture(), pts_ms)?;
+    let (primary_rec, primary_bc) = match pipeline.secondary.as_ref().map(|s| s.target) {
+        None => (
+            pipeline.recorder.as_ref().map(|r| &r.recorder),
+            pipeline.broadcaster.as_ref().map(|b| &b.broadcaster),
+        ),
+        Some(SecondaryTarget::Broadcaster) => (
+            pipeline.recorder.as_ref().map(|r| &r.recorder),
+            None,
+        ),
+        Some(SecondaryTarget::Recorder) => (
+            None,
+            pipeline.broadcaster.as_ref().map(|b| &b.broadcaster),
+        ),
+    };
     push_encoded_frames(
         &mut pipeline.headers,
-        pipeline.recorder.as_ref().map(|r| &r.recorder),
-        pipeline.broadcaster.as_ref().map(|b| &b.broadcaster),
+        primary_rec,
+        primary_bc,
         frames,
         &mut pipeline.encoded_video_frames,
     );
+    if let Some(sec) = pipeline.secondary.as_mut() {
+        let sec_frames = sec.encoder.encode_texture(cap.nv12_texture(), pts_ms)?;
+        let mut sec_count = 0u32;
+        match sec.target {
+            SecondaryTarget::Broadcaster => {
+                push_encoded_frames(
+                    &mut sec.headers,
+                    None,
+                    pipeline.broadcaster.as_ref().map(|b| &b.broadcaster),
+                    sec_frames,
+                    &mut sec_count,
+                );
+            }
+            SecondaryTarget::Recorder => {
+                push_encoded_frames(
+                    &mut sec.headers,
+                    pipeline.recorder.as_ref().map(|r| &r.recorder),
+                    None,
+                    sec_frames,
+                    &mut sec_count,
+                );
+            }
+        }
+    }
 
     let want_multitrack = pipeline.recorder.is_some() && pipeline.multitrack_audio;
     if let Some(aac) = pipeline.aac_encoder.as_mut() {
@@ -2927,6 +3147,16 @@ fn detach_recorder_only(
     if state.begin_stopping().is_ok() {
         publish_snapshot(snapshot, state);
     }
+    if pipeline
+        .secondary
+        .as_ref()
+        .is_some_and(|s| s.target == SecondaryTarget::Recorder)
+        && let Some(mut sec) = pipeline.secondary.take()
+        && let Ok(tail) = sec.encoder.finish()
+    {
+        let mut c = 0u32;
+        push_encoded_frames(&mut sec.headers, Some(&rec.recorder), None, tail, &mut c);
+    }
     let mp4_path = rec.mp4_path;
     let err_cell = rec.recorder_error;
     let workers = rec.workers;
@@ -2951,6 +3181,16 @@ fn detach_broadcaster_only(
     };
     state.stream_phase = StreamPhase::Stopping;
     publish_snapshot(snapshot, state);
+    if pipeline
+        .secondary
+        .as_ref()
+        .is_some_and(|s| s.target == SecondaryTarget::Broadcaster)
+        && let Some(mut sec) = pipeline.secondary.take()
+        && let Ok(tail) = sec.encoder.finish()
+    {
+        let mut c = 0u32;
+        push_encoded_frames(&mut sec.headers, None, Some(&bc.broadcaster), tail, &mut c);
+    }
     bc.broadcaster.stop();
     bc.workers.wait();
     state.stream_phase = StreamPhase::Idle;
@@ -2964,18 +3204,58 @@ fn detach_broadcaster_only(
 fn finalize_pipeline(mut pipeline: ActivePipeline) -> (Option<Result<PathBuf, String>>, bool) {
     let mut first_err: Option<String> = None;
 
+    let (primary_rec, primary_bc) = match pipeline.secondary.as_ref().map(|s| s.target) {
+        None => (
+            pipeline.recorder.as_ref().map(|r| &r.recorder),
+            pipeline.broadcaster.as_ref().map(|b| &b.broadcaster),
+        ),
+        Some(SecondaryTarget::Broadcaster) => (
+            pipeline.recorder.as_ref().map(|r| &r.recorder),
+            None,
+        ),
+        Some(SecondaryTarget::Recorder) => (
+            None,
+            pipeline.broadcaster.as_ref().map(|b| &b.broadcaster),
+        ),
+    };
     match pipeline.encoder.finish() {
         Ok(tail) => {
             push_encoded_frames(
                 &mut pipeline.headers,
-                pipeline.recorder.as_ref().map(|r| &r.recorder),
-                pipeline.broadcaster.as_ref().map(|b| &b.broadcaster),
+                primary_rec,
+                primary_bc,
                 tail,
                 &mut pipeline.encoded_video_frames,
             );
         }
         Err(err) => {
             first_err = Some(format!("Video encoder finish failed: {err}"));
+        }
+    }
+    if let Some(mut sec) = pipeline.secondary.take() {
+        match sec.encoder.finish() {
+            Ok(tail) => {
+                let mut c = 0u32;
+                match sec.target {
+                    SecondaryTarget::Broadcaster => push_encoded_frames(
+                        &mut sec.headers,
+                        None,
+                        pipeline.broadcaster.as_ref().map(|b| &b.broadcaster),
+                        tail,
+                        &mut c,
+                    ),
+                    SecondaryTarget::Recorder => push_encoded_frames(
+                        &mut sec.headers,
+                        pipeline.recorder.as_ref().map(|r| &r.recorder),
+                        None,
+                        tail,
+                        &mut c,
+                    ),
+                }
+            }
+            Err(err) => {
+                first_err.get_or_insert_with(|| format!("Secondary video encoder finish failed: {err}"));
+            }
         }
     }
 
@@ -3173,6 +3453,8 @@ fn persist_shell_config(
         RecordCodec::H264
     };
     cfg.output.multitrack_audio = state.multitrack_audio;
+    cfg.output.stream_bitrate_kbps = state.stream_bitrate_kbps;
+    cfg.output.separate_stream_encoder = state.separate_stream_encoder;
     cfg.output.record_dir = state.output_dir.clone();
     cfg.audio.system_muted = !state.system_audio_enabled;
     cfg.audio.mic_muted = !state.mic_enabled;
@@ -4081,6 +4363,8 @@ impl MiduliveWindowsShell {
             cfg.audio.noise_gate_enabled,
             cfg.audio.noise_gate_threshold_db,
             cfg.output.multitrack_audio,
+            cfg.output.stream_bitrate_kbps,
+            cfg.output.separate_stream_encoder,
             initial_mic_device,
         ) {
             Ok((rt, st)) => (Some(rt), st),
@@ -4104,6 +4388,8 @@ impl MiduliveWindowsShell {
                     cfg.audio.noise_gate_threshold_db,
                 );
                 fallback.multitrack_audio = cfg.output.multitrack_audio;
+                fallback.stream_bitrate_kbps = cfg.output.stream_bitrate_kbps;
+                fallback.separate_stream_encoder = cfg.output.separate_stream_encoder;
                 fallback.last_error = Some(err);
                 (None, fallback)
             }
@@ -4485,6 +4771,33 @@ impl MiduliveWindowsShell {
         let next = !self.state.multitrack_audio;
         self.state.multitrack_audio = next;
         self.send_cmd(EngineCommand::SetMultitrackAudio(next));
+        persist_shell_config(&self.state, &self.destinations, self.language);
+        cx.notify();
+    }
+
+    fn set_stream_bitrate(&mut self, kbps: Option<u32>, cx: &mut Context<Self>) {
+        if self.state.stream_phase != StreamPhase::Idle {
+            return;
+        }
+        let next = kbps.map(|k| k.clamp(VIDEO_BITRATE_MIN_KBPS, VIDEO_BITRATE_MAX_KBPS));
+        if self.state.stream_bitrate_kbps == next {
+            return;
+        }
+        self.state.stream_bitrate_kbps = next;
+        self.send_cmd(EngineCommand::SetStreamBitrate(next));
+        persist_shell_config(&self.state, &self.destinations, self.language);
+        cx.notify();
+    }
+
+    fn set_separate_stream_encoder(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if !self.state.can_change_capture_settings() {
+            return;
+        }
+        if self.state.separate_stream_encoder == enabled {
+            return;
+        }
+        self.state.separate_stream_encoder = enabled;
+        self.send_cmd(EngineCommand::SetSeparateStreamEncoder(enabled));
         persist_shell_config(&self.state, &self.destinations, self.language);
         cx.notify();
     }
@@ -6377,6 +6690,96 @@ impl Render for MiduliveWindowsShell {
                             )
                     });
 
+                    let active_cfg_dests: Vec<Destination> = self
+                        .destinations
+                        .iter()
+                        .map(DestinationItem::to_config_dest)
+                        .collect();
+                    let requested_stream_kbps = self
+                        .state
+                        .stream_bitrate_kbps
+                        .unwrap_or(self.state.video.video_bitrate_kbps);
+                    let effective_kbps =
+                        effective_stream_bitrate_kbps(requested_stream_kbps, &active_cfg_dests);
+                    let platform_cap = stream_bitrate_cap_kbps(&active_cfg_dests);
+                    let capped_by_platform = platform_cap.is_some_and(|c| requested_stream_kbps > c);
+                    let stream_uses_hevc = self.state.video.hevc
+                        && active_cfg_dests
+                            .iter()
+                            .filter(|d| d.enabled && d.is_configured())
+                            .all(|d| d.platform.supports_hevc());
+                    let stream_codec_label = if stream_uses_hevc { "HEVC" } else { "H.264" };
+                    let effective_line = if capped_by_platform {
+                        format!(
+                            "{}: {} kbps · {} ({})",
+                            tr("Salida real", "Effective output"),
+                            effective_kbps,
+                            stream_codec_label,
+                            tr(
+                                "tope automático para mantener el directo estable",
+                                "auto-capped to keep stream stable",
+                            )
+                        )
+                    } else if self.state.stream_bitrate_kbps.is_some() {
+                        format!(
+                            "{}: {} kbps · {} ({})",
+                            tr("Salida real", "Effective output"),
+                            effective_kbps,
+                            stream_codec_label,
+                            tr(
+                                "independiente de tu grabación",
+                                "independent from recording",
+                            )
+                        )
+                    } else {
+                        format!(
+                            "{}: {} kbps · {} ({})",
+                            tr("Salida real", "Effective output"),
+                            effective_kbps,
+                            stream_codec_label,
+                            tr("automático según grabación y destinos", "auto from recording & destinations")
+                        )
+                    };
+
+                    let separate_enc = self.state.separate_stream_encoder;
+                    let can_change_enc = self.state.can_change_capture_settings();
+                    let bitrate_pills = STREAM_BITRATE_PRESETS.iter().enumerate().map(|(ix, &(val, label))| {
+                        let active = self.state.stream_bitrate_kbps == val;
+                        div()
+                            .id(SharedString::from(format!("stream-bitrate-pill-{ix}")))
+                            .px_2p5()
+                            .py_1()
+                            .rounded(theme.radius)
+                            .border_1()
+                            .border_color(if active {
+                                palette::accent()
+                            } else {
+                                theme.border
+                            })
+                            .bg(if active {
+                                palette::accent().opacity(0.18)
+                            } else {
+                                palette::panel()
+                            })
+                            .text_xs()
+                            .font_medium()
+                            .font_features(tabular_figures())
+                            .text_color(if active {
+                                theme.foreground
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .when(!is_streaming_now, |el| {
+                                el.cursor_pointer()
+                                    .hover(|s| s.bg(theme.muted))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_stream_bitrate(val, cx);
+                                    }))
+                            })
+                            .when(is_streaming_now, |el| el.opacity(0.5))
+                            .child(label)
+                    });
+
                     v_flex()
                         .gap_3p5()
                         .child(
@@ -6388,32 +6791,135 @@ impl Render for MiduliveWindowsShell {
                         )
                         .children(active_card)
                         .child(
-                            h_flex()
-                                .px_3()
-                                .py_2p5()
-                                .gap_2p5()
-                                .items_start()
-                                .rounded(theme.radius)
-                                .bg(theme.muted.opacity(0.6))
+                            v_flex()
+                                .p_4()
+                                .gap_3()
+                                .rounded(theme.radius_lg)
+                                .bg(palette::panel())
                                 .border_1()
                                 .border_color(theme.border)
                                 .child(
-                                    AppIcon::Radio
-                                        .icon()
-                                        .small()
-                                        .mt(px(1.))
-                                        .text_color(theme.muted_foreground),
+                                    v_flex()
+                                        .gap_1p5()
+                                        .child(
+                                            h_flex()
+                                                .justify_between()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .text_color(theme.foreground)
+                                                        .child(tr(
+                                                            "Bitrate de Stream (kbps)",
+                                                            "Stream bitrate (kbps)",
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .text_color(theme.muted_foreground)
+                                                        .font_features(tabular_figures())
+                                                        .child(format!(
+                                                            "{}: {} kbps",
+                                                            tr("Grabación", "Recording"),
+                                                            self.state.video.video_bitrate_kbps
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap_1p5()
+                                                .children(bitrate_pills),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(if capped_by_platform {
+                                                    palette::warn()
+                                                } else {
+                                                    theme.muted_foreground
+                                                })
+                                                .child(effective_line),
+                                        ),
                                 )
+                                .child(div().h(px(1.)).bg(theme.border))
                                 .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(tr(
-                                            "Un solo encode hardware alimenta todos los destinos RTMP y la grabación MP4 a la vez. Si un destino no admite HEVC, RTMP usa H.264 automáticamente.",
-                                            "A single hardware encode feeds all RTMP destinations and MP4 recording at once. If a destination lacks HEVC support, RTMP switches to H.264 automatically.",
-                                        )),
+                                    v_flex()
+                                        .gap_1p5()
+                                        .child(
+                                            h_flex()
+                                                .justify_between()
+                                                .items_center()
+                                                .gap_3()
+                                                .child(
+                                                    h_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .gap_2()
+                                                        .items_center()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_semibold()
+                                                                .text_color(theme.foreground)
+                                                                .child(tr(
+                                                                    "Encoder separado al grabar + streamear",
+                                                                    "Separate encoder when recording + streaming",
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .px_1p5()
+                                                                .py(px(1.))
+                                                                .rounded(px(4.))
+                                                                .bg(if separate_enc {
+                                                                    palette::warn().opacity(0.16)
+                                                                } else {
+                                                                    palette::ok().opacity(0.16)
+                                                                })
+                                                                .text_color(if separate_enc {
+                                                                    palette::warn()
+                                                                } else {
+                                                                    palette::ok()
+                                                                })
+                                                                .text_size(px(10.5))
+                                                                .font_semibold()
+                                                                .child(if separate_enc {
+                                                                    tr("2 encoders · ~1–3% GPU", "2 encoders · ~1–3% GPU")
+                                                                } else {
+                                                                    tr("1 encoder · 0% FPS", "1 encoder · 0% FPS")
+                                                                }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    Switch::new("stream-separate-encoder")
+                                                        .small()
+                                                        .checked(separate_enc)
+                                                        .disabled(!can_change_enc)
+                                                        .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                                            this.set_separate_stream_encoder(*on, cx);
+                                                        })),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(theme.muted_foreground)
+                                                .child(if separate_enc {
+                                                    tr(
+                                                        "Activo: al grabar y streamear a la vez, tu MP4 se guarda con tu calidad/códec de Grabación (ej. HEVC) mientras el directo sale aparte en H.264 al bitrate de Stream.",
+                                                        "Enabled: when recording and streaming together, your MP4 uses your Recording quality/codec (e.g. HEVC) while the live stream runs separately in H.264 at Stream bitrate.",
+                                                    )
+                                                } else {
+                                                    tr(
+                                                        "Recomendado: un solo encode en tu GPU alimenta YouTube, Twitch y el MP4 a la vez (~0% pérdida de FPS). Si solo grabas usa Grabación; si solo streameas usa Stream; si haces ambos comparten 1 encoder.",
+                                                        "Recommended: one GPU encode feeds YouTube, Twitch, and MP4 at once (~0% FPS loss). Recording alone uses Recording settings; streaming alone uses Stream settings; both together share 1 encoder.",
+                                                    )
+                                                }),
+                                        ),
                                 ),
                         )
                 }

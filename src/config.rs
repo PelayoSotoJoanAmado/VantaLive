@@ -515,6 +515,12 @@ pub struct OutputSettings {
     pub record_codec: RecordCodec,
     /// Grabar pistas de audio separadas en el MP4 (Mezcla + Juego + Micrófono).
     pub multitrack_audio: bool,
+    /// Bitrate de vídeo independiente para streaming (kbps). `None` = automático
+    /// (usa el de grabación limitado al techo seguro de los destinos activos).
+    pub stream_bitrate_kbps: Option<u32>,
+    /// Usar un segundo encoder hardware independiente al grabar y streamear a la vez.
+    /// `false` (por defecto) comparte 1 solo encoder (~0% pérdida de FPS).
+    pub separate_stream_encoder: bool,
     /// Reintentar la conexión automáticamente si un destino se cae.
     pub auto_reconnect: bool,
     /// Reintentos de la conexión de Twitch Enhanced antes de pedir a Twitch
@@ -543,6 +549,8 @@ impl Default for OutputSettings {
             record_quality: RecordQuality::High,
             record_codec: RecordCodec::Hevc,
             multitrack_audio: false,
+            stream_bitrate_kbps: None,
+            separate_stream_encoder: false,
             auto_reconnect: true,
             // ≈10 minutos de reintentos (ver `output::retry_delay`).
             max_reconnect_attempts: 60,
