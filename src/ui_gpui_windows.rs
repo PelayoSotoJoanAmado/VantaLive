@@ -68,7 +68,7 @@ const VERTICAL_PREVIEW_WIDTH: u32 = 1080;
 const VERTICAL_PREVIEW_HEIGHT: u32 = 1920;
 const PREVIEW_POLL_INTERVAL: Duration = Duration::from_millis(16);
 const UI_POLL_INTERVAL: Duration = Duration::from_millis(8);
-const IDLE_CAPTURE_PERIOD: Duration = Duration::from_millis(16);
+const IDLE_CAPTURE_PERIOD: Duration = Duration::from_millis(33);
 const DEFAULT_AUDIO_KBPS: u32 = 160;
 const VIDEO_BITRATE_MIN_KBPS: u32 = 2_000;
 const VIDEO_BITRATE_MAX_KBPS: u32 = 50_000;
@@ -2351,7 +2351,11 @@ fn gpui_engine_loop(
         }
 
         let mut capture_lost = false;
-        if let Some(cap) = desktop.as_mut() {
+        let skip_idle_capture =
+            active.is_none() && preview_paused.load(Ordering::Acquire);
+        if !skip_idle_capture
+            && let Some(cap) = desktop.as_mut()
+        {
             let timeout_ms = if active.is_some() {
                 4
             } else if woke_from_cmd {

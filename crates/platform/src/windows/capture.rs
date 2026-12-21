@@ -1153,26 +1153,33 @@ impl DesktopCapture {
 
         match acquire_res {
             Ok(()) => {
-                let convert_res = (|| -> Result<(), String> {
+                // Copiamos la superficie del escritorio a nuestra textura privada y soltamos
+                // `ReleaseFrame()` + `Flush()` ANTES de componer/convertir NV12 para no retener
+                // el swapchain del DWM/MPO (evita bucles de 3-4 frames en vídeo de Chrome/AMD).
+                let clean_res = (|| -> Result<ID3D11Texture2D, String> {
                     let res = resource
                         .ok_or_else(|| "AcquireNextFrame succeeded with null resource".to_string())?;
                     let desktop_tex: ID3D11Texture2D = res
                         .cast()
                         .map_err(|e| format!("IDXGIResource -> ID3D11Texture2D failed: {e}"))?;
-
                     let clean_tex = self.prepare_clean_input_texture(&desktop_tex)?;
-                    self.composite_all(Some(&clean_tex))?;
-                    self.has_frame = true;
-                    self.transform_dirty = false;
-                    self.layers_dirty = false;
-                    Ok(())
+                    // SAFETY: Enviar `CopyResource` a la cola GPU antes de liberar el frame DXGI.
+                    unsafe {
+                        self.context.Flush();
+                    }
+                    Ok(clean_tex)
                 })();
 
                 // SAFETY: Toda llamada exitosa a `AcquireNextFrame` debe emparejarse con `ReleaseFrame`.
                 unsafe {
                     let _ = self.duplication.ReleaseFrame();
                 }
-                convert_res?;
+
+                let clean_tex = clean_res?;
+                self.composite_all(Some(&clean_tex))?;
+                self.has_frame = true;
+                self.transform_dirty = false;
+                self.layers_dirty = false;
                 Ok(&self.nv12_output)
             }
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
