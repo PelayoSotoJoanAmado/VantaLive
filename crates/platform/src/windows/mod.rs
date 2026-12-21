@@ -17,6 +17,7 @@ pub mod hotkeys;
 pub mod mf;
 pub mod mixer;
 pub mod preview;
+pub mod tray;
 pub mod webview;
 pub mod window;
 pub mod window_capture;

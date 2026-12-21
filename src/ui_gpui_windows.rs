@@ -23,7 +23,7 @@ use crate::engine::voice::{
 use crate::i18n::{self, Language, tr};
 use crate::overlay_raster::{
     BACKGROUND_PRESETS, CanvasId, ChatMessage, ChecklistItem, LayerLayout, PersistedWindowsScenes,
-    Scene, SceneManager, SourceItem, SourceKind, SourcePreset,
+    Scene, SceneManager, SourceItem, SourceKind, SourcePreset, rasterize_val_live_icon_rgba,
 };
 use crate::ui_windows::MIN_START_FREE_BYTES;
 use arrayvec::ArrayVec;
@@ -46,7 +46,7 @@ use ::platform::windows::capture::{
 #[cfg(test)]
 use ::platform::windows::capture::compute_dst_rect;
 use ::platform::windows::compositor::{
-    ImageLayerData, LayerKind, LayerSpec, compute_layer_rect,
+    ImageLayerData, LayerKind, LayerSpec, apply_crop_to_rect, compute_layer_rect,
 };
 use ::platform::windows::webview::{
     is_webview2_available, normalize_web_url, sanitize_web_dimensions,
@@ -63,6 +63,7 @@ use ::platform::windows::hotkeys::{
     format_keystroke_combo, play_feedback_tone,
 };
 use ::platform::windows::mixer::{self, MixerConfig, MixerPeaks, WindowsAudioMixer};
+use ::platform::windows::tray::{SystemTrayManager, TrayAction, TrayLabels};
 use ::platform::windows::preview::PreviewFrameSlot;
 use smallvec::smallvec;
 use std::borrow::Cow;
@@ -842,6 +843,7 @@ pub struct GpuiRecorderState {
     pub live_source_sizes: HashMap<u64, (u32, u32)>,
     pub capture_transform: CaptureTransform,
     pub phase: RecordingPhase,
+    pub recording_paused: bool,
     pub stream_phase: StreamPhase,
     pub system_audio_enabled: bool,
     pub mic_enabled: bool,
@@ -916,6 +918,7 @@ impl GpuiRecorderState {
             live_source_sizes: HashMap::new(),
             capture_transform: CaptureTransform::default(),
             phase: RecordingPhase::Idle,
+            recording_paused: false,
             stream_phase: StreamPhase::Idle,
             system_audio_enabled,
             mic_enabled,
@@ -1340,6 +1343,7 @@ enum EngineCommand {
     SetReplayBuffer { enabled: bool, secs: u32 },
     SaveReplayClip,
     StartRecording,
+    SetRecordingPaused(bool),
     StopRecording,
     StartStreaming(Vec<Destination>),
     StopStreaming,
@@ -1509,6 +1513,106 @@ struct ActiveRecorder {
     recorder_error: Arc<parking_lot::Mutex<Option<String>>>,
     recorder_bytes: Arc<AtomicU64>,
     started: Instant,
+    paused: bool,
+    paused_since: Option<Instant>,
+    paused_total: Duration,
+    paused_offset_ms: u32,
+    paused_start_pts_ms: Option<u32>,
+    awaiting_resume_keyframe: bool,
+}
+
+impl ActiveRecorder {
+    fn new(
+        recorder: Recorder,
+        workers: OutputWorkers,
+        mp4_path: PathBuf,
+        recorder_error: Arc<parking_lot::Mutex<Option<String>>>,
+        recorder_bytes: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            recorder,
+            workers,
+            mp4_path,
+            recorder_error,
+            recorder_bytes,
+            started: Instant::now(),
+            paused: false,
+            paused_since: None,
+            paused_total: Duration::ZERO,
+            paused_offset_ms: 0,
+            paused_start_pts_ms: None,
+            awaiting_resume_keyframe: false,
+        }
+    }
+
+    fn set_paused(&mut self, pause: bool) {
+        if pause && !self.paused {
+            self.paused = true;
+            self.paused_since = Some(Instant::now());
+            self.paused_start_pts_ms = None;
+            self.awaiting_resume_keyframe = false;
+        } else if !pause && self.paused {
+            self.paused = false;
+            if let Some(since) = self.paused_since.take() {
+                self.paused_total += since.elapsed();
+            }
+            self.awaiting_resume_keyframe = true;
+        }
+    }
+
+    fn push_video(&mut self, pkt: &flv::MediaPacket) {
+        if pkt.header {
+            self.recorder.push(pkt);
+            return;
+        }
+        if self.paused {
+            self.paused_start_pts_ms.get_or_insert(pkt.ts_ms);
+            return;
+        }
+        if self.awaiting_resume_keyframe {
+            if !pkt.keyframe {
+                self.paused_start_pts_ms.get_or_insert(pkt.ts_ms);
+                return;
+            }
+            if let Some(pause_pts) = self.paused_start_pts_ms.take() {
+                self.paused_offset_ms = self
+                    .paused_offset_ms
+                    .saturating_add(pkt.ts_ms.saturating_sub(pause_pts));
+            }
+            self.awaiting_resume_keyframe = false;
+        }
+        if self.paused_offset_ms == 0 {
+            self.recorder.push(pkt);
+        } else {
+            let mut rebased = pkt.clone();
+            rebased.ts_ms = pkt.ts_ms.saturating_sub(self.paused_offset_ms);
+            self.recorder.push(&rebased);
+        }
+    }
+
+    fn push_audio(&mut self, pkt: &flv::MediaPacket) {
+        if self.paused || self.awaiting_resume_keyframe {
+            return;
+        }
+        if self.paused_offset_ms == 0 {
+            self.recorder.push(pkt);
+        } else {
+            let mut rebased = pkt.clone();
+            rebased.ts_ms = pkt.ts_ms.saturating_sub(self.paused_offset_ms);
+            self.recorder.push(&rebased);
+        }
+    }
+
+    fn active_elapsed_secs(&self) -> u64 {
+        let cur_pause = self
+            .paused_since
+            .map(|t| t.elapsed())
+            .unwrap_or(Duration::ZERO);
+        self.started
+            .elapsed()
+            .saturating_sub(self.paused_total + cur_pause)
+            .as_secs()
+    }
 }
 
 struct ActiveBroadcaster {
@@ -2468,7 +2572,22 @@ fn gpui_engine_loop(
                         cmd_dirty = true;
                     }
                 }
+                EngineCommand::SetRecordingPaused(paused) => {
+                    if let Some(pipeline) = active.as_mut()
+                        && let Some(rec) = pipeline.recorder.as_mut()
+                    {
+                        rec.set_paused(paused);
+                        if let Some(vert) = pipeline.vertical.as_mut()
+                            && let Some(vrec) = vert.recorder.as_mut()
+                        {
+                            vrec.set_paused(paused);
+                        }
+                        state.recording_paused = rec.paused;
+                        cmd_dirty = true;
+                    }
+                }
                 EngineCommand::StopRecording => {
+                    state.recording_paused = false;
                     if let Some(pipeline) = active.as_mut()
                         && pipeline.recorder.is_some()
                     {
@@ -3206,14 +3325,14 @@ fn attach_recorder(
     let recorder_error = Arc::clone(&recorder.error);
     let recorder_bytes = Arc::clone(&recorder.bytes);
 
-    pipeline.recorder = Some(ActiveRecorder {
+    pipeline.recorder = Some(ActiveRecorder::new(
         recorder,
         workers,
         mp4_path,
         recorder_error,
         recorder_bytes,
-        started: Instant::now(),
-    });
+    ));
+    state.recording_paused = false;
 
     // Grabación paralela MP4 Vertical (1080×1920) en subcarpeta `vertical/` si está habilitada.
     if state.record_vertical && vertical_ready {
@@ -3248,14 +3367,13 @@ fn attach_recorder(
         let v_mp4_path = v_rec.path.clone();
         let v_rec_err = Arc::clone(&v_rec.error);
         let v_rec_bytes = Arc::clone(&v_rec.bytes);
-        vert.recorder = Some(ActiveRecorder {
-            recorder: v_rec,
-            workers: v_workers,
-            mp4_path: v_mp4_path,
-            recorder_error: v_rec_err,
-            recorder_bytes: v_rec_bytes,
-            started: Instant::now(),
-        });
+        vert.recorder = Some(ActiveRecorder::new(
+            v_rec,
+            v_workers,
+            v_mp4_path,
+            v_rec_err,
+            v_rec_bytes,
+        ));
     }
     Ok(())
 }
@@ -3416,7 +3534,7 @@ fn refresh_pipeline_stream_telemetry(pipeline: &ActivePipeline, state: &mut Gpui
 
 fn push_encoded_frames(
     headers: &mut Headers,
-    recorder: Option<&Recorder>,
+    mut recorder: Option<&mut ActiveRecorder>,
     broadcaster: Option<&Broadcaster>,
     mut replay_buffer: Option<&mut ReplayBuffer>,
     frames: Vec<EncodedFrame>,
@@ -3426,8 +3544,8 @@ fn push_encoded_frames(
         if let Some(avcc) = f.avcc_header {
             let hdr = flv::video_sequence_header_track(&avcc, f.hevc, 0);
             headers.update(&hdr);
-            if let Some(rec) = recorder {
-                rec.push(&hdr);
+            if let Some(rec) = recorder.as_deref_mut() {
+                rec.push_video(&hdr);
             }
             if let Some(bc) = broadcaster {
                 bc.push(&hdr);
@@ -3448,8 +3566,8 @@ fn push_encoded_frames(
                 true
             },
         ) {
-            if let Some(rec) = recorder {
-                rec.push(&pkt);
+            if let Some(rec) = recorder.as_deref_mut() {
+                rec.push_video(&pkt);
             }
             if let Some(bc) = broadcaster {
                 bc.push(&pkt);
@@ -3472,19 +3590,14 @@ fn step_pipeline_frame(
     let pts_ms = (u64::from(pipeline.frame_idx) * 1000 / fps) as u32;
     // Encode 100% zero-copy en GPU directamente desde la textura NV12 en VRAM.
     let frames = pipeline.encoder.encode_texture(cap.nv12_texture(), pts_ms)?;
-    let (primary_rec, primary_bc) = match pipeline.secondary.as_ref().map(|s| s.target) {
-        None => (
-            pipeline.recorder.as_ref().map(|r| &r.recorder),
-            pipeline.broadcaster.as_ref().map(|b| &b.broadcaster),
-        ),
-        Some(SecondaryTarget::Broadcaster) => (
-            pipeline.recorder.as_ref().map(|r| &r.recorder),
-            None,
-        ),
-        Some(SecondaryTarget::Recorder) => (
-            None,
-            pipeline.broadcaster.as_ref().map(|b| &b.broadcaster),
-        ),
+    let sec_target = pipeline.secondary.as_ref().map(|s| s.target);
+    let primary_rec = match sec_target {
+        None | Some(SecondaryTarget::Broadcaster) => pipeline.recorder.as_mut(),
+        Some(SecondaryTarget::Recorder) => None,
+    };
+    let primary_bc = match sec_target {
+        None | Some(SecondaryTarget::Recorder) => pipeline.broadcaster.as_ref().map(|b| &b.broadcaster),
+        Some(SecondaryTarget::Broadcaster) => None,
     };
     push_encoded_frames(
         &mut pipeline.headers,
@@ -3511,7 +3624,7 @@ fn step_pipeline_frame(
             SecondaryTarget::Recorder => {
                 push_encoded_frames(
                     &mut sec.headers,
-                    pipeline.recorder.as_ref().map(|r| &r.recorder),
+                    pipeline.recorder.as_mut(),
                     None,
                     None,
                     sec_frames,
@@ -3527,7 +3640,7 @@ fn step_pipeline_frame(
         let v_frames = vert.encoder.encode_texture(v_nv12, pts_ms)?;
         push_encoded_frames(
             &mut vert.headers,
-            vert.recorder.as_ref().map(|r| &r.recorder),
+            vert.recorder.as_mut(),
             vert.broadcaster.as_ref().map(|b| &b.broadcaster),
             None,
             v_frames,
@@ -3572,8 +3685,8 @@ fn step_pipeline_frame(
 
         for pkt in aac.encode_pcm_i16(&pipeline.pcm_buf)? {
             let media_pkt = flv::audio_frame_track(&pkt.data, pkt.pts_ms, 0);
-            if let Some(rec) = pipeline.recorder.as_ref() {
-                rec.recorder.push(&media_pkt);
+            if let Some(rec) = pipeline.recorder.as_mut() {
+                rec.push_audio(&media_pkt);
             }
             if let Some(bc) = pipeline.broadcaster.as_ref() {
                 bc.broadcaster.push(&media_pkt);
@@ -3581,9 +3694,9 @@ fn step_pipeline_frame(
             if let Some(rb) = pipeline.replay_buffer.as_mut() {
                 rb.push(&media_pkt);
             }
-            if let Some(vert) = pipeline.vertical.as_ref() {
-                if let Some(vrec) = vert.recorder.as_ref() {
-                    vrec.recorder.push(&media_pkt);
+            if let Some(vert) = pipeline.vertical.as_mut() {
+                if let Some(vrec) = vert.recorder.as_mut() {
+                    vrec.push_audio(&media_pkt);
                 }
                 if let Some(vbc) = vert.broadcaster.as_ref() {
                     vbc.broadcaster.push(&media_pkt);
@@ -3598,8 +3711,8 @@ fn step_pipeline_frame(
                 pipeline.pcm_buf.clear();
                 mixer::f32_stereo_to_i16(sys_slice, &mut pipeline.pcm_buf);
                 for pkt in aac_sys.encode_pcm_i16(&pipeline.pcm_buf)? {
-                    if let Some(rec) = pipeline.recorder.as_ref() {
-                        rec.recorder.push(&flv::audio_frame_track(&pkt.data, pkt.pts_ms, 1));
+                    if let Some(rec) = pipeline.recorder.as_mut() {
+                        rec.push_audio(&flv::audio_frame_track(&pkt.data, pkt.pts_ms, 1));
                         pipeline.encoded_audio_packets += 1;
                     }
                 }
@@ -3609,8 +3722,8 @@ fn step_pipeline_frame(
                 pipeline.pcm_buf.clear();
                 mixer::f32_stereo_to_i16(mic_slice, &mut pipeline.pcm_buf);
                 for pkt in aac_mic.encode_pcm_i16(&pipeline.pcm_buf)? {
-                    if let Some(rec) = pipeline.recorder.as_ref() {
-                        rec.recorder.push(&flv::audio_frame_track(&pkt.data, pkt.pts_ms, 2));
+                    if let Some(rec) = pipeline.recorder.as_mut() {
+                        rec.push_audio(&flv::audio_frame_track(&pkt.data, pkt.pts_ms, 2));
                         pipeline.encoded_audio_packets += 1;
                     }
                 }
@@ -3627,8 +3740,11 @@ fn step_pipeline_frame(
         pipeline.video.fps as f32
     };
     if let Some(rec) = pipeline.recorder.as_ref() {
-        state.elapsed_secs = rec.started.elapsed().as_secs();
+        state.elapsed_secs = rec.active_elapsed_secs();
         state.bytes_written = rec.recorder_bytes.load(Ordering::Relaxed);
+        state.recording_paused = rec.paused;
+    } else {
+        state.recording_paused = false;
     }
     if let Some(rb) = pipeline.replay_buffer.as_ref() {
         state.replay_active = true;
@@ -3654,9 +3770,10 @@ fn detach_recorder_only(
     state: &mut GpuiRecorderState,
     snapshot: &Arc<Mutex<EngineSnapshot>>,
 ) {
-    let Some(rec) = pipeline.recorder.take() else {
+    let Some(mut rec) = pipeline.recorder.take() else {
         return;
     };
+    state.recording_paused = false;
     if state.begin_stopping().is_ok() {
         publish_snapshot(snapshot, state);
     }
@@ -3668,17 +3785,17 @@ fn detach_recorder_only(
         && let Ok(tail) = sec.encoder.finish()
     {
         let mut c = 0u32;
-        push_encoded_frames(&mut sec.headers, Some(&rec.recorder), None, None, tail, &mut c);
+        push_encoded_frames(&mut sec.headers, Some(&mut rec), None, None, tail, &mut c);
     }
     if let Some(vert) = pipeline.vertical.as_mut()
-        && let Some(vrec) = vert.recorder.take()
+        && let Some(mut vrec) = vert.recorder.take()
     {
         if vert.broadcaster.is_none()
             && let Ok(tail) = vert.encoder.finish()
         {
             push_encoded_frames(
                 &mut vert.headers,
-                Some(&vrec.recorder),
+                Some(&mut vrec),
                 None,
                 None,
                 tail,
@@ -3765,19 +3882,14 @@ fn detach_broadcaster_only(
 fn finalize_pipeline(mut pipeline: ActivePipeline) -> (Option<Result<PathBuf, String>>, bool) {
     let mut first_err: Option<String> = None;
 
-    let (primary_rec, primary_bc) = match pipeline.secondary.as_ref().map(|s| s.target) {
-        None => (
-            pipeline.recorder.as_ref().map(|r| &r.recorder),
-            pipeline.broadcaster.as_ref().map(|b| &b.broadcaster),
-        ),
-        Some(SecondaryTarget::Broadcaster) => (
-            pipeline.recorder.as_ref().map(|r| &r.recorder),
-            None,
-        ),
-        Some(SecondaryTarget::Recorder) => (
-            None,
-            pipeline.broadcaster.as_ref().map(|b| &b.broadcaster),
-        ),
+    let sec_target = pipeline.secondary.as_ref().map(|s| s.target);
+    let primary_rec = match sec_target {
+        None | Some(SecondaryTarget::Broadcaster) => pipeline.recorder.as_mut(),
+        Some(SecondaryTarget::Recorder) => None,
+    };
+    let primary_bc = match sec_target {
+        None | Some(SecondaryTarget::Recorder) => pipeline.broadcaster.as_ref().map(|b| &b.broadcaster),
+        Some(SecondaryTarget::Broadcaster) => None,
     };
     match pipeline.encoder.finish() {
         Ok(tail) => {
@@ -3809,7 +3921,7 @@ fn finalize_pipeline(mut pipeline: ActivePipeline) -> (Option<Result<PathBuf, St
                     ),
                     SecondaryTarget::Recorder => push_encoded_frames(
                         &mut sec.headers,
-                        pipeline.recorder.as_ref().map(|r| &r.recorder),
+                        pipeline.recorder.as_mut(),
                         None,
                         None,
                         tail,
@@ -3922,7 +4034,7 @@ fn finalize_pipeline(mut pipeline: ActivePipeline) -> (Option<Result<PathBuf, St
         if let Ok(tail) = vert.encoder.finish() {
             push_encoded_frames(
                 &mut vert.headers,
-                vert.recorder.as_ref().map(|r| &r.recorder),
+                vert.recorder.as_mut(),
                 vert.broadcaster.as_ref().map(|b| &b.broadcaster),
                 None,
                 tail,
@@ -4100,6 +4212,76 @@ fn open_folder_in_explorer(path: &str) {
     }
 }
 
+/// Genera un archivo `.ico` válido (PNG-in-ICO 256×256) desde el SVG embebido de Val-Live
+/// y crea un acceso directo limpio `Val-Live.lnk` en el Escritorio de Windows.
+fn create_val_live_desktop_shortcut() -> Result<PathBuf, String> {
+    let exe_path = std::env::current_exe()
+        .map_err(|e| format!("Could not resolve current executable path: {e}"))?;
+    let work_dir = exe_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    // Guardar `val-live.ico` junto a `config.json` para que el acceso directo tenga nuestro ícono.
+    let ico_path = Config::path().with_file_name("val-live.ico");
+    if let Some((rgba, w, h)) = rasterize_val_live_icon_rgba(256)
+        && let Some(img) = image::RgbaImage::from_raw(w, h, rgba)
+    {
+        let mut png_bytes = Vec::new();
+        let mut cursor = std::io::Cursor::new(&mut png_bytes);
+        if img.write_to(&mut cursor, image::ImageFormat::Png).is_ok() {
+            // Cabecera estándar ICONDIR (6 bytes) + ICONDIRENTRY (16 bytes) + payload PNG.
+            let mut ico = Vec::with_capacity(22 + png_bytes.len());
+            ico.extend_from_slice(&[0, 0, 1, 0, 1, 0]); // reserved=0, type=1 (ICO), count=1
+            ico.push(if w >= 256 { 0 } else { w as u8 });
+            ico.push(if h >= 256 { 0 } else { h as u8 });
+            ico.push(0); // color count
+            ico.push(0); // reserved
+            ico.extend_from_slice(&1u16.to_le_bytes()); // planes
+            ico.extend_from_slice(&32u16.to_le_bytes()); // bpp
+            ico.extend_from_slice(&(png_bytes.len() as u32).to_le_bytes());
+            ico.extend_from_slice(&22u32.to_le_bytes()); // offset
+            ico.extend_from_slice(&png_bytes);
+            if let Some(parent) = ico_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&ico_path, ico);
+        }
+    }
+
+    let desktop = dirs::desktop_dir()
+        .ok_or_else(|| "Could not locate Windows Desktop directory".to_string())?;
+    let lnk_path = desktop.join("Val-Live.lnk");
+
+    let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
+    let icon_line = if ico_path.exists() {
+        format!("$s.IconLocation = '{},0';", esc(&ico_path))
+    } else {
+        String::new()
+    };
+    let ps_script = format!(
+        "$ws = New-Object -ComObject WScript.Shell; \
+         $s = $ws.CreateShortcut('{}'); \
+         $s.TargetPath = '{}'; \
+         $s.WorkingDirectory = '{}'; \
+         $s.Description = 'Val-Live — Native GPU Recorder & Multistreamer'; \
+         {} $s.Save();",
+        esc(&lnk_path),
+        esc(&exe_path),
+        esc(&work_dir),
+        icon_line,
+    );
+    let output = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_script])
+        .output()
+        .map_err(|e| format!("Failed to invoke PowerShell for shortcut: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("Shortcut creation failed: {}", stderr.trim()));
+    }
+    Ok(lnk_path)
+}
+
 const HANDLE_SIZE: f32 = 10.;
 const HANDLE_HIT_RADIUS: f32 = 14.;
 const CENTER_SNAP_PX: f32 = 14.;
@@ -4196,7 +4378,7 @@ fn source_rect_on_canvas(
 ) -> CaptureRect {
     let layout = src.layout(canvas).sanitized();
     let (nat_w, nat_h) = source_natural_size(src, desktop_size, canvas_size, live_sizes);
-    compute_layer_rect(
+    let uncropped = compute_layer_rect(
         nat_w,
         nat_h,
         canvas_size.0,
@@ -4207,7 +4389,8 @@ fn source_rect_on_canvas(
         layout.scale_y,
         layout.offset_x,
         layout.offset_y,
-    )
+    );
+    apply_crop_to_rect(uncropped, layout.crop)
 }
 
 /// Hit-test de fuentes visibles de frente hacia atrás (`scene.sources` orden UI).
@@ -4313,6 +4496,7 @@ fn build_layer_specs(
             rotation: layout.rotation,
             corner_radius: layout.corner_radius,
             opacity: layout.opacity,
+            crop: layout.crop,
         });
     }
     out
@@ -4338,6 +4522,50 @@ fn compute_layout_drag_move(
     LayerLayout {
         offset_x: ox,
         offset_y: oy,
+        ..start
+    }
+    .sanitized()
+}
+
+/// Recorta una fuente al estilo OBS (`Alt + arrastrar` cualquier borde o esquina)
+/// manteniendo fijos los bordes opuestos y sin deformar la escala de la imagen.
+fn compute_layout_drag_crop(
+    handle: ResizeHandle,
+    mouse_pos: (f32, f32),
+    start: LayerLayout,
+    uncropped_rect: CaptureRect,
+) -> LayerLayout {
+    let w = uncropped_rect.width().max(1) as f32;
+    let h = uncropped_rect.height().max(1) as f32;
+    let [mut cl, mut ct, mut cr, mut cb] = start.crop;
+
+    if matches!(
+        handle,
+        ResizeHandle::Left | ResizeHandle::TopLeft | ResizeHandle::BottomLeft
+    ) {
+        cl = ((mouse_pos.0 - uncropped_rect.left as f32) / w).clamp(0.0, (0.90 - cr).min(0.49));
+    }
+    if matches!(
+        handle,
+        ResizeHandle::Right | ResizeHandle::TopRight | ResizeHandle::BottomRight
+    ) {
+        cr = ((uncropped_rect.right as f32 - mouse_pos.0) / w).clamp(0.0, (0.90 - cl).min(0.49));
+    }
+    if matches!(
+        handle,
+        ResizeHandle::Top | ResizeHandle::TopLeft | ResizeHandle::TopRight
+    ) {
+        ct = ((mouse_pos.1 - uncropped_rect.top as f32) / h).clamp(0.0, (0.90 - cb).min(0.49));
+    }
+    if matches!(
+        handle,
+        ResizeHandle::Bottom | ResizeHandle::BottomLeft | ResizeHandle::BottomRight
+    ) {
+        cb = ((uncropped_rect.bottom as f32 - mouse_pos.1) / h).clamp(0.0, (0.90 - ct).min(0.49));
+    }
+
+    LayerLayout {
+        crop: [cl, ct, cr, cb],
         ..start
     }
     .sanitized()
@@ -4958,6 +5186,9 @@ struct MiduliveWindowsShell {
     settings_mode: SettingsMode,
     selected_stream_dest: usize,
     hotkey_manager: Option<GlobalHotkeyManager>,
+    tray_manager: Option<SystemTrayManager>,
+    tray_rx: Option<Receiver<TrayAction>>,
+    shortcut_status: Option<String>,
     hotkey_status: HotkeyRegistrationStatus,
     capturing_hotkey: Option<HotkeyAction>,
     hotkey_capture_error: Option<String>,
@@ -5211,6 +5442,21 @@ impl MiduliveWindowsShell {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
+        let tray_labels = TrayLabels {
+            toggle_visible: tr("Mostrar / Ocultar Val-Live", "Show / Hide Val-Live").to_string(),
+            toggle_recording: tr("Iniciar / Detener grabación", "Start / Stop recording").to_string(),
+            save_replay: tr("Guardar clip (Replay)", "Save clip (Replay)").to_string(),
+            quit: tr("Salir de Val-Live", "Quit Val-Live").to_string(),
+        };
+        let tray_icon = rasterize_val_live_icon_rgba(32);
+        let (tray_manager, tray_rx) = match SystemTrayManager::start("Val-Live", tray_icon, tray_labels) {
+            Ok((mgr, rx)) => (Some(mgr), Some(rx)),
+            Err(err) => {
+                log::warn!("System tray unavailable: {err}");
+                (None, None)
+            }
+        };
+
         let mut shell = Self {
             state,
             engine,
@@ -5260,6 +5506,9 @@ impl MiduliveWindowsShell {
             settings_mode: SettingsMode::Simple,
             selected_stream_dest: 0,
             hotkey_manager: Some(hotkey_mgr),
+            tray_manager,
+            tray_rx,
+            shortcut_status: None,
             hotkey_status,
             capturing_hotkey: None,
             hotkey_capture_error: None,
@@ -5303,6 +5552,8 @@ impl MiduliveWindowsShell {
         }
         drop(self.poll_task.take());
         drop(self.hotkey_manager.take());
+        drop(self.tray_rx.take());
+        drop(self.tray_manager.take());
         drop(self.engine.take());
     }
 
@@ -5322,6 +5573,34 @@ impl MiduliveWindowsShell {
         if !triggered_actions.is_empty() && self.capturing_hotkey.is_none() {
             for act in triggered_actions {
                 self.handle_global_hotkey(act, cx);
+            }
+            changed = true;
+        }
+
+        let mut tray_actions = Vec::new();
+        if let Some(rx) = self.tray_rx.as_ref() {
+            while let Ok(act) = rx.try_recv() {
+                tray_actions.push(act);
+            }
+        }
+        for act in tray_actions {
+            match act {
+                TrayAction::ToggleVisible => {
+                    if let Some(tray) = self.tray_manager.as_ref() {
+                        tray.toggle_main_window();
+                    }
+                }
+                TrayAction::ToggleRecording => {
+                    self.toggle_recording(cx);
+                }
+                TrayAction::SaveReplay => {
+                    self.save_replay_clip(cx);
+                }
+                TrayAction::Quit => {
+                    self.begin_shutdown();
+                    cx.quit();
+                    return false;
+                }
             }
             changed = true;
         }
@@ -6051,6 +6330,7 @@ impl MiduliveWindowsShell {
         };
         let canvas_f32 = self.canvas_size_f32(canvas);
         let free_aspect = ev.modifiers.shift;
+        let alt_crop = ev.modifiers.alt;
         let next = match drag.kind {
             SourceDragKind::Move => compute_layout_drag_move(
                 drag.start_layout,
@@ -6058,6 +6338,33 @@ impl MiduliveWindowsShell {
                 canvas_f32,
                 CENTER_SNAP_PX * scale,
             ),
+            SourceDragKind::Resize(handle) if alt_crop => {
+                let canvas_u32 = self.canvas_size_u32(canvas);
+                let desktop_size = self.state.active_desktop_size;
+                if let Some(src) = self.scenes.active_scene().source(drag.source_id) {
+                    let (nat_w, nat_h) = source_natural_size(
+                        src,
+                        desktop_size,
+                        canvas_u32,
+                        Some(&self.state.live_source_sizes),
+                    );
+                    let uncropped = compute_layer_rect(
+                        nat_w,
+                        nat_h,
+                        canvas_u32.0,
+                        canvas_u32.1,
+                        drag.start_layout.mode,
+                        false,
+                        drag.start_layout.scale_x,
+                        drag.start_layout.scale_y,
+                        drag.start_layout.offset_x,
+                        drag.start_layout.offset_y,
+                    );
+                    compute_layout_drag_crop(handle, pos, drag.start_layout, uncropped)
+                } else {
+                    drag.start_layout
+                }
+            }
             SourceDragKind::Resize(handle) => compute_layout_drag_resize(
                 handle,
                 pos,
@@ -6560,6 +6867,21 @@ impl MiduliveWindowsShell {
             }
             RecordingPhase::Stopping => {}
         }
+    }
+
+    fn toggle_recording_pause(&mut self, cx: &mut Context<Self>) {
+        if self.state.phase != RecordingPhase::Recording {
+            return;
+        }
+        let next = !self.state.recording_paused;
+        self.state.recording_paused = next;
+        self.send_cmd(EngineCommand::SetRecordingPaused(next));
+        self.play_tone(if next {
+            FeedbackTone::RecordingStopped
+        } else {
+            FeedbackTone::RecordingStarted
+        });
+        cx.notify();
     }
 
     fn toggle_streaming(&mut self, cx: &mut Context<Self>) {
@@ -9762,8 +10084,8 @@ impl Render for MiduliveWindowsShell {
                                         .text_size(px(13.))
                                         .text_color(theme.muted_foreground)
                                         .child(tr(
-                                            "Devuelve la posición y escala de las fuentes desbloqueadas a su encuadre centrado original.",
-                                            "Resets position and scale of unlocked sources back to their centered default framing.",
+                                            "Devuelve la posición, escala y recorte de las fuentes desbloqueadas a su encuadre original. Tip: mantén Alt y arrastra cualquier borde o esquina para recortar una fuente.",
+                                            "Resets position, scale, and crop of unlocked sources back to their default framing. Tip: hold Alt while dragging any edge or corner to crop a source.",
                                         )),
                                 )
                                 .child(
@@ -9791,6 +10113,66 @@ impl Render for MiduliveWindowsShell {
                                                 })),
                                         ),
                                 ),
+                        ))
+                        .child(settings_group(
+                            tr("Bandeja del sistema y acceso directo", "System Tray & Desktop Shortcut"),
+                            v_flex()
+                                .gap_2p5()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_size(px(13.))
+                                        .text_color(theme.muted_foreground)
+                                        .child(tr(
+                                            "Val-Live incluye un icono permanente junto al reloj de Windows para grabar, guardar clips o mostrar/ocultar la ventana sin ocupar la barra de tareas.",
+                                            "Val-Live runs a Windows system tray icon near the clock to record, save clips, or show/hide the window without cluttering the taskbar.",
+                                        )),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .flex_wrap()
+                                        .child(
+                                            Button::new("settings-hide-to-tray")
+                                                .outline()
+                                                .small()
+                                                .disabled(self.tray_manager.is_none())
+                                                .label(tr("Ocultar a la bandeja", "Hide to system tray"))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(tray) = this.tray_manager.as_ref() {
+                                                        this.show_settings = false;
+                                                        tray.set_main_window_visible(false);
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("settings-create-shortcut")
+                                                .outline()
+                                                .small()
+                                                .label(tr("Crear acceso directo en el Escritorio", "Create Desktop shortcut"))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.shortcut_status = Some(match create_val_live_desktop_shortcut() {
+                                                        Ok(path) => format!(
+                                                            "{}: {}",
+                                                            tr("Acceso directo creado en", "Shortcut created at"),
+                                                            path.display()
+                                                        ),
+                                                        Err(err) => err,
+                                                    });
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .when_some(self.shortcut_status.clone(), |el, msg| {
+                                    el.child(
+                                        div()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(palette::ok())
+                                            .child(msg),
+                                    )
+                                }),
                         ))
                 }
                 SettingsTab::About => {
@@ -10863,12 +11245,30 @@ impl Render for MiduliveWindowsShell {
         }
         .on_click(cx.listener(|this, _, _, cx| this.toggle_streaming(cx)));
 
+        let is_rec_paused = self.state.recording_paused;
         let record_btn = if is_recording {
-            Button::new("toggle-record")
+            h_flex()
                 .w_full()
-                .danger()
-                .icon(Icon::new(IconName::Square))
-                .label(tr("Detener grabación", "Stop recording"))
+                .gap_1p5()
+                .child(
+                    Button::new("toggle-record")
+                        .flex_1()
+                        .danger()
+                        .icon(Icon::new(IconName::Square))
+                        .label(tr("Detener", "Stop"))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_recording(cx))),
+                )
+                .child(
+                    Button::new("toggle-record-pause")
+                        .outline()
+                        .label(if is_rec_paused {
+                            tr("Reanudar", "Resume")
+                        } else {
+                            tr("Pausar", "Pause")
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_recording_pause(cx))),
+                )
+                .into_any_element()
         } else if is_stopping {
             Button::new("toggle-record")
                 .w_full()
@@ -10876,14 +11276,16 @@ impl Render for MiduliveWindowsShell {
                 .disabled(true)
                 .icon(AppIcon::Record.icon())
                 .label(tr("Deteniendo...", "Stopping..."))
+                .into_any_element()
         } else {
             Button::new("toggle-record")
                 .w_full()
                 .outline()
                 .icon(AppIcon::Record.icon())
                 .label(tr("Iniciar grabación", "Start recording"))
-        }
-        .on_click(cx.listener(|this, _, _, cx| this.toggle_recording(cx)));
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_recording(cx)))
+                .into_any_element()
+        };
 
         let replay_enabled = self.state.replay_buffer_enabled || self.state.replay_active;
         let replay_save_hotkey = self.state.hotkeys.save_replay.trim();

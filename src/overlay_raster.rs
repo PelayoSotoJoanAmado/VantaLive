@@ -87,6 +87,9 @@ pub struct LayerLayout {
     pub opacity: f32,
     #[serde(with = "scale_mode_serde")]
     pub mode: CaptureScaleMode,
+    /// Recorte normalizado `[left, top, right, bottom]` en `0.0..=0.49` (Alt + arrastrar borde).
+    #[serde(default)]
+    pub crop: [f32; 4],
 }
 
 impl LayerLayout {
@@ -112,6 +115,7 @@ impl LayerLayout {
             corner_radius,
             opacity: 1.0,
             mode,
+            crop: [0.0; 4],
         }
     }
 
@@ -152,6 +156,7 @@ impl LayerLayout {
                 1.0
             },
             mode: self.mode,
+            crop: ::platform::windows::compositor::sanitize_crop(self.crop),
         }
     }
 
@@ -172,6 +177,7 @@ impl Default for LayerLayout {
             corner_radius: 0.0,
             opacity: 1.0,
             mode: CaptureScaleMode::Fit,
+            crop: [0.0; 4],
         }
     }
 }
@@ -1119,6 +1125,23 @@ const MAX_LOGO_DIM: u32 = 512;
 
 /// SVG embebido por defecto de Val-Live (`resources/icons/val-live.svg`).
 const DEFAULT_LOGO_SVG: &str = include_str!("../resources/icons/val-live.svg");
+
+/// Rasteriza el ícono propio de Val-Live (`resources/icons/val-live.svg`) a RGBA8
+/// recto (sin premultiplicar) de `size × size` para la bandeja del sistema y `.ico`.
+pub fn rasterize_val_live_icon_rgba(size: u32) -> Option<(Vec<u8>, u32, u32)> {
+    let dim = size.clamp(16, 256);
+    let mut buf = rasterize_svg_bytes(DEFAULT_LOGO_SVG.as_bytes(), dim)?;
+    // `tiny-skia` entrega RGBA premultiplicado; convertimos a RGBA straight para Win32/PNG.
+    for px in buf.pixels.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a > 0 && a < 255 {
+            px[0] = ((px[0] as u32 * 255 + a / 2) / a).min(255) as u8;
+            px[1] = ((px[1] as u32 * 255 + a / 2) / a).min(255) as u8;
+            px[2] = ((px[2] as u32 * 255 + a / 2) / a).min(255) as u8;
+        }
+    }
+    Some((buf.pixels, buf.width, buf.height))
+}
 
 /// Rasteriza un logotipo desde SVG/PNG/JPEG o el ícono propio embebido de Val-Live.
 pub fn rasterize_logo(cfg: &LogoConfig) -> RasterBuffer {

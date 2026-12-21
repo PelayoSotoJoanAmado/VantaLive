@@ -82,6 +82,7 @@ cbuffer LayerParams : register(b0) {
     float4 color_a;          // top_left RGBA
     float4 color_b;          // bottom_right RGBA
     float4 style;            // (corner_radius, opacity, grad_dir_x, grad_dir_y)
+    float4 crop_uv;          // (crop_left, crop_top, crop_right, crop_bottom) in [0..0.49]
     uint4  flags;            // x=kind (0:Desktop,1:Gradient,2:Image), y=disp_rot(0..3), z=exact_1to1, w=premultiplied
 };
 
@@ -172,7 +173,7 @@ float4 ps_main(VsOut i) : SV_Target {
     }
 
     if (flags.x == 0u) {
-        float2 u = i.uv;
+        float2 u = lerp(crop_uv.xy, 1.0 - crop_uv.zw, i.uv);
         float2 raw_uv;
         if (flags.y == 1u) {
             raw_uv = float2(u.y, 1.0 - u.x);
@@ -197,7 +198,8 @@ float4 ps_main(VsOut i) : SV_Target {
         return float4(saturate(g.rgb), saturate(g.a) * factor);
     }
 
-    float4 img = src_tex.SampleLevel(lin_sampler, i.uv, 0);
+    float2 img_uv = lerp(crop_uv.xy, 1.0 - crop_uv.zw, i.uv);
+    float4 img = src_tex.SampleLevel(lin_sampler, img_uv, 0);
     if (flags.w != 0u) {
         return float4(saturate(img.rgb * factor), saturate(img.a * factor));
     }
@@ -214,6 +216,7 @@ struct LayerCbData {
     color_a: [f32; 4],
     color_b: [f32; 4],
     style: [f32; 4],
+    crop_uv: [f32; 4],
     flags: [u32; 4],
 }
 
@@ -276,6 +279,8 @@ pub struct LayerSpec {
     pub rotation: f32,
     pub corner_radius: f32,
     pub opacity: f32,
+    /// Recorte normalizado `[left, top, right, bottom]` en `0.0..=0.49` (0 % coste GPU extra).
+    pub crop: [f32; 4],
 }
 
 impl LayerSpec {
@@ -295,7 +300,48 @@ impl LayerSpec {
             rotation: 0.0,
             corner_radius: 0.0,
             opacity: 1.0,
+            crop: [0.0; 4],
         }
+    }
+}
+
+/// Sanitiza un recorte `[left, top, right, bottom]` garantizando al menos 10 % visible por eje.
+pub fn sanitize_crop(crop: [f32; 4]) -> [f32; 4] {
+    let clamp = |v: f32| if v.is_finite() { v.clamp(0.0, 0.49) } else { 0.0 };
+    let mut l = clamp(crop[0]);
+    let mut t = clamp(crop[1]);
+    let mut r = clamp(crop[2]);
+    let mut b = clamp(crop[3]);
+    if l + r > 0.90 {
+        let scale = 0.90 / (l + r);
+        l *= scale;
+        r *= scale;
+    }
+    if t + b > 0.90 {
+        let scale = 0.90 / (t + b);
+        t *= scale;
+        b *= scale;
+    }
+    [l, t, r, b]
+}
+
+/// Aplica un recorte normalizado `[left, top, right, bottom]` sobre un rectángulo sin deformar escala.
+pub fn apply_crop_to_rect(rect: CaptureRect, crop: [f32; 4]) -> CaptureRect {
+    let [cl, ct, cr, cb] = sanitize_crop(crop);
+    if cl == 0.0 && ct == 0.0 && cr == 0.0 && cb == 0.0 {
+        return rect;
+    }
+    let w = rect.width().max(1) as f32;
+    let h = rect.height().max(1) as f32;
+    let left = rect.left + (w * cl).round() as i32;
+    let top = rect.top + (h * ct).round() as i32;
+    let right = (rect.left + (w * (1.0 - cr)).round() as i32).max(left + 1);
+    let bottom = (rect.top + (h * (1.0 - cb)).round() as i32).max(top + 1);
+    CaptureRect {
+        left,
+        top,
+        right,
+        bottom,
     }
 }
 
@@ -552,6 +598,7 @@ impl CanvasCompositor {
             color_a: [0.0; 4],
             color_b: [0.0; 4],
             style: [0.0, 1.0, 1.0, 0.0],
+            crop_uv: [0.0; 4],
             flags: [0; 4],
         };
         let cb_desc = D3D11_BUFFER_DESC {
@@ -846,17 +893,22 @@ impl CanvasCompositor {
                         }
                     };
                     let (upright_w, upright_h) = rotation.upright_size(raw_w, raw_h);
-                    let rect = compute_layer_rect(
-                        upright_w,
-                        upright_h,
-                        out_width,
-                        out_height,
-                        layer.mode,
-                        layer.use_native_size,
-                        layer.scale_x,
-                        layer.scale_y,
-                        layer.offset_x,
-                        layer.offset_y,
+                    let crop = sanitize_crop(layer.crop);
+                    let has_crop = crop != [0.0; 4];
+                    let rect = apply_crop_to_rect(
+                        compute_layer_rect(
+                            upright_w,
+                            upright_h,
+                            out_width,
+                            out_height,
+                            layer.mode,
+                            layer.use_native_size,
+                            layer.scale_x,
+                            layer.scale_y,
+                            layer.offset_x,
+                            layer.offset_y,
+                        ),
+                        crop,
                     );
                     let dst_w = rect.width() as f32;
                     let dst_h = rect.height() as f32;
@@ -864,7 +916,8 @@ impl CanvasCompositor {
                         continue;
                     }
                     let exact_1to1 = u32::from(
-                        rot.abs() < 1e-5
+                        !has_crop
+                            && rot.abs() < 1e-5
                             && rect.width() as u32 == upright_w
                             && rect.height() as u32 == upright_h,
                     );
@@ -891,6 +944,7 @@ impl CanvasCompositor {
                         color_a: [0.0; 4],
                         color_b: [0.0; 4],
                         style: [corner_radius, opacity, 1.0, 0.0],
+                        crop_uv: crop,
                         flags: [LAYER_KIND_DESKTOP, rot_code, exact_1to1, 0],
                     };
                     self.draw_quad(context, &cb_data, Some(&srv), false);
@@ -934,6 +988,7 @@ impl CanvasCompositor {
                         color_a: *top_left,
                         color_b: *bottom_right,
                         style: [corner_radius, opacity, ang.cos(), ang.sin()],
+                        crop_uv: [0.0; 4],
                         flags: [LAYER_KIND_GRADIENT, 0, 0, 0],
                     };
                     self.draw_quad(context, &cb_data, None, false);
@@ -952,17 +1007,21 @@ impl CanvasCompositor {
                             break;
                         }
                     };
-                    let rect = compute_layer_rect(
-                        img.width,
-                        img.height,
-                        out_width,
-                        out_height,
-                        layer.mode,
-                        layer.use_native_size,
-                        layer.scale_x,
-                        layer.scale_y,
-                        layer.offset_x,
-                        layer.offset_y,
+                    let crop = sanitize_crop(layer.crop);
+                    let rect = apply_crop_to_rect(
+                        compute_layer_rect(
+                            img.width,
+                            img.height,
+                            out_width,
+                            out_height,
+                            layer.mode,
+                            layer.use_native_size,
+                            layer.scale_x,
+                            layer.scale_y,
+                            layer.offset_x,
+                            layer.offset_y,
+                        ),
+                        crop,
                     );
                     let dst_w = rect.width() as f32;
                     let dst_h = rect.height() as f32;
@@ -986,6 +1045,7 @@ impl CanvasCompositor {
                         color_a: [0.0; 4],
                         color_b: [0.0; 4],
                         style: [corner_radius, opacity, 1.0, 0.0],
+                        crop_uv: crop,
                         flags: [LAYER_KIND_IMAGE, 0, 0, u32::from(img.premultiplied)],
                     };
                     self.draw_quad(context, &cb_data, Some(&srv), img.premultiplied);
@@ -1008,17 +1068,22 @@ impl CanvasCompositor {
                             break;
                         }
                     };
-                    let rect = compute_layer_rect(
-                        raw_w,
-                        raw_h,
-                        out_width,
-                        out_height,
-                        layer.mode,
-                        layer.use_native_size,
-                        layer.scale_x,
-                        layer.scale_y,
-                        layer.offset_x,
-                        layer.offset_y,
+                    let crop = sanitize_crop(layer.crop);
+                    let has_crop = crop != [0.0; 4];
+                    let rect = apply_crop_to_rect(
+                        compute_layer_rect(
+                            raw_w,
+                            raw_h,
+                            out_width,
+                            out_height,
+                            layer.mode,
+                            layer.use_native_size,
+                            layer.scale_x,
+                            layer.scale_y,
+                            layer.offset_x,
+                            layer.offset_y,
+                        ),
+                        crop,
                     );
                     let dst_w = rect.width() as f32;
                     let dst_h = rect.height() as f32;
@@ -1026,7 +1091,8 @@ impl CanvasCompositor {
                         continue;
                     }
                     let exact_1to1 = u32::from(
-                        rot.abs() < 1e-5
+                        !has_crop
+                            && rot.abs() < 1e-5
                             && rect.width() as u32 == raw_w
                             && rect.height() as u32 == raw_h,
                     );
@@ -1047,6 +1113,7 @@ impl CanvasCompositor {
                         color_a: [0.0; 4],
                         color_b: [0.0; 4],
                         style: [corner_radius, opacity, 1.0, 0.0],
+                        crop_uv: crop,
                         flags: [LAYER_KIND_DESKTOP, 0, exact_1to1, 0],
                     };
                     self.draw_quad(context, &cb_data, Some(&srv), false);
@@ -1069,17 +1136,21 @@ impl CanvasCompositor {
                             break;
                         }
                     };
-                    let rect = compute_layer_rect(
-                        raw_w,
-                        raw_h,
-                        out_width,
-                        out_height,
-                        layer.mode,
-                        layer.use_native_size,
-                        layer.scale_x,
-                        layer.scale_y,
-                        layer.offset_x,
-                        layer.offset_y,
+                    let crop = sanitize_crop(layer.crop);
+                    let rect = apply_crop_to_rect(
+                        compute_layer_rect(
+                            raw_w,
+                            raw_h,
+                            out_width,
+                            out_height,
+                            layer.mode,
+                            layer.use_native_size,
+                            layer.scale_x,
+                            layer.scale_y,
+                            layer.offset_x,
+                            layer.offset_y,
+                        ),
+                        crop,
                     );
                     let dst_w = rect.width() as f32;
                     let dst_h = rect.height() as f32;
@@ -1105,6 +1176,7 @@ impl CanvasCompositor {
                         color_a: [0.0; 4],
                         color_b: [0.0; 4],
                         style: [corner_radius, opacity, 1.0, 0.0],
+                        crop_uv: crop,
                         flags: [LAYER_KIND_IMAGE, 0, 0, 0],
                     };
                     self.draw_quad(context, &cb_data, Some(&srv), false);
@@ -1427,6 +1499,7 @@ mod tests {
                 rotation: 0.0,
                 corner_radius: 0.0,
                 opacity: 1.0,
+                crop: [0.0; 4],
             },
             // Capa 1: Desktop verde al 50% centrado (160x90 en x=80..240, y=45..135).
             LayerSpec::desktop(
@@ -1448,6 +1521,7 @@ mod tests {
                 rotation: 0.0,
                 corner_radius: 24.0,
                 opacity: 1.0,
+                crop: [0.0; 4],
             },
         ];
 
@@ -1519,6 +1593,7 @@ mod tests {
                 rotation: 0.0,
                 corner_radius: 0.0,
                 opacity: 1.0,
+                crop: [0.0; 4],
             },
             // Desktop 16:9 en Fit centrado verticalmente: 180x101 -> y=109..210.
             LayerSpec::desktop(11, DisplayRotation::Identity, CaptureTransform::default()),
@@ -1590,6 +1665,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             opacity: 1.0,
+            crop: [0.0; 4],
         };
 
         // 1) Subir dos imágenes (ID 100 rojo v1, ID 200 azul v1).
