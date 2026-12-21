@@ -2108,6 +2108,7 @@ fn gpui_engine_loop(
                                 desktop.as_mut(),
                                 &mut audio_monitor,
                                 false,
+                                None,
                             ) {
                                 Ok(mut pipeline) => match attach_recorder(&mut pipeline, &mut state) {
                                     Ok(()) => {
@@ -2142,6 +2143,9 @@ fn gpui_engine_loop(
                 EngineCommand::StartStreaming(dests) => {
                     if state.stream_phase == StreamPhase::Idle {
                         let force_h264 = !dests.iter().all(|d| d.platform.supports_hevc());
+                        let requested_kbps = state.video.sanitized().video_bitrate_kbps;
+                        let effective_kbps = effective_stream_bitrate_kbps(requested_kbps, &dests);
+                        let bitrate_override = (effective_kbps < requested_kbps).then_some(effective_kbps);
                         let res = if let Some(pipeline) = active.as_mut() {
                             attach_broadcaster(pipeline, &mut state, &dests)
                         } else {
@@ -2151,6 +2155,7 @@ fn gpui_engine_loop(
                                 desktop.as_mut(),
                                 &mut audio_monitor,
                                 force_h264,
+                                bitrate_override,
                             ) {
                                 Ok(mut pipeline) => {
                                     match attach_broadcaster(&mut pipeline, &mut state, &dests) {
@@ -2509,12 +2514,37 @@ fn open_mic_selected(selected_id: Option<&str>) -> Option<WasapiCapture> {
     }
 }
 
+/// Tope seguro de bitrate de vídeo (kbps) impuesto por los destinos RTMP activos.
+///
+/// Para Twitch se reserva margen para el audio AAC (8,000 kbps de vídeo + 160 kbps audio
+/// queda cómodamente dentro del límite ~8,500 kbps de Twitch ingest para evitar `Unstable`).
+fn stream_bitrate_cap_kbps(dests: &[Destination]) -> Option<u32> {
+    dests
+        .iter()
+        .filter(|d| d.enabled && d.is_configured())
+        .map(|d| match d.platform {
+            Platform::Twitch => 8_000,
+            other => other.max_bitrate_kbps(),
+        })
+        .filter(|&cap| cap < u32::MAX)
+        .min()
+}
+
+fn effective_stream_bitrate_kbps(requested_kbps: u32, dests: &[Destination]) -> u32 {
+    let capped = match stream_bitrate_cap_kbps(dests) {
+        Some(cap) => requested_kbps.min(cap),
+        None => requested_kbps,
+    };
+    capped.clamp(VIDEO_BITRATE_MIN_KBPS, VIDEO_BITRATE_MAX_KBPS)
+}
+
 fn create_pipeline(
     gpu: &GpuDevice,
     state: &GpuiRecorderState,
     desktop: Option<&mut DesktopCapture>,
     audio_monitor: &mut AudioMonitor,
     force_h264: bool,
+    max_video_bitrate_kbps: Option<u32>,
 ) -> Result<ActivePipeline, String> {
     let cap = match desktop {
         Some(c) => c,
@@ -2536,7 +2566,18 @@ fn create_pipeline(
         }
     }
 
-    let video = state.video.sanitized();
+    let mut video = state.video.sanitized();
+    if let Some(cap_kbps) = max_video_bitrate_kbps
+        && video.video_bitrate_kbps > cap_kbps
+    {
+        let clamped = cap_kbps.clamp(VIDEO_BITRATE_MIN_KBPS, VIDEO_BITRATE_MAX_KBPS);
+        log::info!(
+            "Capping stream video bitrate from {} kbps to {} kbps to match active destination limits",
+            video.video_bitrate_kbps,
+            clamped
+        );
+        video.video_bitrate_kbps = clamped;
+    }
     audio_monitor.flush_for_recording(
         &state.system_devices,
         state.selected_system_device_id.as_deref(),
@@ -11008,5 +11049,36 @@ mod tests {
         );
         assert!(super::SettingsTab::ALL.contains(&super::SettingsTab::About));
         assert_eq!(crate::ui_windows::build_window_labels().title, "Val-Live");
+
+        // 5. Automatic platform bitrate cap for live multistreaming (keeps Twitch stable).
+        let mut yt = super::Destination::new(super::Platform::YouTube);
+        yt.enabled = true;
+        yt.key = "yt-key".into();
+        let mut tw = super::Destination::new(super::Platform::Twitch);
+        tw.enabled = true;
+        tw.key = "tw-key".into();
+        let mut tt = super::Destination::new(super::Platform::TikTok);
+        tt.enabled = false;
+        tt.server = "rtmps://push.tiktok.com/live".into();
+        tt.key = "tt-key".into();
+
+        // YouTube solo mantiene 10,000 / 25,000 kbps.
+        assert_eq!(super::effective_stream_bitrate_kbps(10_000, &[yt.clone()]), 10_000);
+        assert_eq!(super::effective_stream_bitrate_kbps(25_000, &[yt.clone()]), 25_000);
+        // YouTube + Twitch limita automáticamente a 8,000 kbps (Twitch ingest estable).
+        assert_eq!(
+            super::effective_stream_bitrate_kbps(10_000, &[yt.clone(), tw.clone(), tt.clone()]),
+            8_000
+        );
+        assert_eq!(
+            super::effective_stream_bitrate_kbps(6_000, &[yt.clone(), tw.clone()]),
+            6_000
+        );
+        // Si TikTok se activa, limita a 6,000 kbps.
+        tt.enabled = true;
+        assert_eq!(
+            super::effective_stream_bitrate_kbps(10_000, &[yt, tw, tt]),
+            6_000
+        );
     }
 }

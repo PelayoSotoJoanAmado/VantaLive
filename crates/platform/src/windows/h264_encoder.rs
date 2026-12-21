@@ -215,6 +215,10 @@ impl WindowsVideoEncoder {
             dxgi_manager = Some(mgr);
         }
 
+        // 0. Configurar control de tasa y GOP vía `ICodecAPI` ANTES de SetOutputType/SetInputType
+        // para que los MFT de hardware (AMD/NVIDIA/Intel) combinen el framerate con el bitrate.
+        configure_codec_api(&mft, cfg);
+
         // 1. Configurar tipo de salida (HEVC Main o H.264 High con fallback a Main).
         if hevc {
             let main_type = build_video_output_type(cfg, MFVideoFormat_HEVC, Some(HEVC_PROFILE_MAIN))?;
@@ -251,9 +255,6 @@ impl WindowsVideoEncoder {
             mft.SetInputType(0, &in_type, 0)
                 .map_err(|e| format!("SetInputType(NV12) failed: {e}"))?;
         }
-
-        // 2b. Configurar control de tasa y GOP vía `ICodecAPI` si el MFT lo soporta.
-        configure_codec_api(&mft, cfg);
 
         // Consultar si el MFT asigna sus propios samples de salida.
         // SAFETY: `GetOutputStreamInfo` devuelve una estructura POD para stream 0.
@@ -1111,6 +1112,60 @@ mod tests {
         );
         assert!(
             total_bytes > 10_000,
+            "encoded stream suspiciously small: {total_bytes} bytes"
+        );
+    }
+
+    #[test]
+    fn bitrate_control_bounds_output_size_at_60fps() {
+        let gpu = GpuDevice::new().expect("GPU D3D11 should initialize");
+        let target_bps = 8_000_000u32;
+        let fps = 60u32;
+        let frame_count = 120u32; // 2.0 s
+        let cfg = VideoEncoderConfig {
+            width: 1920,
+            height: 1080,
+            fps,
+            bitrate_bps: target_bps,
+            hevc: false,
+        };
+        let mut enc = WindowsVideoEncoder::new(&gpu, cfg).expect("encoder should initialize");
+        let mut total_bytes = 0usize;
+        let mut encoded_frames = 0usize;
+
+        for i in 0..frame_count {
+            let tex = WindowsVideoEncoder::make_test_nv12_texture(&gpu, cfg.width, cfg.height, i)
+                .expect("test NV12 texture");
+            for pkt in enc.encode_texture(&tex, i * 1000 / fps).expect("encode_texture") {
+                total_bytes += pkt.avcc_data.len();
+                encoded_frames += 1;
+            }
+        }
+        for pkt in enc.finish().expect("finish") {
+            total_bytes += pkt.avcc_data.len();
+            encoded_frames += 1;
+        }
+
+        assert!(encoded_frames >= 100, "expected ~120 encoded frames, got {encoded_frames}");
+        let duration_s = (encoded_frames as f64) / f64::from(fps);
+        let actual_bps = (total_bytes as f64 * 8.0) / duration_s;
+        let ratio = actual_bps / f64::from(target_bps);
+        println!(
+            "[ENC-CBR-60FPS] target={} kbps actual={:.0} kbps ratio={:.2}x ({} frames, {} bytes)",
+            target_bps / 1000,
+            actual_bps / 1000.0,
+            ratio,
+            encoded_frames,
+            total_bytes
+        );
+        assert!(
+            ratio <= 1.35,
+            "60fps bitrate uncontrolled: actual={:.0} kbps vs target={} kbps (ratio={ratio:.2}x)",
+            actual_bps / 1000.0,
+            target_bps / 1000
+        );
+        assert!(
+            total_bytes > 50_000,
             "encoded stream suspiciously small: {total_bytes} bytes"
         );
     }
