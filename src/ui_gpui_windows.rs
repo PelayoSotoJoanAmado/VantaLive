@@ -7313,9 +7313,10 @@ impl Render for MiduliveWindowsShell {
             // Micrófono
             .child(
                 v_flex()
-                    .gap_1p5()
-                    .px_3()
-                    .py_2()
+                    .gap_1()
+                    .pl_3()
+                    .pr_3()
+                    .py_1p5()
                     .child(
                         h_flex()
                             .justify_between()
@@ -7360,7 +7361,9 @@ impl Render for MiduliveWindowsShell {
                             .cursor_pointer()
                             .hover(|s| s.text_color(theme.foreground))
                             .child(mic_device_name)
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_settings_tab(SettingsTab::Audio, cx);
+                            })),
                     )
                     .child(stereo_vu_meter([self.meter_db[0], self.meter_db[1]], !mic_muted, &theme))
                     .child(
@@ -7391,9 +7394,10 @@ impl Render for MiduliveWindowsShell {
             // Audio del sistema
             .child(
                 v_flex()
-                    .gap_1p5()
-                    .px_3()
-                    .py_2()
+                    .gap_1()
+                    .pl_3()
+                    .pr_3()
+                    .py_1p5()
                     .child(
                         h_flex()
                             .justify_between()
@@ -7435,7 +7439,9 @@ impl Render for MiduliveWindowsShell {
                             .cursor_pointer()
                             .hover(|s| s.text_color(theme.foreground))
                             .child(sys_device_name)
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_settings_tab(SettingsTab::Audio, cx);
+                            })),
                     )
                     .child(stereo_vu_meter([self.meter_db[2], self.meter_db[3]], !sys_muted, &theme))
                     .child(
@@ -7466,9 +7472,10 @@ impl Render for MiduliveWindowsShell {
             // Salida (máster)
             .child(
                 v_flex()
-                    .gap_1p5()
-                    .px_3()
-                    .py_2()
+                    .gap_1()
+                    .pl_3()
+                    .pr_3()
+                    .py_1p5()
                     .child(
                         div()
                             .text_xs()
