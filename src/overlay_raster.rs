@@ -10,6 +10,9 @@
 //! imagen al compositor GPU Direct3D 11.
 
 use ::platform::windows::capture::CaptureScaleMode;
+use ::platform::windows::webview::{
+    DEFAULT_WEB_HEIGHT, DEFAULT_WEB_WIDTH, sanitize_web_dimensions,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -388,6 +391,7 @@ pub enum SourceKind {
     Display { display_index: u32 },
     Window { hwnd_id: u64, title: String },
     Camera { device_id: String, name: String },
+    Web { url: String, width: u32, height: u32 },
     Logo(LogoConfig),
     Title(TitleConfig),
     Checklist(ChecklistConfig),
@@ -419,6 +423,12 @@ impl SourceKind {
             }
             (SourceKind::Camera { .. }, CanvasId::Vertical) => {
                 LayerLayout::uniform(0.36, 0.56, 0.68, 20.0, CaptureScaleMode::Fit)
+            }
+            (SourceKind::Web { .. }, CanvasId::Horizontal) => {
+                LayerLayout::uniform(0.55, 0.0, 0.0, 12.0, CaptureScaleMode::Fit)
+            }
+            (SourceKind::Web { .. }, CanvasId::Vertical) => {
+                LayerLayout::uniform(0.84, 0.0, -0.04, 12.0, CaptureScaleMode::Fit)
             }
             (SourceKind::Logo(_), CanvasId::Horizontal) => {
                 LayerLayout::uniform(0.11, -0.84, -0.80, 16.0, CaptureScaleMode::Fit)
@@ -455,6 +465,7 @@ pub enum SourcePreset {
     Display,
     Window,
     Camera,
+    Web,
     Logo,
     Title,
     Checklist,
@@ -547,7 +558,8 @@ impl SourceItem {
             SourceKind::Background(_)
             | SourceKind::Display { .. }
             | SourceKind::Window { .. }
-            | SourceKind::Camera { .. } => return,
+            | SourceKind::Camera { .. }
+            | SourceKind::Web { .. } => return,
         };
         buf.version = self.content_version;
         self.cached_raster = Some(buf);
@@ -626,6 +638,11 @@ impl SceneManager {
                 max_source_id = max_source_id.max(src.id);
                 src.layout_h = src.layout_h.sanitized();
                 src.layout_v = src.layout_v.sanitized();
+                if let SourceKind::Web { width, height, .. } = &mut src.kind {
+                    let (w, h) = sanitize_web_dimensions(*width, *height);
+                    *width = w;
+                    *height = h;
+                }
                 src.content_version = src.content_version.max(1);
                 src.cached_raster = None;
                 src.ensure_raster_fresh();
@@ -926,6 +943,16 @@ impl SceneManager {
                 let lh = kind.default_layout(CanvasId::Horizontal);
                 let lv = kind.default_layout(CanvasId::Vertical);
                 ("Camera", kind, lh, lv, false)
+            }
+            SourcePreset::Web => {
+                let kind = SourceKind::Web {
+                    url: String::new(),
+                    width: DEFAULT_WEB_WIDTH,
+                    height: DEFAULT_WEB_HEIGHT,
+                };
+                let lh = kind.default_layout(CanvasId::Horizontal);
+                let lv = kind.default_layout(CanvasId::Vertical);
+                ("Web", kind, lh, lv, false)
             }
             SourcePreset::Logo => (
                 "Logo",
@@ -2442,5 +2469,59 @@ mod tests {
         assert!((first.layout_h.offset_x - (-0.25)).abs() < 1e-5);
         assert!((first.layout_v.scale_y - 0.88).abs() < 1e-5);
         assert!(first.locked);
+    }
+
+    #[test]
+    fn web_source_default_layout_and_persistence_round_trip() {
+        let web_kind = SourceKind::Web {
+            url: "https://streamelements.com/overlay/demo/token".to_string(),
+            width: 1280,
+            height: 720,
+        };
+        let lh = web_kind.default_layout(CanvasId::Horizontal);
+        let lv = web_kind.default_layout(CanvasId::Vertical);
+        assert!(lh.scale_x > 0.3 && lh.scale_x < 0.8);
+        assert!(lv.scale_x > 0.6 && lv.scale_x <= 1.0);
+        assert_eq!(lh.mode, CaptureScaleMode::Fit);
+        assert_eq!(lv.mode, CaptureScaleMode::Fit);
+
+        let mut mgr = SceneManager::default_coding(0);
+        let web_id = mgr.add_source(SourcePreset::Web, 0);
+        if let Some(src) = mgr.active_scene_mut().source_mut(web_id) {
+            src.name = "Alerts".to_string();
+            src.kind = SourceKind::Web {
+                url: "https://streamelements.com/overlay/demo/token".to_string(),
+                width: 800,
+                height: 600,
+            };
+        }
+
+        let persisted = PersistedWindowsScenes {
+            show_vertical: false,
+            manager: mgr,
+        };
+        let path = std::env::temp_dir().join(format!(
+            "val-live-web-scene-test-{}.json",
+            std::process::id()
+        ));
+        persisted.save_to_path(&path).expect("save web scene json");
+        let loaded = PersistedWindowsScenes::load_from_path(&path, 0)
+            .expect("load web scene json");
+        let _ = std::fs::remove_file(&path);
+
+        let loaded_web = loaded
+            .manager
+            .active_scene()
+            .source(web_id)
+            .expect("web source should persist");
+        assert_eq!(loaded_web.name, "Alerts");
+        assert_eq!(
+            loaded_web.kind,
+            SourceKind::Web {
+                url: "https://streamelements.com/overlay/demo/token".to_string(),
+                width: 800,
+                height: 600,
+            }
+        );
     }
 }

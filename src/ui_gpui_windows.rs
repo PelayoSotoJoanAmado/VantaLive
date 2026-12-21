@@ -42,6 +42,9 @@ use ::platform::windows::capture::compute_dst_rect;
 use ::platform::windows::compositor::{
     ImageLayerData, LayerKind, LayerSpec, compute_layer_rect,
 };
+use ::platform::windows::webview::{
+    is_webview2_available, normalize_web_url, sanitize_web_dimensions,
+};
 use ::platform::windows::devices::{
     AudioDeviceInfo, AudioFlow, CameraDeviceInfo, DisplayInfo, WindowInfo,
     capture_window_thumbnail, enumerate_audio_devices, enumerate_cameras, enumerate_displays,
@@ -168,6 +171,7 @@ pub enum AppIcon {
     Monitor,
     Window,
     Camera,
+    Globe,
     Image,
     Type,
     Lock,
@@ -207,6 +211,7 @@ impl AppIcon {
             AppIcon::Monitor => "midulive/monitor.svg",
             AppIcon::Window => "midulive/window.svg",
             AppIcon::Camera => "midulive/camera.svg",
+            AppIcon::Globe => "midulive/globe.svg",
             AppIcon::Image => "midulive/image.svg",
             AppIcon::Type => "midulive/type.svg",
             AppIcon::Lock => "midulive/lock.svg",
@@ -254,7 +259,7 @@ macro_rules! embedded_icons {
 }
 
 const ICONS: &[(&str, &[u8])] = embedded_icons![
-    "monitor", "window", "camera", "image", "type", "lock", "unlock", "volume", "volume-off",
+    "monitor", "window", "camera", "globe", "image", "type", "lock", "unlock", "volume", "volume-off",
     "mic-off", "radio", "record", "pencil", "layers", "timer", "play", "pause", "rotate-ccw",
     "film", "message-square", "messages-square", "send", "log-in", "wrench", "badge-check",
     "monitor-up", "blend", "smartphone", "megaphone", "gift", "users", "flame", "sparkles",
@@ -3852,6 +3857,8 @@ struct SourceEditorState {
     source_id: u64,
     input_a: Entity<InputState>,
     input_b: Entity<InputState>,
+    input_c: Entity<InputState>,
+    web_error: Option<String>,
     pending_window: Option<(u64, String)>,
     window_preview_image: Option<Arc<RenderImage>>,
     window_preview_loading: bool,
@@ -3873,6 +3880,10 @@ fn source_natural_size(
             .and_then(|m| m.get(&src.id).copied())
             .filter(|&(w, h)| w > 0 && h > 0)
             .unwrap_or((1280, 720)),
+        SourceKind::Web { width, height, .. } => live_sizes
+            .and_then(|m| m.get(&src.id).copied())
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .unwrap_or_else(|| sanitize_web_dimensions(*width, *height)),
         SourceKind::Logo(_)
         | SourceKind::Title(_)
         | SourceKind::Checklist(_)
@@ -3982,6 +3993,12 @@ fn build_layer_specs(
             SourceKind::Window { hwnd_id, .. } => LayerKind::Window { hwnd_id: *hwnd_id },
             SourceKind::Camera { device_id, .. } => LayerKind::Camera {
                 device_id: device_id.clone(),
+            },
+            SourceKind::Web { url, width, height } => LayerKind::Web {
+                url: url.clone(),
+                width: *width,
+                height: *height,
+                reload_nonce: src.content_version,
             },
             SourceKind::Logo(_)
             | SourceKind::Title(_)
@@ -4116,6 +4133,7 @@ fn source_kind_icon(kind: &SourceKind) -> AppIcon {
         SourceKind::Display { .. } => AppIcon::Monitor,
         SourceKind::Window { .. } => AppIcon::Window,
         SourceKind::Camera { .. } => AppIcon::Camera,
+        SourceKind::Web { .. } => AppIcon::Globe,
         SourceKind::Logo(_) => AppIcon::Image,
         SourceKind::Title(_) => AppIcon::Type,
         SourceKind::Checklist(_) => AppIcon::BadgeCheck,
@@ -4129,6 +4147,7 @@ fn source_preset_label(preset: SourcePreset) -> &'static str {
         SourcePreset::Display => tr("Editor / Pantalla", "Code editor"),
         SourcePreset::Window => tr("Ventana", "Window"),
         SourcePreset::Camera => tr("Cámara", "Camera"),
+        SourcePreset::Web => tr("Navegador / Web", "Web / Browser"),
         SourcePreset::Logo => "Logo",
         SourcePreset::Title => tr("Título", "Title"),
         SourcePreset::Checklist => "Checklist",
@@ -4142,6 +4161,7 @@ fn source_preset_icon(preset: SourcePreset) -> AppIcon {
         SourcePreset::Display => AppIcon::Monitor,
         SourcePreset::Window => AppIcon::Window,
         SourcePreset::Camera => AppIcon::Camera,
+        SourcePreset::Web => AppIcon::Globe,
         SourcePreset::Logo => AppIcon::Image,
         SourcePreset::Title => AppIcon::Type,
         SourcePreset::Checklist => AppIcon::BadgeCheck,
@@ -5605,6 +5625,7 @@ impl MiduliveWindowsShell {
                 }
                 true
             }
+            SourcePreset::Web => true,
             _ => false,
         };
 
@@ -5666,26 +5687,43 @@ impl MiduliveWindowsShell {
             SourceKind::Window { .. } => self.refresh_windows(),
             _ => {}
         }
-        let (val_a, ph_a, val_b, ph_b) = match &src.kind {
+        let (val_a, ph_a, val_b, ph_b, val_c, ph_c) = match &src.kind {
+            SourceKind::Web { url, width, height } => (
+                url.clone(),
+                tr(
+                    "https://streamelements.com/overlay/...",
+                    "https://streamelements.com/overlay/...",
+                ),
+                width.to_string(),
+                "1280",
+                height.to_string(),
+                "720",
+            ),
             SourceKind::Title(cfg) => (
                 cfg.heading.clone(),
                 tr("Título del banner", "Banner heading"),
                 cfg.subtitle.clone(),
                 tr("Subtítulo", "Subtitle"),
+                String::new(),
+                "",
             ),
             SourceKind::Checklist(cfg) => (
                 cfg.heading.clone(),
                 tr("Cabecera (ej. TODAY'S STREAM)", "Header (e.g. TODAY'S STREAM)"),
                 String::new(),
                 tr("Nuevo ítem de checklist...", "New checklist item..."),
+                String::new(),
+                "",
             ),
             SourceKind::Chat(_) => (
                 "midudev".to_string(),
                 tr("Usuario", "Author"),
                 String::new(),
                 tr("Mensaje de chat...", "Chat message..."),
+                String::new(),
+                "",
             ),
-            _ => (String::new(), "", String::new(), ""),
+            _ => (String::new(), "", String::new(), "", String::new(), ""),
         };
         let initial_window_hwnd = match &src.kind {
             SourceKind::Window { hwnd_id, .. } => *hwnd_id,
@@ -5693,6 +5731,7 @@ impl MiduliveWindowsShell {
         };
         let input_a = cx.new(|cx| InputState::new(window, cx).default_value(val_a).placeholder(ph_a));
         let input_b = cx.new(|cx| InputState::new(window, cx).default_value(val_b).placeholder(ph_b));
+        let input_c = cx.new(|cx| InputState::new(window, cx).default_value(val_c).placeholder(ph_c));
         if let Some(prev) = self.editing_source.take()
             && let Some(old_img) = prev.window_preview_image
         {
@@ -5703,6 +5742,8 @@ impl MiduliveWindowsShell {
             source_id: id,
             input_a,
             input_b,
+            input_c,
+            web_error: None,
             pending_window: None,
             window_preview_image: None,
             window_preview_loading: false,
@@ -9085,6 +9126,7 @@ impl Render for MiduliveWindowsShell {
                 SourcePreset::Display,
                 SourcePreset::Window,
                 SourcePreset::Camera,
+                SourcePreset::Web,
             ];
             let overlay_presets = [
                 SourcePreset::Logo,
@@ -9871,6 +9913,8 @@ impl Render for MiduliveWindowsShell {
             let src_id = src.id;
             let input_a = ed.input_a.clone();
             let input_b = ed.input_b.clone();
+            let input_c = ed.input_c.clone();
+            let web_error = ed.web_error.clone();
 
             let body: Div = match &src.kind {
                 SourceKind::Background(bg) => {
@@ -10455,6 +10499,290 @@ impl Render for MiduliveWindowsShell {
                                 }))
                                 .into_any_element()
                         })
+                }
+                SourceKind::Web {
+                    url: active_url,
+                    width: active_w,
+                    height: active_h,
+                } => {
+                    let cur_layout = src.layout(self.active_canvas);
+                    let is_fill = cur_layout.mode == CaptureScaleMode::Fill;
+                    let webview_ok = is_webview2_available();
+                    let ia = input_a.clone();
+                    let ib = input_b.clone();
+                    let ic = input_c.clone();
+                    let cur_w = *active_w;
+                    let cur_h = *active_h;
+                    let has_url = !active_url.trim().is_empty();
+                    let size_presets: [(u32, u32, &str); 4] = [
+                        (1280, 720, "1280×720"),
+                        (800, 600, "800×600"),
+                        (1920, 1080, "1920×1080"),
+                        (400, 600, "400×600"),
+                    ];
+                    v_flex()
+                        .min_w_0()
+                        .gap_2p5()
+                        .when(!webview_ok, |el| {
+                            el.child(
+                                div()
+                                    .min_w_0()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(theme.radius)
+                                    .bg(rgba(0xFBBF2418))
+                                    .border_1()
+                                    .border_color(palette::warn().opacity(0.45))
+                                    .text_xs()
+                                    .text_color(palette::warn())
+                                    .child(tr(
+                                        "WebView2 Runtime no está instalado en este equipo. Instálalo para renderizar fuentes web.",
+                                        "WebView2 Runtime is not installed on this machine. Install it to render browser sources.",
+                                    )),
+                            )
+                        })
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme.muted_foreground)
+                                        .child(tr("NAVEGADOR / WEBVIEW2", "BROWSER / WEBVIEW2")),
+                                )
+                                .child(
+                                    Button::new("ed-web-fit-fill")
+                                        .outline()
+                                        .xsmall()
+                                        .label(if is_fill { "Fill" } else { "Fit" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let canvas = this.active_canvas;
+                                            if let Some(layout) =
+                                                this.scenes.layout_mut(src_id, canvas)
+                                            {
+                                                layout.mode =
+                                                    if layout.mode == CaptureScaleMode::Fill {
+                                                        CaptureScaleMode::Fit
+                                                    } else {
+                                                        CaptureScaleMode::Fill
+                                                    };
+                                                this.sync_layers_to_engine();
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .min_w_0()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_size(px(13.5))
+                                        .font_medium()
+                                        .text_color(theme.muted_foreground)
+                                        .child("URL"),
+                                )
+                                .child(div().min_w_0().child(Input::new(&input_a)))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(tr(
+                                            "Alertas de StreamElements, chat de Twitch o widgets HTML con fondo transparente.",
+                                            "StreamElements alerts, Twitch chat, or HTML widgets with transparent background.",
+                                        )),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .gap_2p5()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(theme.muted_foreground)
+                                                .child(tr("Ancho (px)", "Width (px)")),
+                                        )
+                                        .child(div().min_w_0().child(Input::new(&input_b))),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(theme.muted_foreground)
+                                                .child(tr("Alto (px)", "Height (px)")),
+                                        )
+                                        .child(div().min_w_0().child(Input::new(&input_c))),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .gap_1p5()
+                                .flex_wrap()
+                                .children(size_presets.into_iter().map(|(pw, ph, label)| {
+                                    let active = cur_w == pw && cur_h == ph;
+                                    let ib_p = input_b.clone();
+                                    let ic_p = input_c.clone();
+                                    Button::new(SharedString::from(format!("ed-web-sz-{pw}x{ph}")))
+                                        .xsmall()
+                                        .map(|b| if active { b.primary() } else { b.outline() })
+                                        .label(label)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            ib_p.update(cx, |st, cx| {
+                                                st.set_value(pw.to_string(), window, cx);
+                                            });
+                                            ic_p.update(cx, |st, cx| {
+                                                st.set_value(ph.to_string(), window, cx);
+                                            });
+                                            if let Some(s) =
+                                                this.scenes.active_scene_mut().source_mut(src_id)
+                                                && let SourceKind::Web { width, height, .. } =
+                                                    &mut s.kind
+                                            {
+                                                *width = pw;
+                                                *height = ph;
+                                                this.sync_layers_to_engine();
+                                                cx.notify();
+                                            }
+                                        }))
+                                })),
+                        )
+                        .when_some(web_error, |el, err_msg| {
+                            el.child(
+                                div()
+                                    .min_w_0()
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(theme.radius)
+                                    .bg(rgba(0xFF3B4E18))
+                                    .border_1()
+                                    .border_color(palette::live().opacity(0.45))
+                                    .text_xs()
+                                    .text_color(palette::live())
+                                    .child(err_msg),
+                            )
+                        })
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .pt_1()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    Button::new("ed-web-reload")
+                                        .outline()
+                                        .small()
+                                        .disabled(!has_url)
+                                        .icon(AppIcon::RotateCcw.icon())
+                                        .label(tr("Recargar", "Reload"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(s) =
+                                                this.scenes.active_scene_mut().source_mut(src_id)
+                                            {
+                                                s.mark_dirty();
+                                                this.sync_layers_to_engine();
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    Button::new("ed-web-apply")
+                                        .primary()
+                                        .small()
+                                        .label(tr("Aplicar cambios", "Apply changes"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let raw_url = ia.read(cx).value().to_string();
+                                            let parsed_w = ib
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .parse::<u32>()
+                                                .unwrap_or(cur_w);
+                                            let parsed_h = ic
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .parse::<u32>()
+                                                .unwrap_or(cur_h);
+                                            let (san_w, san_h) =
+                                                sanitize_web_dimensions(parsed_w, parsed_h);
+                                            match normalize_web_url(&raw_url) {
+                                                Ok(clean_url) => {
+                                                    ia.update(cx, |st, cx| {
+                                                        st.set_value(
+                                                            clean_url.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                    ib.update(cx, |st, cx| {
+                                                        st.set_value(
+                                                            san_w.to_string(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                    ic.update(cx, |st, cx| {
+                                                        st.set_value(
+                                                            san_h.to_string(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                    if let Some(ed) = this.editing_source.as_mut() {
+                                                        ed.web_error = None;
+                                                    }
+                                                    if let Some(s) = this
+                                                        .scenes
+                                                        .active_scene_mut()
+                                                        .source_mut(src_id)
+                                                        && let SourceKind::Web {
+                                                            url,
+                                                            width,
+                                                            height,
+                                                        } = &mut s.kind
+                                                    {
+                                                        *url = clean_url;
+                                                        *width = san_w;
+                                                        *height = san_h;
+                                                        s.mark_dirty();
+                                                        this.sync_layers_to_engine();
+                                                        cx.notify();
+                                                    }
+                                                }
+                                                Err(err) => {
+                                                    if let Some(ed) = this.editing_source.as_mut() {
+                                                        ed.web_error = Some(err);
+                                                    }
+                                                    cx.notify();
+                                                }
+                                            }
+                                        })),
+                                ),
+                        )
                 }
                 SourceKind::Logo(cfg) => {
                     let path_label = cfg

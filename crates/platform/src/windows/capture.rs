@@ -5,6 +5,7 @@
 use super::camera::{CameraCapture, CameraGpuTexture};
 use super::compositor::{CanvasCompositor, LayerKind, LayerSpec, LiveTextureMap};
 use super::gpu::GpuDevice;
+use super::webview::{WebViewCapture, WebViewGpuTexture};
 use super::window_capture::WindowCapture;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -45,6 +46,16 @@ struct CameraSlot {
 
 struct WindowSlot {
     capture: Option<WindowCapture>,
+    next_retry: Instant,
+}
+
+struct WebSlot {
+    url: String,
+    width: u32,
+    height: u32,
+    reload_nonce: u64,
+    capture: Option<WebViewCapture>,
+    gpu_tex: Option<WebViewGpuTexture>,
     next_retry: Instant,
 }
 
@@ -357,6 +368,7 @@ pub struct DesktopCapture {
     vertical_vp_out_view: Option<ID3D11VideoProcessorOutputView>,
     camera_slots: HashMap<String, CameraSlot>,
     window_slots: HashMap<u64, WindowSlot>,
+    web_slots: HashMap<u64, WebSlot>,
     live_textures: LiveTextureMap,
     logged_desktop_desc: bool,
     has_frame: bool,
@@ -615,6 +627,7 @@ impl DesktopCapture {
             vertical_vp_out_view: None,
             camera_slots: HashMap::new(),
             window_slots: HashMap::new(),
+            web_slots: HashMap::new(),
             live_textures: HashMap::new(),
             logged_desktop_desc: false,
             has_frame: false,
@@ -678,11 +691,12 @@ impl DesktopCapture {
         self.sync_live_sources();
     }
 
-    /// Sincroniza las sesiones activas de `CameraCapture` y `WindowCapture` con las capas
-    /// actualmente presentes en los lienzos horizontal y vertical.
+    /// Sincroniza las sesiones activas de `CameraCapture`, `WindowCapture` y `WebViewCapture`
+    /// con las capas actualmente presentes en los lienzos horizontal y vertical.
     fn sync_live_sources(&mut self) {
         let mut wanted_cameras: HashSet<String> = HashSet::new();
         let mut wanted_windows: HashSet<u64> = HashSet::new();
+        let mut wanted_webs: HashMap<u64, (String, u32, u32, u64)> = HashMap::new();
 
         let horiz = self.custom_layers.as_deref().unwrap_or(&[]);
         let vert = if self.vertical_enabled {
@@ -702,6 +716,16 @@ impl DesktopCapture {
                 LayerKind::Window { hwnd_id } if *hwnd_id != 0 => {
                     wanted_windows.insert(*hwnd_id);
                 }
+                LayerKind::Web {
+                    url,
+                    width,
+                    height,
+                    reload_nonce,
+                } if !url.trim().is_empty() => {
+                    wanted_webs
+                        .entry(layer.id)
+                        .or_insert_with(|| (url.clone(), *width, *height, *reload_nonce));
+                }
                 _ => {}
             }
         }
@@ -709,6 +733,7 @@ impl DesktopCapture {
         self.camera_slots.retain(|id, _| wanted_cameras.contains(id));
         self.window_slots
             .retain(|hwnd, _| wanted_windows.contains(hwnd));
+        self.web_slots.retain(|id, _| wanted_webs.contains_key(id));
 
         let now = Instant::now();
         for device_id in wanted_cameras {
@@ -728,13 +753,61 @@ impl DesktopCapture {
                     next_retry: now,
                 });
         }
+        for (layer_id, (url, width, height, reload_nonce)) in wanted_webs {
+            if let Some(slot) = self.web_slots.get_mut(&layer_id) {
+                let url_changed = slot.url != url;
+                let size_changed = slot.width != width || slot.height != height;
+                let reload_requested = slot.reload_nonce != reload_nonce;
+                if url_changed {
+                    slot.url = url.clone();
+                    if let Some(cap) = slot.capture.as_ref() {
+                        if let Err(err) = cap.set_url(&url) {
+                            log::warn!("WebView2 set_url failed: {err}");
+                        }
+                    } else {
+                        slot.next_retry = now;
+                    }
+                }
+                if size_changed {
+                    slot.width = width;
+                    slot.height = height;
+                    if let Some(cap) = slot.capture.as_ref() {
+                        cap.resize(width, height);
+                    }
+                }
+                if reload_requested {
+                    slot.reload_nonce = reload_nonce;
+                    if let Some(cap) = slot.capture.as_ref() {
+                        cap.reload();
+                    } else {
+                        slot.next_retry = now;
+                    }
+                }
+            } else {
+                self.web_slots.insert(
+                    layer_id,
+                    WebSlot {
+                        url,
+                        width,
+                        height,
+                        reload_nonce,
+                        capture: None,
+                        gpu_tex: None,
+                        next_retry: now,
+                    },
+                );
+            }
+        }
     }
 
-    /// Sondea todas las cámaras y ventanas activas, sube frames nuevos a GPU y reconstruye
-    /// `self.live_textures` indexado por `LayerSpec::id`. Devuelve `true` si algún origen
-    /// entregó un frame nuevo.
+    /// Sondea todas las cámaras, ventanas y fuentes WebView2 activas, sube frames nuevos a GPU y
+    /// reconstruye `self.live_textures` indexado por `LayerSpec::id`. Devuelve `true` si algún
+    /// origen entregó un frame nuevo.
     fn poll_live_sources(&mut self) -> bool {
-        if self.camera_slots.is_empty() && self.window_slots.is_empty() {
+        if self.camera_slots.is_empty()
+            && self.window_slots.is_empty()
+            && self.web_slots.is_empty()
+        {
             if !self.live_textures.is_empty() {
                 self.live_textures.clear();
             }
@@ -806,6 +879,38 @@ impl DesktopCapture {
             }
         }
 
+        for (&layer_id, slot) in &mut self.web_slots {
+            if let Some(cap) = slot.capture.as_ref()
+                && !cap.is_alive()
+            {
+                if let Some(err) = cap.last_error() {
+                    log::warn!("WebView2(layer={layer_id}) stopped ({err}); will retry");
+                }
+                slot.capture = None;
+                slot.next_retry = now + LIVE_SOURCE_RETRY_INTERVAL;
+            }
+            if slot.capture.is_none() && now >= slot.next_retry {
+                match WebViewCapture::open(&slot.url, slot.width, slot.height) {
+                    Ok(cap) => {
+                        slot.capture = Some(cap);
+                    }
+                    Err(err) => {
+                        log::warn!("WebViewCapture::open({}) deferred: {err}", slot.url);
+                        slot.next_retry = now + LIVE_SOURCE_RETRY_INTERVAL * 3;
+                    }
+                }
+            }
+            if let Some(cap) = slot.capture.as_ref() {
+                match cap.upload_latest_to_gpu(&self.device, &self.context, &mut slot.gpu_tex) {
+                    Ok(true) => any_updated = true,
+                    Ok(false) => {}
+                    Err(err) => {
+                        log::warn!("WebView2 GPU upload failed: {err}");
+                    }
+                }
+            }
+        }
+
         self.live_textures.clear();
         let horiz = self.custom_layers.as_deref().unwrap_or(&[]);
         let vert = if self.vertical_enabled {
@@ -833,6 +938,15 @@ impl DesktopCapture {
                         && let Some((tex, w, h)) = cap.latest_texture()
                     {
                         self.live_textures.insert(layer.id, (tex.clone(), w, h));
+                    }
+                }
+                LayerKind::Web { .. } => {
+                    if let Some(slot) = self.web_slots.get(&layer.id)
+                        && let Some(gpu_tex) = slot.gpu_tex.as_ref()
+                    {
+                        let (w, h) = gpu_tex.size();
+                        self.live_textures
+                            .insert(layer.id, (gpu_tex.texture().clone(), w, h));
                     }
                 }
                 _ => {}

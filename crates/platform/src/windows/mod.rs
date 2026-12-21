@@ -16,6 +16,7 @@ pub mod h264_encoder;
 pub mod mf;
 pub mod mixer;
 pub mod preview;
+pub mod webview;
 pub mod window;
 pub mod window_capture;
 

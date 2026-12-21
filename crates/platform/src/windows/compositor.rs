@@ -249,6 +249,13 @@ pub enum LayerKind {
     Window {
         hwnd_id: u64,
     },
+    /// Página web renderizada offscreen vía WebView2 con soporte de fondo transparente.
+    Web {
+        url: String,
+        width: u32,
+        height: u32,
+        reload_nonce: u64,
+    },
 }
 
 /// Mapa de texturas GPU en vivo (cámara/ventana) indexadas por `LayerSpec::id`.
@@ -730,7 +737,7 @@ impl CanvasCompositor {
                     LayerKind::ImageRgba(img) => {
                         active_img_ids.insert(img.id);
                     }
-                    LayerKind::Camera { .. } | LayerKind::Window { .. } => {
+                    LayerKind::Camera { .. } | LayerKind::Window { .. } | LayerKind::Web { .. } => {
                         active_live_ids.insert(layer.id);
                     }
                     LayerKind::Desktop { .. } | LayerKind::SolidOrGradient { .. } => {}
@@ -1041,6 +1048,64 @@ impl CanvasCompositor {
                         color_b: [0.0; 4],
                         style: [corner_radius, opacity, 1.0, 0.0],
                         flags: [LAYER_KIND_DESKTOP, 0, exact_1to1, 0],
+                    };
+                    self.draw_quad(context, &cb_data, Some(&srv), false);
+                }
+                LayerKind::Web { .. } => {
+                    let Some((src, raw_w, raw_h)) =
+                        live_textures.and_then(|map| map.get(&layer.id))
+                    else {
+                        continue;
+                    };
+                    let raw_w = *raw_w;
+                    let raw_h = *raw_h;
+                    if raw_w == 0 || raw_h == 0 {
+                        continue;
+                    }
+                    let srv = match self.ensure_live_srv(device, layer.id, src) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            draw_err = Some(e);
+                            break;
+                        }
+                    };
+                    let rect = compute_layer_rect(
+                        raw_w,
+                        raw_h,
+                        out_width,
+                        out_height,
+                        layer.mode,
+                        layer.use_native_size,
+                        layer.scale_x,
+                        layer.scale_y,
+                        layer.offset_x,
+                        layer.offset_y,
+                    );
+                    let dst_w = rect.width() as f32;
+                    let dst_h = rect.height() as f32;
+                    if dst_w <= 0.0 || dst_h <= 0.0 {
+                        continue;
+                    }
+                    // Usamos `LAYER_KIND_IMAGE` con alpha straight para preservar la transparencia
+                    // real del fondo WebView2 (`DefaultBackgroundColor = 0`).
+                    let cb_data = LayerCbData {
+                        rect_center_size: [
+                            rect.left as f32 + dst_w * 0.5,
+                            rect.top as f32 + dst_h * 0.5,
+                            dst_w,
+                            dst_h,
+                        ],
+                        out_rot: [out_width as f32, out_height as f32, rot.cos(), rot.sin()],
+                        src_size: [
+                            raw_w as f32,
+                            raw_h as f32,
+                            1.0 / raw_w as f32,
+                            1.0 / raw_h as f32,
+                        ],
+                        color_a: [0.0; 4],
+                        color_b: [0.0; 4],
+                        style: [corner_radius, opacity, 1.0, 0.0],
+                        flags: [LAYER_KIND_IMAGE, 0, 0, 0],
                     };
                     self.draw_quad(context, &cb_data, Some(&srv), false);
                 }
