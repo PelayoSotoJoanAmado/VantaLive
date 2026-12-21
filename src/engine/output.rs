@@ -760,6 +760,179 @@ mod tests {
     use crate::config::Platform;
     use crossbeam_channel::bounded;
 
+    /// Servidor TCP RTMP simulado local (100% portable, funciona en Windows y macOS).
+    fn local_fake_rtmp_server() -> (u16, crossbeam_channel::Receiver<crate::engine::rtmp::Message>) {
+        use crate::engine::flv::{Amf, amf_decode_all};
+        use crate::engine::rtmp::{ChunkReader, write_chunks};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local RTMP test server");
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = unbounded();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            // Handshake RTMP C0+C1 -> S0+S1+S2 -> C2
+            let mut c0c1 = [0u8; 1537];
+            if stream.read_exact(&mut c0c1).is_err() {
+                return;
+            }
+            let mut s0s1s2 = vec![0u8; 1 + 1536 + 1536];
+            s0s1s2[0] = 3;
+            s0s1s2[1537..].copy_from_slice(&c0c1[1..]);
+            if stream.write_all(&s0s1s2).is_err() {
+                return;
+            }
+            let mut c2 = [0u8; 1536];
+            if stream.read_exact(&mut c2).is_err() {
+                return;
+            }
+
+            let mut reader = ChunkReader::default();
+            let mut buf = [0u8; 4096];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let Ok(msgs) = reader.feed(&buf[..n]) else {
+                            break;
+                        };
+                        for msg in msgs {
+                            if msg.type_id == 20 {
+                                let vals = amf_decode_all(&msg.payload);
+                                let cmd = vals.first().and_then(Amf::as_str).unwrap_or("");
+                                let txn = vals.get(1).and_then(Amf::as_f64).unwrap_or(0.0);
+                                let mut resp = Vec::new();
+                                match cmd {
+                                    "connect" => {
+                                        let mut body = Vec::new();
+                                        for v in [
+                                            Amf::str("_result"),
+                                            Amf::Number(txn),
+                                            Amf::Null,
+                                            Amf::Object(vec![(
+                                                "code".into(),
+                                                Amf::str("NetConnection.Connect.Success"),
+                                            )]),
+                                        ] {
+                                            v.encode(&mut body);
+                                        }
+                                        write_chunks(&mut resp, 3, 20, 0, 0, &body, 128);
+                                    }
+                                    "createStream" => {
+                                        let mut body = Vec::new();
+                                        for v in [
+                                            Amf::str("_result"),
+                                            Amf::Number(txn),
+                                            Amf::Null,
+                                            Amf::Number(1.0),
+                                        ] {
+                                            v.encode(&mut body);
+                                        }
+                                        write_chunks(&mut resp, 3, 20, 0, 0, &body, 128);
+                                    }
+                                    "publish" => {
+                                        let mut body = Vec::new();
+                                        for v in [
+                                            Amf::str("onStatus"),
+                                            Amf::Number(0.0),
+                                            Amf::Null,
+                                            Amf::Object(vec![
+                                                ("level".into(), Amf::str("status")),
+                                                ("code".into(), Amf::str("NetStream.Publish.Start")),
+                                            ]),
+                                        ] {
+                                            v.encode(&mut body);
+                                        }
+                                        write_chunks(&mut resp, 3, 20, 1, 0, &body, 128);
+                                    }
+                                    _ => {}
+                                }
+                                if !resp.is_empty() && stream.write_all(&resp).is_err() {
+                                    return;
+                                }
+                            }
+                            let _ = tx.send(msg);
+                        }
+                    }
+                }
+            }
+        });
+        (port, rx)
+    }
+
+    #[test]
+    fn broadcaster_delivers_video_and_audio_packets_to_local_rtmp_server() {
+        let (port, received) = local_fake_rtmp_server();
+        let mut dest = Destination::new(Platform::Custom);
+        dest.enabled = true;
+        dest.server = format!("rtmp://127.0.0.1:{port}/live");
+        dest.key = "val-live-test".into();
+
+        let (live_tx, live_rx) = bounded(1);
+        let mut headers = Headers::default();
+        headers.update(&flv::metadata_packet(&flv::StreamInfo {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            video_kbps: 6000,
+            audio_kbps: 160,
+            hevc: false,
+        }));
+        headers.update(&flv::video_sequence_header_track(&[0x01, 0x64, 0x00, 0x2A], false, 0));
+        headers.update(&flv::audio_sequence_header());
+
+        let workers = OutputWorkers::default();
+        let broadcaster = Broadcaster::start(
+            workers.clone(),
+            &[dest],
+            BroadcastOptions {
+                hevc: false,
+                auto_reconnect: false,
+                max_reconnect_attempts: Some(0),
+                video_tracks: 1,
+            },
+            headers,
+            Arc::new(move |_, _| {
+                let _ = live_tx.try_send(());
+            }),
+        );
+
+        live_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("RTMP destination should reach Live state");
+        let statuses = broadcaster.statuses();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].state(), DestState::Live);
+
+        for i in 0..8u32 {
+            broadcaster.push(&flv::video_frame(&[0, 0, 0, 1, 0x65, i as u8], i == 0, i * 16, 0, false));
+            broadcaster.push(&flv::audio_frame(&[0xDE, 0xAD, i as u8], i * 21));
+        }
+
+        broadcaster.stop();
+        workers.wait();
+
+        let msgs: Vec<_> = received.try_iter().collect();
+        let video_msgs: Vec<_> = msgs.iter().filter(|m| m.type_id == 9).collect();
+        let audio_msgs: Vec<_> = msgs.iter().filter(|m| m.type_id == 8).collect();
+        // 1 video sequence header + 8 video frames
+        assert!(
+            video_msgs.len() >= 9,
+            "expected video header + 8 frames, got {}",
+            video_msgs.len()
+        );
+        // 1 audio sequence header + 8 audio frames
+        assert!(
+            audio_msgs.len() >= 9,
+            "expected audio header + 8 frames, got {}",
+            audio_msgs.len()
+        );
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn stop_drains_accepted_frames_on_a_healthy_destination() {

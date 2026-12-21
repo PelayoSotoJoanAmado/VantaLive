@@ -568,6 +568,8 @@ pub struct AudioSettings {
     pub noise_gate_enabled: bool,
     /// Umbral del Noise Gate en dBFS (−70 a −10 dB).
     pub noise_gate_threshold_db: f32,
+    /// Supresión de ruido de fondo por IA (RNNoise / nnnoiseless, 48 kHz).
+    pub ai_noise_suppression: bool,
     pub system_enabled: bool,
     pub system_volume: f32,
     pub system_muted: bool,
@@ -583,6 +585,7 @@ impl Default for AudioSettings {
             voice_processing: true,
             noise_gate_enabled: false,
             noise_gate_threshold_db: crate::engine::voice::NOISE_GATE_DEFAULT_THRESHOLD_DB,
+            ai_noise_suppression: false,
             // Desactivado de serie: requiere el permiso de grabación de pantalla y
             // es mejor pedirlo cuando el usuario lo activa, no al primer arranque.
             system_enabled: false,

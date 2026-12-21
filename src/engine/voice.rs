@@ -8,9 +8,13 @@
 //!   o de la interfaz no se puede reparar, sólo avisar.
 
 use super::audio::SAMPLE_RATE;
+use nnnoiseless::DenoiseState;
 use std::collections::VecDeque;
 
 const CHANNELS: usize = 2;
+/// Tamaño de bloque nativo de RNNoise a 48 kHz (10 ms).
+pub const RNNOISE_FRAME_SIZE: usize = DenoiseState::FRAME_SIZE;
+const PCM16_SCALE: f32 = 32_768.0;
 
 /// Corte del paso alto: por debajo no hay voz útil, sólo golpes de aire y retumbe.
 const HIGH_PASS_HZ: f64 = 80.0;
@@ -268,10 +272,90 @@ impl NoiseGate {
     }
 }
 
-/// Cadena de la voz: paso alto, noise gate opcional y compresor.
-#[derive(Clone, Copy)]
+/// Supresor de ruido de fondo por IA en tiempo real (RNNoise vía `nnnoiseless`,
+/// 100% Rust seguro, 48 kHz en bloques de 480 muestras / 10 ms).
+/// Elimina ventiladores, estática y teclado incluso mientras el usuario habla.
+pub struct AiDenoiser {
+    enabled: bool,
+    states: Option<[Box<DenoiseState<'static>>; CHANNELS]>,
+    in_buf: [[f32; RNNOISE_FRAME_SIZE]; CHANNELS],
+    out_buf: [[f32; RNNOISE_FRAME_SIZE]; CHANNELS],
+    pos: usize,
+}
+
+impl Default for AiDenoiser {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl AiDenoiser {
+    pub fn new(enabled: bool) -> Self {
+        let states = enabled.then(|| [DenoiseState::new(), DenoiseState::new()]);
+        Self {
+            enabled,
+            states,
+            in_buf: [[0.0; RNNOISE_FRAME_SIZE]; CHANNELS],
+            out_buf: [[0.0; RNNOISE_FRAME_SIZE]; CHANNELS],
+            pos: 0,
+        }
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        if self.enabled != enabled {
+            self.enabled = enabled;
+            if enabled && self.states.is_none() {
+                self.states = Some([DenoiseState::new(), DenoiseState::new()]);
+            }
+            self.pos = 0;
+            self.in_buf = [[0.0; RNNOISE_FRAME_SIZE]; CHANNELS];
+            self.out_buf = [[0.0; RNNOISE_FRAME_SIZE]; CHANNELS];
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn reset(&mut self) {
+        self.pos = 0;
+        self.in_buf = [[0.0; RNNOISE_FRAME_SIZE]; CHANNELS];
+        self.out_buf = [[0.0; RNNOISE_FRAME_SIZE]; CHANNELS];
+        if self.enabled {
+            self.states = Some([DenoiseState::new(), DenoiseState::new()]);
+        }
+    }
+
+    pub fn process(&mut self, frames: &mut [[f32; CHANNELS]]) {
+        if !self.enabled {
+            return;
+        }
+        let states = self
+            .states
+            .get_or_insert_with(|| [DenoiseState::new(), DenoiseState::new()]);
+        for frame in frames {
+            for ch in 0..CHANNELS {
+                let sample = if frame[ch].is_finite() { frame[ch] } else { 0.0 };
+                self.in_buf[ch][self.pos] = (sample * PCM16_SCALE).clamp(-PCM16_SCALE, 32_767.0);
+                let out = self.out_buf[ch][self.pos] / PCM16_SCALE;
+                frame[ch] = if out.is_finite() { out.clamp(-2.0, 2.0) } else { 0.0 };
+            }
+            self.pos += 1;
+            if self.pos == RNNOISE_FRAME_SIZE {
+                for ch in 0..CHANNELS {
+                    states[ch].process_frame(&mut self.out_buf[ch], &self.in_buf[ch]);
+                }
+                self.pos = 0;
+            }
+        }
+    }
+}
+
+/// Cadena de la voz: paso alto, supresión de ruido IA opcional (RNNoise),
+/// noise gate opcional y compresor.
 pub struct VoiceChain {
     high_pass: HighPass,
+    ai_denoiser: AiDenoiser,
     noise_gate: NoiseGate,
     compressor: Compressor,
 }
@@ -280,6 +364,7 @@ impl Default for VoiceChain {
     fn default() -> Self {
         Self {
             high_pass: HighPass::new(HIGH_PASS_HZ),
+            ai_denoiser: AiDenoiser::default(),
             noise_gate: NoiseGate::default(),
             compressor: Compressor::new(),
         }
@@ -289,8 +374,18 @@ impl Default for VoiceChain {
 impl VoiceChain {
     pub fn reset(&mut self) {
         self.high_pass.reset();
+        self.ai_denoiser.reset();
         self.noise_gate.reset();
         self.compressor.reset();
+    }
+
+    pub fn set_ai_noise_suppression(&mut self, enabled: bool) {
+        self.ai_denoiser.set_enabled(enabled);
+    }
+
+    #[allow(dead_code)]
+    pub fn ai_noise_suppression_enabled(&self) -> bool {
+        self.ai_denoiser.enabled()
     }
 
     pub fn set_noise_gate(&mut self, enabled: bool, threshold_db: f32) {
@@ -309,8 +404,11 @@ impl VoiceChain {
     }
 
     pub fn process(&mut self, frames: &mut [[f32; CHANNELS]]) {
-        for frame in frames {
+        for frame in frames.iter_mut() {
             self.high_pass.process(frame);
+        }
+        self.ai_denoiser.process(frames);
+        for frame in frames.iter_mut() {
             self.noise_gate.process_frame(frame);
             self.compressor.process(frame);
         }
@@ -600,5 +698,43 @@ mod tests {
         let mut voice = sine(400.0, db_to_gain(-20.0), SAMPLE_RATE as usize / 2);
         chain.process(&mut voice);
         assert!(rms(&voice[SAMPLE_RATE as usize / 4..]) > db_to_gain(-20.0) * 0.5);
+    }
+
+    #[test]
+    fn ai_denoiser_processes_48khz_blocks_and_attenuates_stationary_noise() {
+        let mut denoiser = AiDenoiser::new(true);
+        // Ruido blanco estacionario pseudoaleatorio (LCG determinista) a −36 dBFS
+        // (suelo típico de ventilador / estática de micrófono).
+        let mut state: u32 = 0x1234_5678;
+        let noise_amp = db_to_gain(-36.0);
+        let original: Vec<[f32; 2]> = (0..SAMPLE_RATE as usize)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let u = ((state >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0;
+                let s = u * noise_amp;
+                [s, s]
+            })
+            .collect();
+        let mut processed = original.clone();
+        // Bloques de tamaño arbitrario (no múltiplos de 480) para verificar buffering.
+        for chunk in processed.chunks_mut(313) {
+            denoiser.process(chunk);
+        }
+        assert!(
+            processed.iter().flatten().all(|x| x.is_finite()),
+            "AI denoiser must never emit NaN/Inf"
+        );
+        // Tras 500 ms de convergencia de RNNoise, el ruido estacionario queda claramente atenuado.
+        let in_rms = rms(&original[SAMPLE_RATE as usize / 2..]);
+        let out_rms = rms(&processed[SAMPLE_RATE as usize / 2..]);
+        assert!(
+            out_rms < in_rms * 0.65,
+            "RNNoise debería atenuar ruido estacionario (in_rms={in_rms:.5}, out_rms={out_rms:.5})"
+        );
+
+        // También sobrevive a NaN/Inf en la entrada sin propagar valores no finitos.
+        let mut bad = vec![[f32::NAN, f32::INFINITY]; RNNOISE_FRAME_SIZE * 2];
+        denoiser.process(&mut bad);
+        assert!(bad.iter().flatten().all(|x| x.is_finite()));
     }
 }

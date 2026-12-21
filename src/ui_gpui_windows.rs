@@ -6,9 +6,9 @@
 //!
 //! 100% Rust seguro (`#![forbid(unsafe_code)]`). Modo por defecto en Windows (`cargo run`).
 
-use crate::config::{Config, RecordCodec};
+use crate::config::{Canvas, Config, Destination, Platform, RecordCodec, next_save_seq};
 use crate::engine::flv::{self, StreamInfo};
-use crate::engine::output::{Headers, OutputWorkers};
+use crate::engine::output::{BroadcastOptions, Broadcaster, DestState, Headers, OutputWorkers};
 use crate::engine::recorder::Recorder;
 use crate::engine::voice::{
     ClipDetector, LIMITER_LOOKAHEAD, Limiter, NOISE_GATE_DEFAULT_THRESHOLD_DB,
@@ -22,7 +22,7 @@ use crate::overlay_raster::{
 use crate::ui_windows::MIN_START_FREE_BYTES;
 use arrayvec::ArrayVec;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
@@ -71,7 +71,7 @@ const UI_POLL_INTERVAL: Duration = Duration::from_millis(8);
 const IDLE_CAPTURE_PERIOD: Duration = Duration::from_millis(16);
 const DEFAULT_AUDIO_KBPS: u32 = 160;
 const VIDEO_BITRATE_MIN_KBPS: u32 = 2_000;
-const VIDEO_BITRATE_MAX_KBPS: u32 = 30_000;
+const VIDEO_BITRATE_MAX_KBPS: u32 = 50_000;
 const VIDEO_BITRATE_STEP_KBPS: u32 = 500;
 /// Ganancia máxima del micrófono: +20 dB (`10.0x`), siempre protegida por `Limiter`.
 const MIC_GAIN_MAX: f32 = 10.0;
@@ -111,12 +111,13 @@ const VIDEO_RESOLUTIONS: [(u32, u32, &str); 4] = [
 ];
 const VIDEO_FPS_OPTIONS: [u32; 4] = [24, 30, 50, 60];
 const AUDIO_BITRATE_OPTIONS: [u32; 3] = [128, 160, 192];
-const BITRATE_PRESETS: [(u32, &str); 5] = [
+const BITRATE_PRESETS: [(u32, &str); 6] = [
     (4_000, "4,000 kbps"),
     (8_000, "8,000 kbps"),
     (14_000, "14,000 kbps"),
-    (20_000, "20,000 kbps"),
-    (30_000, "30,000 kbps"),
+    (25_000, "25,000 kbps"),
+    (40_000, "40,000 kbps"),
+    (50_000, "50,000 kbps"),
 ];
 const TOP_HEIGHT: f32 = 42.;
 const DOCK_HEIGHT: f32 = 276.;
@@ -605,14 +606,18 @@ pub enum SimpleOutputPreset {
     GamingValorant,
     Balanced,
     HighQuality,
+    UltraYouTube,
+    MaxEditing,
     Light,
 }
 
 impl SimpleOutputPreset {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
         Self::GamingValorant,
         Self::Balanced,
         Self::HighQuality,
+        Self::UltraYouTube,
+        Self::MaxEditing,
         Self::Light,
     ];
 
@@ -621,6 +626,8 @@ impl SimpleOutputPreset {
             Self::GamingValorant => "Gaming / Valorant",
             Self::Balanced => tr("Equilibrado", "Balanced"),
             Self::HighQuality => tr("Alta calidad", "High quality"),
+            Self::UltraYouTube => "Ultra / YouTube",
+            Self::MaxEditing => tr("Máxima / Edición", "Maximum / Editing"),
             Self::Light => tr("Ligero", "Light"),
         }
     }
@@ -633,6 +640,14 @@ impl SimpleOutputPreset {
             ),
             Self::Balanced => "1920×1080 · 60 fps · 8,000 kbps · H.264 HW",
             Self::HighQuality => "1920×1080 · 60 fps · 20,000 kbps · H.264 HW",
+            Self::UltraYouTube => tr(
+                "1920×1080 · 60 fps · 25,000 kbps · HEVC (H.265) HW recomendado",
+                "1920×1080 · 60 fps · 25,000 kbps · HEVC (H.265) HW recommended",
+            ),
+            Self::MaxEditing => tr(
+                "2560×1440 (1440p) · 60 fps · 40,000 kbps · HEVC (H.265) HW recomendado",
+                "2560×1440 (1440p) · 60 fps · 40,000 kbps · HEVC (H.265) HW recommended",
+            ),
             Self::Light => "1280×720 · 30 fps · 4,000 kbps · H.264 HW",
         }
     }
@@ -640,6 +655,8 @@ impl SimpleOutputPreset {
     pub fn badge(self) -> Option<&'static str> {
         match self {
             Self::GamingValorant => Some(tr("0% pérdida FPS", "0% FPS loss")),
+            Self::UltraYouTube => Some("HEVC"),
+            Self::MaxEditing => Some("1440p60"),
             _ => None,
         }
     }
@@ -672,6 +689,24 @@ impl SimpleOutputPreset {
                 audio_bitrate_kbps: 192,
                 use_native_resolution: false,
                 hevc: false,
+            },
+            Self::UltraYouTube => VideoOutputConfig {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                video_bitrate_kbps: 25_000,
+                audio_bitrate_kbps: 192,
+                use_native_resolution: false,
+                hevc: true,
+            },
+            Self::MaxEditing => VideoOutputConfig {
+                width: 2560,
+                height: 1440,
+                fps: 60,
+                video_bitrate_kbps: 40_000,
+                audio_bitrate_kbps: 192,
+                use_native_resolution: false,
+                hevc: true,
             },
             Self::Light => VideoOutputConfig {
                 width: 1280,
@@ -715,6 +750,22 @@ pub enum RecordingPhase {
     Stopping,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamPhase {
+    Idle,
+    Live,
+    Stopping,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DestLiveStatus {
+    pub dest_id: u64,
+    pub state: DestState,
+    pub kbps: u32,
+    pub dropped_frames: u64,
+    pub total_frames: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct GpuiRecorderState {
     pub gpu_name: String,
@@ -730,12 +781,14 @@ pub struct GpuiRecorderState {
     pub live_source_sizes: HashMap<u64, (u32, u32)>,
     pub capture_transform: CaptureTransform,
     pub phase: RecordingPhase,
+    pub stream_phase: StreamPhase,
     pub system_audio_enabled: bool,
     pub mic_enabled: bool,
     pub system_gain: f32,
     pub mic_gain: f32,
     pub mic_clipping: bool,
     pub voice_processing: bool,
+    pub ai_noise_suppression: bool,
     pub noise_gate_enabled: bool,
     pub noise_gate_threshold_db: f32,
     pub multitrack_audio: bool,
@@ -745,6 +798,10 @@ pub struct GpuiRecorderState {
     pub peaks: MixerPeaks,
     pub elapsed_secs: u64,
     pub bytes_written: u64,
+    pub stream_elapsed_secs: u64,
+    pub stream_kbps: u32,
+    pub stream_dropped_frames: u64,
+    pub dest_statuses: Vec<DestLiveStatus>,
     pub fps: f32,
     pub last_mp4_path: Option<PathBuf>,
     pub last_error: Option<String>,
@@ -785,12 +842,14 @@ impl GpuiRecorderState {
             live_source_sizes: HashMap::new(),
             capture_transform: CaptureTransform::default(),
             phase: RecordingPhase::Idle,
+            stream_phase: StreamPhase::Idle,
             system_audio_enabled,
             mic_enabled,
             system_gain: 1.0,
             mic_gain: 1.0,
             mic_clipping: false,
             voice_processing: true,
+            ai_noise_suppression: false,
             noise_gate_enabled: false,
             noise_gate_threshold_db: NOISE_GATE_DEFAULT_THRESHOLD_DB,
             multitrack_audio: false,
@@ -800,6 +859,10 @@ impl GpuiRecorderState {
             peaks: MixerPeaks::default(),
             elapsed_secs: 0,
             bytes_written: 0,
+            stream_elapsed_secs: 0,
+            stream_kbps: 0,
+            stream_dropped_frames: 0,
+            dest_statuses: Vec::new(),
             fps: 0.0,
             last_mp4_path: None,
             last_error: None,
@@ -844,7 +907,11 @@ impl GpuiRecorderState {
     }
 
     pub fn can_change_capture_settings(&self) -> bool {
-        self.phase == RecordingPhase::Idle
+        self.phase == RecordingPhase::Idle && self.stream_phase == StreamPhase::Idle
+    }
+
+    pub fn is_streaming(&self) -> bool {
+        self.stream_phase == StreamPhase::Live
     }
 
     pub fn selected_display_index(&self) -> u32 {
@@ -1177,10 +1244,14 @@ enum EngineCommand {
     SetSystemGain(f32),
     SetMicGain(f32),
     SetVoiceProcessing(bool),
+    SetAiNoiseSuppression(bool),
     SetNoiseGate { enabled: bool, threshold_db: f32 },
     SetMultitrackAudio(bool),
     StartRecording,
     StopRecording,
+    StartStreaming(Vec<Destination>),
+    StopStreaming,
+    SetStreamDestination { dest: Destination, enabled: bool },
     Shutdown,
 }
 
@@ -1219,6 +1290,7 @@ impl AudioMonitor {
         system_gain: f32,
         mic_gain: f32,
         voice_processing: bool,
+        ai_noise_suppression: bool,
         noise_gate_enabled: bool,
         noise_gate_threshold_db: f32,
     ) -> Self {
@@ -1232,6 +1304,7 @@ impl AudioMonitor {
             ..MixerConfig::default()
         });
         let mut voice_chain = VoiceChain::default();
+        voice_chain.set_ai_noise_suppression(ai_noise_suppression);
         voice_chain.set_noise_gate(noise_gate_enabled, noise_gate_threshold_db);
         Self {
             wasapi_sys,
@@ -1337,8 +1410,24 @@ impl AudioMonitor {
     }
 }
 
-struct ActiveRecording {
+struct ActiveRecorder {
+    recorder: Recorder,
+    workers: OutputWorkers,
+    mp4_path: PathBuf,
+    recorder_error: Arc<parking_lot::Mutex<Option<String>>>,
+    recorder_bytes: Arc<AtomicU64>,
+    started: Instant,
+}
+
+struct ActiveBroadcaster {
+    broadcaster: Broadcaster,
+    workers: OutputWorkers,
+    started: Instant,
+}
+
+struct ActivePipeline {
     video: VideoOutputConfig,
+    actual_hevc: bool,
     encoder: WindowsH264Encoder,
     aac_encoder: Option<WindowsAacEncoder>,
     aac_sys_encoder: Option<WindowsAacEncoder>,
@@ -1347,11 +1436,9 @@ struct ActiveRecording {
     limiter: Limiter,
     limiter_sys: Limiter,
     limiter_mic: Limiter,
-    workers: OutputWorkers,
-    recorder: Option<Recorder>,
-    mp4_path: PathBuf,
-    recorder_error: Arc<parking_lot::Mutex<Option<String>>>,
-    recorder_bytes: Arc<AtomicU64>,
+    headers: Headers,
+    recorder: Option<ActiveRecorder>,
+    broadcaster: Option<ActiveBroadcaster>,
     started: Instant,
     frame_idx: u32,
     encoded_video_frames: u32,
@@ -1359,6 +1446,23 @@ struct ActiveRecording {
     emitted_audio_frames: usize,
     limiter_discarded: usize,
     pcm_buf: Vec<i16>,
+}
+
+impl ActivePipeline {
+    fn stream_info(&self) -> StreamInfo {
+        StreamInfo {
+            width: self.video.width,
+            height: self.video.height,
+            fps: self.video.fps,
+            video_kbps: self.video.video_bitrate_kbps,
+            audio_kbps: if self.aac_encoder.is_some() {
+                self.video.audio_bitrate_kbps
+            } else {
+                0
+            },
+            hevc: self.actual_hevc,
+        }
+    }
 }
 
 struct EngineRuntime {
@@ -1414,6 +1518,7 @@ impl EngineRuntime {
         system_gain: f32,
         mic_gain: f32,
         voice_processing: bool,
+        ai_noise_suppression: bool,
         noise_gate_enabled: bool,
         noise_gate_threshold_db: f32,
         multitrack_audio: bool,
@@ -1455,6 +1560,7 @@ impl EngineRuntime {
                     system_gain,
                     mic_gain,
                     voice_processing,
+                    ai_noise_suppression,
                     noise_gate_enabled,
                     noise_gate_threshold_db,
                     multitrack_audio,
@@ -1671,6 +1777,7 @@ fn gpui_engine_loop(
     system_gain: f32,
     mic_gain: f32,
     voice_processing: bool,
+    ai_noise_suppression: bool,
     noise_gate_enabled: bool,
     noise_gate_threshold_db: f32,
     multitrack_audio: bool,
@@ -1724,6 +1831,7 @@ fn gpui_engine_loop(
     state.set_system_gain(system_gain);
     state.set_mic_gain(mic_gain);
     state.voice_processing = voice_processing;
+    state.ai_noise_suppression = ai_noise_suppression;
     state.set_noise_gate(noise_gate_enabled, noise_gate_threshold_db);
     state.multitrack_audio = multitrack_audio;
 
@@ -1738,6 +1846,7 @@ fn gpui_engine_loop(
         state.system_gain,
         state.mic_gain,
         state.voice_processing,
+        state.ai_noise_suppression,
         state.noise_gate_enabled,
         state.noise_gate_threshold_db,
     );
@@ -1773,7 +1882,7 @@ fn gpui_engine_loop(
         return;
     }
 
-    let mut active: Option<ActiveRecording> = None;
+    let mut active: Option<ActivePipeline> = None;
     let mut next_capture_retry = if desktop.is_none() {
         let wait = capture_retry_backoff(capture_retry_attempts);
         capture_retry_attempts = capture_retry_attempts.saturating_add(1);
@@ -1969,6 +2078,11 @@ fn gpui_engine_loop(
                     audio_monitor.voice_processing = enabled;
                     cmd_dirty = true;
                 }
+                EngineCommand::SetAiNoiseSuppression(enabled) => {
+                    state.ai_noise_suppression = enabled;
+                    audio_monitor.voice_chain.set_ai_noise_suppression(enabled);
+                    cmd_dirty = true;
+                }
                 EngineCommand::SetNoiseGate { enabled, threshold_db } => {
                     state.set_noise_gate(enabled, threshold_db);
                     audio_monitor
@@ -1983,30 +2097,109 @@ fn gpui_engine_loop(
                     }
                 }
                 EngineCommand::StartRecording => {
-                    if active.is_none() {
+                    if state.phase == RecordingPhase::Idle {
                         state.free_space_bytes = free_space_bytes(Path::new(&state.output_dir));
-                        match start_recording_session(
-                            &gpu,
-                            &mut state,
-                            desktop.as_mut(),
-                            &mut audio_monitor,
-                        ) {
-                            Ok(rec) => {
-                                active = Some(rec);
-                                next_tick = Instant::now();
-                                cmd_dirty = true;
+                        let res = if let Some(pipeline) = active.as_mut() {
+                            attach_recorder(pipeline, &mut state)
+                        } else {
+                            match create_pipeline(
+                                &gpu,
+                                &state,
+                                desktop.as_mut(),
+                                &mut audio_monitor,
+                                false,
+                            ) {
+                                Ok(mut pipeline) => match attach_recorder(&mut pipeline, &mut state) {
+                                    Ok(()) => {
+                                        active = Some(pipeline);
+                                        next_tick = Instant::now();
+                                        Ok(())
+                                    }
+                                    Err(err) => Err(err),
+                                },
+                                Err(err) => Err(err),
                             }
-                            Err(err) => {
-                                log::error!("GPUI failed to start recording: {err}");
-                                state.fail_to_idle(err);
-                                cmd_dirty = true;
-                            }
+                        };
+                        if let Err(err) = res {
+                            log::error!("GPUI failed to start recording: {err}");
+                            state.fail_to_idle(err);
                         }
+                        cmd_dirty = true;
                     }
                 }
                 EngineCommand::StopRecording => {
-                    if let Some(rec) = active.take() {
-                        stop_recording_session(rec, &mut state, &snapshot);
+                    if let Some(pipeline) = active.as_mut()
+                        && pipeline.recorder.is_some()
+                    {
+                        if pipeline.broadcaster.is_some() {
+                            detach_recorder_only(pipeline, &mut state, &snapshot);
+                        } else if let Some(pipeline_owned) = active.take() {
+                            stop_pipeline_session(pipeline_owned, &mut state, &snapshot);
+                        }
+                        cmd_dirty = true;
+                    }
+                }
+                EngineCommand::StartStreaming(dests) => {
+                    if state.stream_phase == StreamPhase::Idle {
+                        let force_h264 = !dests.iter().all(|d| d.platform.supports_hevc());
+                        let res = if let Some(pipeline) = active.as_mut() {
+                            attach_broadcaster(pipeline, &mut state, &dests)
+                        } else {
+                            match create_pipeline(
+                                &gpu,
+                                &state,
+                                desktop.as_mut(),
+                                &mut audio_monitor,
+                                force_h264,
+                            ) {
+                                Ok(mut pipeline) => {
+                                    match attach_broadcaster(&mut pipeline, &mut state, &dests) {
+                                        Ok(()) => {
+                                            active = Some(pipeline);
+                                            next_tick = Instant::now();
+                                            Ok(())
+                                        }
+                                        Err(err) => Err(err),
+                                    }
+                                }
+                                Err(err) => Err(err),
+                            }
+                        };
+                        if let Err(err) = res {
+                            log::error!("GPUI failed to start streaming: {err}");
+                            state.stream_phase = StreamPhase::Idle;
+                            state.dest_statuses.clear();
+                            state.last_error = Some(err);
+                        }
+                        cmd_dirty = true;
+                    }
+                }
+                EngineCommand::StopStreaming => {
+                    if let Some(pipeline) = active.as_mut()
+                        && pipeline.broadcaster.is_some()
+                    {
+                        if pipeline.recorder.is_some() {
+                            detach_broadcaster_only(pipeline, &mut state, &snapshot);
+                        } else if let Some(pipeline_owned) = active.take() {
+                            stop_pipeline_session(pipeline_owned, &mut state, &snapshot);
+                        }
+                        cmd_dirty = true;
+                    }
+                }
+                EngineCommand::SetStreamDestination { dest, enabled } => {
+                    if let Some(pipeline) = active.as_mut()
+                        && let Some(bc) = pipeline.broadcaster.as_mut()
+                    {
+                        if enabled {
+                            if dest.is_configured()
+                                && (!pipeline.actual_hevc || dest.platform.supports_hevc())
+                            {
+                                bc.broadcaster.add(&dest.for_stream());
+                            }
+                        } else {
+                            bc.broadcaster.remove(dest.id);
+                        }
+                        refresh_stream_telemetry(bc, &mut state);
                         cmd_dirty = true;
                     }
                 }
@@ -2017,8 +2210,8 @@ fn gpui_engine_loop(
         }
 
         if shutdown {
-            if let Some(rec) = active.take() {
-                stop_recording_session(rec, &mut state, &snapshot);
+            if let Some(pipeline) = active.take() {
+                stop_pipeline_session(pipeline, &mut state, &snapshot);
             }
             break;
         }
@@ -2140,27 +2333,40 @@ fn gpui_engine_loop(
         // Drena siempre WASAPI (sistema + micrófono) para vúmetros en vivo y grabación.
         audio_monitor.pump_inputs(&mut state);
 
-        if let Some(rec) = active.as_mut() {
+        if let Some(pipeline) = active.as_mut() {
             let step_res = if let Some(cap) = desktop.as_ref() {
-                step_recording_frame(rec, cap, &mut audio_monitor, &mut state)
+                step_pipeline_frame(pipeline, cap, &mut audio_monitor, &mut state)
             } else {
-                Err("Desktop capture lost during recording".to_string())
+                Err("Desktop capture lost during active output".to_string())
             };
 
-            let async_rec_err = rec.recorder_error.lock().clone();
+            let async_rec_err = pipeline
+                .recorder
+                .as_ref()
+                .and_then(|r| r.recorder_error.lock().clone());
             if let Err(err) = step_res {
-                log::error!("GPUI recording frame step failed: {err}");
-                if let Some(rec_owned) = active.take() {
-                    let _ = finalize_recording_pipeline(rec_owned);
+                log::error!("GPUI output pipeline frame step failed: {err}");
+                if let Some(pipeline_owned) = active.take() {
+                    let _ = finalize_pipeline(pipeline_owned);
                 }
+                state.stream_phase = StreamPhase::Idle;
+                state.stream_kbps = 0;
+                state.stream_elapsed_secs = 0;
+                state.stream_dropped_frames = 0;
+                state.dest_statuses.clear();
                 state.fail_to_idle(err);
                 cmd_dirty = true;
             } else if let Some(err) = async_rec_err {
                 log::error!("GPUI recorder background writer error: {err}");
-                if let Some(rec_owned) = active.take() {
-                    let _ = finalize_recording_pipeline(rec_owned);
+                if pipeline.broadcaster.is_some() {
+                    detach_recorder_only(pipeline, &mut state, &snapshot);
+                    state.last_error = Some(err);
+                } else {
+                    if let Some(pipeline_owned) = active.take() {
+                        let _ = finalize_pipeline(pipeline_owned);
+                    }
+                    state.fail_to_idle(err);
                 }
-                state.fail_to_idle(err);
                 cmd_dirty = true;
             } else {
                 peak_dirty = true;
@@ -2303,14 +2509,13 @@ fn open_mic_selected(selected_id: Option<&str>) -> Option<WasapiCapture> {
     }
 }
 
-fn start_recording_session(
+fn create_pipeline(
     gpu: &GpuDevice,
-    state: &mut GpuiRecorderState,
+    state: &GpuiRecorderState,
     desktop: Option<&mut DesktopCapture>,
     audio_monitor: &mut AudioMonitor,
-) -> Result<ActiveRecording, String> {
-    state.begin_recording()?;
-
+    force_h264: bool,
+) -> Result<ActivePipeline, String> {
     let cap = match desktop {
         Some(c) => c,
         None => {
@@ -2341,19 +2546,11 @@ fn start_recording_session(
     let aac_encoder = if audio_monitor.has_any_source() {
         Some(WindowsAacEncoder::new(video.audio_bitrate_bps())?)
     } else {
-        log::warn!("No WASAPI audio devices opened; recording video only");
+        log::warn!("No WASAPI audio devices opened; encoding video only");
         None
     };
-    let multitrack_audio = state.multitrack_audio && aac_encoder.is_some();
-    let (aac_sys_encoder, aac_mic_encoder) = if multitrack_audio {
-        (
-            Some(WindowsAacEncoder::new(video.audio_bitrate_bps())?),
-            Some(WindowsAacEncoder::new(video.audio_bitrate_bps())?),
-        )
-    } else {
-        (None, None)
-    };
 
+    let want_hevc = video.hevc && !force_h264;
     let encoder = WindowsH264Encoder::new(
         gpu,
         H264EncoderConfig {
@@ -2361,7 +2558,7 @@ fn start_recording_session(
             height: video.height,
             fps: video.fps,
             bitrate_bps: video.video_bitrate_bps(),
-            hevc: video.hevc,
+            hevc: want_hevc,
         },
     )?;
     let actual_hevc = encoder.is_hevc();
@@ -2379,40 +2576,25 @@ fn start_recording_session(
         hevc: actual_hevc,
     };
     let mut headers = Headers::default();
+    headers.update(&flv::metadata_packet(&info));
     if aac_encoder.is_some() {
         headers.update(&flv::audio_sequence_header());
     }
-    let workers = OutputWorkers::default();
-    let noop_kf = Arc::new(|_, _| {});
-    let audio_tracks = if multitrack_audio { 3 } else { 1 };
-    let recorder = Recorder::start_with_audio_tracks(
-        &state.output_dir,
-        info,
-        headers,
-        noop_kf,
-        &workers,
-        audio_tracks,
-    )
-    .map_err(|e| format!("Recorder::start failed: {e}"))?;
-    let mp4_path = recorder.path.clone();
-    let recorder_error = Arc::clone(&recorder.error);
-    let recorder_bytes = Arc::clone(&recorder.bytes);
 
-    Ok(ActiveRecording {
+    Ok(ActivePipeline {
         video,
+        actual_hevc,
         encoder,
         aac_encoder,
-        aac_sys_encoder,
-        aac_mic_encoder,
-        multitrack_audio,
+        aac_sys_encoder: None,
+        aac_mic_encoder: None,
+        multitrack_audio: false,
         limiter: Limiter::default(),
         limiter_sys: Limiter::default(),
         limiter_mic: Limiter::default(),
-        workers,
-        recorder: Some(recorder),
-        mp4_path,
-        recorder_error,
-        recorder_bytes,
+        headers,
+        recorder: None,
+        broadcaster: None,
         started: Instant::now(),
         frame_idx: 0,
         encoded_video_frames: 0,
@@ -2423,15 +2605,143 @@ fn start_recording_session(
     })
 }
 
+fn attach_recorder(
+    pipeline: &mut ActivePipeline,
+    state: &mut GpuiRecorderState,
+) -> Result<(), String> {
+    state.begin_recording()?;
+    let multitrack_audio = state.multitrack_audio && pipeline.aac_encoder.is_some();
+    if multitrack_audio && pipeline.aac_sys_encoder.is_none() {
+        pipeline.aac_sys_encoder = Some(WindowsAacEncoder::new(pipeline.video.audio_bitrate_bps())?);
+        pipeline.aac_mic_encoder = Some(WindowsAacEncoder::new(pipeline.video.audio_bitrate_bps())?);
+        pipeline.limiter_sys.reset();
+        pipeline.limiter_mic.reset();
+    }
+    pipeline.multitrack_audio = multitrack_audio;
+
+    let workers = OutputWorkers::default();
+    let noop_kf = Arc::new(|_, _| {});
+    let audio_tracks = if multitrack_audio { 3 } else { 1 };
+    let recorder = Recorder::start_with_audio_tracks(
+        &state.output_dir,
+        pipeline.stream_info(),
+        pipeline.headers.clone(),
+        noop_kf,
+        &workers,
+        audio_tracks,
+    )
+    .map_err(|e| format!("Recorder::start failed: {e}"))?;
+    let mp4_path = recorder.path.clone();
+    let recorder_error = Arc::clone(&recorder.error);
+    let recorder_bytes = Arc::clone(&recorder.bytes);
+
+    pipeline.recorder = Some(ActiveRecorder {
+        recorder,
+        workers,
+        mp4_path,
+        recorder_error,
+        recorder_bytes,
+        started: Instant::now(),
+    });
+    Ok(())
+}
+
+fn attach_broadcaster(
+    pipeline: &mut ActivePipeline,
+    state: &mut GpuiRecorderState,
+    dests: &[Destination],
+) -> Result<(), String> {
+    let active_dests: Vec<Destination> = dests
+        .iter()
+        .filter(|d| d.enabled && d.is_configured())
+        .map(Destination::for_stream)
+        .collect();
+    if active_dests.is_empty() {
+        return Err(tr(
+            "Activa y configura al menos un destino con URL y clave de emisión.",
+            "Enable and configure at least one destination with a server URL and stream key.",
+        )
+        .to_string());
+    }
+    if pipeline.actual_hevc && !active_dests.iter().all(|d| d.platform.supports_hevc()) {
+        return Err(tr(
+            "La grabación actual usa HEVC (H.265), pero un destino solo admite H.264. Detén la grabación o cambia a H.264.",
+            "Current recording uses HEVC (H.265), but a destination only supports H.264. Stop recording or switch to H.264.",
+        )
+        .to_string());
+    }
+    let workers = OutputWorkers::default();
+    let noop_kf = Arc::new(|_, _| {});
+    let options = BroadcastOptions {
+        hevc: pipeline.actual_hevc,
+        auto_reconnect: true,
+        max_reconnect_attempts: None,
+        video_tracks: 1,
+    };
+    let broadcaster = Broadcaster::start(
+        workers.clone(),
+        &active_dests,
+        options,
+        pipeline.headers.clone(),
+        noop_kf,
+    );
+    let bc = ActiveBroadcaster {
+        broadcaster,
+        workers,
+        started: Instant::now(),
+    };
+    state.stream_phase = StreamPhase::Live;
+    state.stream_elapsed_secs = 0;
+    state.stream_kbps = 0;
+    state.stream_dropped_frames = 0;
+    state.last_error = None;
+    refresh_stream_telemetry(&bc, state);
+    pipeline.broadcaster = Some(bc);
+    Ok(())
+}
+
+fn refresh_stream_telemetry(bc: &ActiveBroadcaster, state: &mut GpuiRecorderState) {
+    let statuses = bc.broadcaster.statuses();
+    let mut total_kbps = 0u32;
+    let mut total_dropped = 0u64;
+    let mut list = Vec::with_capacity(statuses.len());
+    for st in statuses {
+        let kbps = st.kbps.load(Ordering::Relaxed);
+        let dropped = st.dropped_frames.load(Ordering::Relaxed);
+        let total = st.total_frames.load(Ordering::Relaxed);
+        total_kbps = total_kbps.saturating_add(kbps);
+        total_dropped = total_dropped.saturating_add(dropped);
+        list.push(DestLiveStatus {
+            dest_id: st.id,
+            state: st.state(),
+            kbps,
+            dropped_frames: dropped,
+            total_frames: total,
+        });
+    }
+    state.stream_elapsed_secs = bc.started.elapsed().as_secs();
+    state.stream_kbps = total_kbps;
+    state.stream_dropped_frames = total_dropped;
+    state.dest_statuses = list;
+}
+
 fn push_encoded_frames(
-    recorder: &Recorder,
+    headers: &mut Headers,
+    recorder: Option<&Recorder>,
+    broadcaster: Option<&Broadcaster>,
     frames: Vec<EncodedFrame>,
     encoded_count: &mut u32,
 ) {
     for f in frames {
         if let Some(avcc) = f.avcc_header {
             let hdr = flv::video_sequence_header_track(&avcc, f.hevc, 0);
-            recorder.push(&hdr);
+            headers.update(&hdr);
+            if let Some(rec) = recorder {
+                rec.push(&hdr);
+            }
+            if let Some(bc) = broadcaster {
+                bc.push(&hdr);
+            }
         }
         if let Some(pkt) = flv::video_frame_track(
             f.avcc_data.len(),
@@ -2445,35 +2755,45 @@ fn push_encoded_frames(
                 true
             },
         ) {
-            recorder.push(&pkt);
+            if let Some(rec) = recorder {
+                rec.push(&pkt);
+            }
+            if let Some(bc) = broadcaster {
+                bc.push(&pkt);
+            }
             *encoded_count += 1;
         }
     }
 }
 
-fn step_recording_frame(
-    rec: &mut ActiveRecording,
+fn step_pipeline_frame(
+    pipeline: &mut ActivePipeline,
     cap: &DesktopCapture,
     audio_monitor: &mut AudioMonitor,
     state: &mut GpuiRecorderState,
 ) -> Result<(), String> {
-    let fps = u64::from(rec.video.fps.max(1));
-    let pts_ms = (u64::from(rec.frame_idx) * 1000 / fps) as u32;
+    let fps = u64::from(pipeline.video.fps.max(1));
+    let pts_ms = (u64::from(pipeline.frame_idx) * 1000 / fps) as u32;
     // Encode 100% zero-copy en GPU directamente desde la textura NV12 en VRAM.
-    let frames = rec.encoder.encode_texture(cap.nv12_texture(), pts_ms)?;
-    if let Some(recorder) = rec.recorder.as_ref() {
-        push_encoded_frames(recorder, frames, &mut rec.encoded_video_frames);
-    }
+    let frames = pipeline.encoder.encode_texture(cap.nv12_texture(), pts_ms)?;
+    push_encoded_frames(
+        &mut pipeline.headers,
+        pipeline.recorder.as_ref().map(|r| &r.recorder),
+        pipeline.broadcaster.as_ref().map(|b| &b.broadcaster),
+        frames,
+        &mut pipeline.encoded_video_frames,
+    );
 
-    if let Some(aac) = rec.aac_encoder.as_mut() {
+    let want_multitrack = pipeline.recorder.is_some() && pipeline.multitrack_audio;
+    if let Some(aac) = pipeline.aac_encoder.as_mut() {
         let target_total =
-            ((u64::from(rec.frame_idx) + 1) * u64::from(AUDIO_SAMPLE_RATE) / fps) as usize;
-        let needed = target_total.saturating_sub(rec.emitted_audio_frames);
-        let lookahead_rem = LIMITER_LOOKAHEAD.saturating_sub(rec.limiter_discarded);
+            ((u64::from(pipeline.frame_idx) + 1) * u64::from(AUDIO_SAMPLE_RATE) / fps) as usize;
+        let needed = target_total.saturating_sub(pipeline.emitted_audio_frames);
+        let lookahead_rem = LIMITER_LOOKAHEAD.saturating_sub(pipeline.limiter_discarded);
         let pull = needed + lookahead_rem;
 
         audio_monitor.mix_f32.clear();
-        if rec.multitrack_audio {
+        if want_multitrack {
             audio_monitor.track_sys_f32.clear();
             audio_monitor.track_mic_f32.clear();
             audio_monitor.mixer.mix_exact_f32_multitrack(
@@ -2482,79 +2802,139 @@ fn step_recording_frame(
                 &mut audio_monitor.track_sys_f32,
                 &mut audio_monitor.track_mic_f32,
             );
-            rec.limiter.process(&mut audio_monitor.mix_f32);
-            rec.limiter_sys.process(&mut audio_monitor.track_sys_f32);
-            rec.limiter_mic.process(&mut audio_monitor.track_mic_f32);
+            pipeline.limiter.process(&mut audio_monitor.mix_f32);
+            pipeline.limiter_sys.process(&mut audio_monitor.track_sys_f32);
+            pipeline.limiter_mic.process(&mut audio_monitor.track_mic_f32);
         } else {
-            audio_monitor.mixer.mix_exact_f32(pull, &mut audio_monitor.mix_f32);
-            rec.limiter.process(&mut audio_monitor.mix_f32);
+            audio_monitor
+                .mixer
+                .mix_exact_f32(pull, &mut audio_monitor.mix_f32);
+            pipeline.limiter.process(&mut audio_monitor.mix_f32);
         }
 
         let skip = lookahead_rem.min(audio_monitor.mix_f32.len());
-        rec.limiter_discarded += skip;
+        pipeline.limiter_discarded += skip;
         let emit_slice = &audio_monitor.mix_f32[skip..];
-        rec.pcm_buf.clear();
-        mixer::f32_stereo_to_i16(emit_slice, &mut rec.pcm_buf);
-        rec.emitted_audio_frames += emit_slice.len();
+        pipeline.pcm_buf.clear();
+        mixer::f32_stereo_to_i16(emit_slice, &mut pipeline.pcm_buf);
+        pipeline.emitted_audio_frames += emit_slice.len();
 
-        for pkt in aac.encode_pcm_i16(&rec.pcm_buf)? {
-            if let Some(recorder) = rec.recorder.as_ref() {
-                recorder.push(&flv::audio_frame_track(&pkt.data, pkt.pts_ms, 0));
-                rec.encoded_audio_packets += 1;
+        for pkt in aac.encode_pcm_i16(&pipeline.pcm_buf)? {
+            let media_pkt = flv::audio_frame_track(&pkt.data, pkt.pts_ms, 0);
+            if let Some(rec) = pipeline.recorder.as_ref() {
+                rec.recorder.push(&media_pkt);
             }
+            if let Some(bc) = pipeline.broadcaster.as_ref() {
+                bc.broadcaster.push(&media_pkt);
+            }
+            pipeline.encoded_audio_packets += 1;
         }
 
-        if rec.multitrack_audio {
-            if let Some(aac_sys) = rec.aac_sys_encoder.as_mut() {
+        if want_multitrack {
+            if let Some(aac_sys) = pipeline.aac_sys_encoder.as_mut() {
                 let sys_slice = &audio_monitor.track_sys_f32[skip..];
-                rec.pcm_buf.clear();
-                mixer::f32_stereo_to_i16(sys_slice, &mut rec.pcm_buf);
-                for pkt in aac_sys.encode_pcm_i16(&rec.pcm_buf)? {
-                    if let Some(recorder) = rec.recorder.as_ref() {
-                        recorder.push(&flv::audio_frame_track(&pkt.data, pkt.pts_ms, 1));
-                        rec.encoded_audio_packets += 1;
+                pipeline.pcm_buf.clear();
+                mixer::f32_stereo_to_i16(sys_slice, &mut pipeline.pcm_buf);
+                for pkt in aac_sys.encode_pcm_i16(&pipeline.pcm_buf)? {
+                    if let Some(rec) = pipeline.recorder.as_ref() {
+                        rec.recorder.push(&flv::audio_frame_track(&pkt.data, pkt.pts_ms, 1));
+                        pipeline.encoded_audio_packets += 1;
                     }
                 }
             }
-            if let Some(aac_mic) = rec.aac_mic_encoder.as_mut() {
+            if let Some(aac_mic) = pipeline.aac_mic_encoder.as_mut() {
                 let mic_slice = &audio_monitor.track_mic_f32[skip..];
-                rec.pcm_buf.clear();
-                mixer::f32_stereo_to_i16(mic_slice, &mut rec.pcm_buf);
-                for pkt in aac_mic.encode_pcm_i16(&rec.pcm_buf)? {
-                    if let Some(recorder) = rec.recorder.as_ref() {
-                        recorder.push(&flv::audio_frame_track(&pkt.data, pkt.pts_ms, 2));
-                        rec.encoded_audio_packets += 1;
+                pipeline.pcm_buf.clear();
+                mixer::f32_stereo_to_i16(mic_slice, &mut pipeline.pcm_buf);
+                for pkt in aac_mic.encode_pcm_i16(&pipeline.pcm_buf)? {
+                    if let Some(rec) = pipeline.recorder.as_ref() {
+                        rec.recorder.push(&flv::audio_frame_track(&pkt.data, pkt.pts_ms, 2));
+                        pipeline.encoded_audio_packets += 1;
                     }
                 }
             }
         }
     }
 
-    rec.frame_idx += 1;
-    let elapsed = rec.started.elapsed();
-    state.elapsed_secs = elapsed.as_secs();
-    state.bytes_written = rec.recorder_bytes.load(Ordering::Relaxed);
+    pipeline.frame_idx += 1;
+    let elapsed = pipeline.started.elapsed();
     let secs_f = elapsed.as_secs_f32();
     state.fps = if secs_f > 0.05 {
-        (rec.frame_idx as f32) / secs_f
+        (pipeline.frame_idx as f32) / secs_f
     } else {
-        rec.video.fps as f32
+        pipeline.video.fps as f32
     };
+    if let Some(rec) = pipeline.recorder.as_ref() {
+        state.elapsed_secs = rec.started.elapsed().as_secs();
+        state.bytes_written = rec.recorder_bytes.load(Ordering::Relaxed);
+    }
+    if let Some(bc) = pipeline.broadcaster.as_ref() {
+        refresh_stream_telemetry(bc, state);
+    }
     state.peaks = audio_monitor.mixer.take_peaks();
     Ok(())
 }
 
-fn finalize_recording_pipeline(mut rec: ActiveRecording) -> Result<PathBuf, String> {
+fn detach_recorder_only(
+    pipeline: &mut ActivePipeline,
+    state: &mut GpuiRecorderState,
+    snapshot: &Arc<Mutex<EngineSnapshot>>,
+) {
+    let Some(rec) = pipeline.recorder.take() else {
+        return;
+    };
+    if state.begin_stopping().is_ok() {
+        publish_snapshot(snapshot, state);
+    }
+    let mp4_path = rec.mp4_path;
+    let err_cell = rec.recorder_error;
+    let workers = rec.workers;
+    drop(rec.recorder);
+    workers.wait();
+    if let Some(err) = err_cell.lock().clone() {
+        state.fail_to_idle(err);
+    } else {
+        let free = free_space_bytes(Path::new(&state.output_dir));
+        state.finish_recording(mp4_path, free);
+    }
+    publish_snapshot(snapshot, state);
+}
+
+fn detach_broadcaster_only(
+    pipeline: &mut ActivePipeline,
+    state: &mut GpuiRecorderState,
+    snapshot: &Arc<Mutex<EngineSnapshot>>,
+) {
+    let Some(bc) = pipeline.broadcaster.take() else {
+        return;
+    };
+    state.stream_phase = StreamPhase::Stopping;
+    publish_snapshot(snapshot, state);
+    bc.broadcaster.stop();
+    bc.workers.wait();
+    state.stream_phase = StreamPhase::Idle;
+    state.stream_elapsed_secs = 0;
+    state.stream_kbps = 0;
+    state.stream_dropped_frames = 0;
+    state.dest_statuses.clear();
+    publish_snapshot(snapshot, state);
+}
+
+fn finalize_pipeline(mut pipeline: ActivePipeline) -> (Option<Result<PathBuf, String>>, bool) {
     let mut first_err: Option<String> = None;
 
-    match rec.encoder.finish() {
+    match pipeline.encoder.finish() {
         Ok(tail) => {
-            if let Some(recorder) = rec.recorder.as_ref() {
-                push_encoded_frames(recorder, tail, &mut rec.encoded_video_frames);
-            }
+            push_encoded_frames(
+                &mut pipeline.headers,
+                pipeline.recorder.as_ref().map(|r| &r.recorder),
+                pipeline.broadcaster.as_ref().map(|b| &b.broadcaster),
+                tail,
+                &mut pipeline.encoded_video_frames,
+            );
         }
         Err(err) => {
-            first_err = Some(format!("H.264 finish failed: {err}"));
+            first_err = Some(format!("Video encoder finish failed: {err}"));
         }
     }
 
@@ -2564,6 +2944,7 @@ fn finalize_recording_pipeline(mut rec: ActiveRecording) -> Result<PathBuf, Stri
                            discarded: usize,
                            pcm_buf: &mut Vec<i16>,
                            recorder: Option<&Recorder>,
+                           broadcaster: Option<&Broadcaster>,
                            encoded_audio_packets: &mut u32,
                            first_err: &mut Option<String>| {
         if discarded > 0 {
@@ -2573,11 +2954,17 @@ fn finalize_recording_pipeline(mut rec: ActiveRecording) -> Result<PathBuf, Stri
             mixer::f32_stereo_to_i16(&flush_buf, pcm_buf);
             match aac.encode_pcm_i16(pcm_buf) {
                 Ok(pkts) => {
-                    if let Some(recorder) = recorder {
-                        for pkt in pkts {
-                            recorder.push(&flv::audio_frame_track(&pkt.data, pkt.pts_ms, track));
-                            *encoded_audio_packets += 1;
+                    for pkt in pkts {
+                        let media_pkt = flv::audio_frame_track(&pkt.data, pkt.pts_ms, track);
+                        if let Some(rec) = recorder {
+                            rec.push(&media_pkt);
                         }
+                        if track == 0
+                            && let Some(bc) = broadcaster
+                        {
+                            bc.push(&media_pkt);
+                        }
+                        *encoded_audio_packets += 1;
                     }
                 }
                 Err(err) => {
@@ -2587,11 +2974,17 @@ fn finalize_recording_pipeline(mut rec: ActiveRecording) -> Result<PathBuf, Stri
         }
         match aac.finish() {
             Ok(pkts) => {
-                if let Some(recorder) = recorder {
-                    for pkt in pkts {
-                        recorder.push(&flv::audio_frame_track(&pkt.data, pkt.pts_ms, track));
-                        *encoded_audio_packets += 1;
+                for pkt in pkts {
+                    let media_pkt = flv::audio_frame_track(&pkt.data, pkt.pts_ms, track);
+                    if let Some(rec) = recorder {
+                        rec.push(&media_pkt);
                     }
+                    if track == 0
+                        && let Some(bc) = broadcaster
+                    {
+                        bc.push(&media_pkt);
+                    }
+                    *encoded_audio_packets += 1;
                 }
             }
             Err(err) => {
@@ -2600,79 +2993,114 @@ fn finalize_recording_pipeline(mut rec: ActiveRecording) -> Result<PathBuf, Stri
         }
     };
 
-    if let Some(aac) = rec.aac_encoder.as_mut() {
+    if let Some(aac) = pipeline.aac_encoder.as_mut() {
         flush_aac_track(
             aac,
-            &mut rec.limiter,
+            &mut pipeline.limiter,
             0,
-            rec.limiter_discarded,
-            &mut rec.pcm_buf,
-            rec.recorder.as_ref(),
-            &mut rec.encoded_audio_packets,
+            pipeline.limiter_discarded,
+            &mut pipeline.pcm_buf,
+            pipeline.recorder.as_ref().map(|r| &r.recorder),
+            pipeline.broadcaster.as_ref().map(|b| &b.broadcaster),
+            &mut pipeline.encoded_audio_packets,
             &mut first_err,
         );
     }
-    if let Some(aac_sys) = rec.aac_sys_encoder.as_mut() {
+    if let Some(aac_sys) = pipeline.aac_sys_encoder.as_mut() {
         flush_aac_track(
             aac_sys,
-            &mut rec.limiter_sys,
+            &mut pipeline.limiter_sys,
             1,
-            rec.limiter_discarded,
-            &mut rec.pcm_buf,
-            rec.recorder.as_ref(),
-            &mut rec.encoded_audio_packets,
+            pipeline.limiter_discarded,
+            &mut pipeline.pcm_buf,
+            pipeline.recorder.as_ref().map(|r| &r.recorder),
+            None,
+            &mut pipeline.encoded_audio_packets,
             &mut first_err,
         );
     }
-    if let Some(aac_mic) = rec.aac_mic_encoder.as_mut() {
+    if let Some(aac_mic) = pipeline.aac_mic_encoder.as_mut() {
         flush_aac_track(
             aac_mic,
-            &mut rec.limiter_mic,
+            &mut pipeline.limiter_mic,
             2,
-            rec.limiter_discarded,
-            &mut rec.pcm_buf,
-            rec.recorder.as_ref(),
-            &mut rec.encoded_audio_packets,
+            pipeline.limiter_discarded,
+            &mut pipeline.pcm_buf,
+            pipeline.recorder.as_ref().map(|r| &r.recorder),
+            None,
+            &mut pipeline.encoded_audio_packets,
             &mut first_err,
         );
     }
 
-    drop(rec.recorder.take());
-    rec.workers.wait();
+    let had_stream = if let Some(bc) = pipeline.broadcaster.take() {
+        bc.broadcaster.stop();
+        bc.workers.wait();
+        true
+    } else {
+        false
+    };
 
-    if let Some(err) = rec.recorder_error.lock().clone() {
-        first_err.get_or_insert(err);
-    }
+    let rec_result = if let Some(rec) = pipeline.recorder.take() {
+        let mp4_path = rec.mp4_path;
+        let err_cell = rec.recorder_error;
+        let workers = rec.workers;
+        drop(rec.recorder);
+        workers.wait();
+        if let Some(err) = err_cell.lock().clone() {
+            first_err.get_or_insert(err);
+        }
+        log::info!(
+            "GPUI recording finalized: {} video frames, {} AAC packets -> {}",
+            pipeline.encoded_video_frames,
+            pipeline.encoded_audio_packets,
+            mp4_path.display()
+        );
+        Some(match first_err {
+            Some(err) => Err(err),
+            None => Ok(mp4_path),
+        })
+    } else {
+        None
+    };
 
-    log::info!(
-        "GPUI recording finalized: {} video frames, {} AAC packets -> {}",
-        rec.encoded_video_frames,
-        rec.encoded_audio_packets,
-        rec.mp4_path.display()
-    );
-
-    match first_err {
-        Some(err) => Err(err),
-        None => Ok(rec.mp4_path),
-    }
+    (rec_result, had_stream)
 }
 
-fn stop_recording_session(
-    rec: ActiveRecording,
+fn stop_pipeline_session(
+    pipeline: ActivePipeline,
     state: &mut GpuiRecorderState,
     snapshot: &Arc<Mutex<EngineSnapshot>>,
 ) {
-    if state.begin_stopping().is_ok() {
+    let stopping_rec = pipeline.recorder.is_some();
+    let stopping_stream = pipeline.broadcaster.is_some();
+    if stopping_rec {
+        let _ = state.begin_stopping();
+    }
+    if stopping_stream {
+        state.stream_phase = StreamPhase::Stopping;
+    }
+    if stopping_rec || stopping_stream {
         publish_snapshot(snapshot, state);
     }
-    match finalize_recording_pipeline(rec) {
-        Ok(mp4_path) => {
-            let free = free_space_bytes(Path::new(&state.output_dir));
-            state.finish_recording(mp4_path, free);
+    let (rec_res, had_stream) = finalize_pipeline(pipeline);
+    if let Some(res) = rec_res {
+        match res {
+            Ok(mp4_path) => {
+                let free = free_space_bytes(Path::new(&state.output_dir));
+                state.finish_recording(mp4_path, free);
+            }
+            Err(err) => {
+                state.fail_to_idle(err);
+            }
         }
-        Err(err) => {
-            state.fail_to_idle(err);
-        }
+    }
+    if had_stream {
+        state.stream_phase = StreamPhase::Idle;
+        state.stream_elapsed_secs = 0;
+        state.stream_kbps = 0;
+        state.stream_dropped_frames = 0;
+        state.dest_statuses.clear();
     }
     publish_snapshot(snapshot, state);
 }
@@ -2687,7 +3115,11 @@ fn bgra_frame_to_render_image(width: u32, height: u32, bytes: Vec<u8>) -> Option
     Some(Arc::new(RenderImage::new(smallvec![frame])))
 }
 
-fn persist_shell_config(state: &GpuiRecorderState, language: Language) {
+fn persist_shell_config(
+    state: &GpuiRecorderState,
+    destinations: &[DestinationItem],
+    language: Language,
+) {
     let mut cfg = Config::load();
     cfg.video.width = state.video.width;
     cfg.video.height = state.video.height;
@@ -2706,12 +3138,30 @@ fn persist_shell_config(state: &GpuiRecorderState, language: Language) {
     cfg.audio.system_volume = state.system_gain;
     cfg.audio.mic_volume = state.mic_gain;
     cfg.audio.voice_processing = state.voice_processing;
+    cfg.audio.ai_noise_suppression = state.ai_noise_suppression;
     cfg.audio.noise_gate_enabled = state.noise_gate_enabled;
     cfg.audio.noise_gate_threshold_db = state.noise_gate_threshold_db;
     cfg.audio.mic_device = state.selected_mic_device_id.clone();
     cfg.ui.language = language;
     cfg.ui.pause_preview_on_record = state.pause_preview_on_record;
-    if let Err(err) = cfg.save() {
+    for item in destinations {
+        let updated = item.to_config_dest();
+        if let Some(existing) = cfg
+            .destinations
+            .iter_mut()
+            .find(|d| d.platform == item.platform)
+        {
+            existing.id = updated.id;
+            existing.name = updated.name;
+            existing.enabled = updated.enabled;
+            existing.server = updated.server;
+            existing.key = updated.key;
+            existing.canvas = updated.canvas;
+        } else {
+            cfg.destinations.push(updated);
+        }
+    }
+    if let Err(err) = cfg.save_seq(next_save_seq()) {
         log::warn!("Could not save Val-Live config: {err}");
     }
 }
@@ -3295,6 +3745,7 @@ fn compute_drag_resize(
 enum SettingsTab {
     #[default]
     Video,
+    Stream,
     Recording,
     Audio,
     General,
@@ -3302,8 +3753,9 @@ enum SettingsTab {
 }
 
 impl SettingsTab {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Video,
+        Self::Stream,
         Self::Recording,
         Self::Audio,
         Self::General,
@@ -3313,6 +3765,7 @@ impl SettingsTab {
     fn label(self) -> &'static str {
         match self {
             Self::Video => tr("Vídeo", "Video"),
+            Self::Stream => tr("Destinos / Stream", "Destinations / Stream"),
             Self::Recording => tr("Grabación / Salida", "Recording / Output"),
             Self::Audio => "Audio",
             Self::General => "General",
@@ -3326,13 +3779,17 @@ impl SettingsTab {
                 "Resolución de salida y fotogramas por segundo.",
                 "Output resolution and frames per second.",
             ),
+            Self::Stream => tr(
+                "Configura claves de emisión, URL RTMP personalizada y multistream en vivo.",
+                "Configure stream keys, custom RTMP URL, and live multistreaming.",
+            ),
             Self::Recording => tr(
                 "Modo Simple con presets en 1 clic o Modo Avanzado completo.",
                 "Simple Mode with 1-click presets or full Advanced Mode.",
             ),
             Self::Audio => tr(
-                "Dispositivos WASAPI y procesado de voz en el micrófono.",
-                "WASAPI devices and microphone voice processing.",
+                "Dispositivos WASAPI, supresión de ruido IA y procesado de voz.",
+                "WASAPI devices, AI noise suppression, and voice processing.",
             ),
             Self::General => tr(
                 "Idioma de la interfaz y restablecimiento de encuadre.",
@@ -3348,6 +3805,7 @@ impl SettingsTab {
     fn icon(self) -> Icon {
         match self {
             Self::Video => AppIcon::Monitor.icon(),
+            Self::Stream => AppIcon::Radio.icon(),
             Self::Recording => AppIcon::Record.icon(),
             Self::Audio => AppIcon::Volume.icon(),
             Self::General => Icon::new(IconName::Settings),
@@ -3359,50 +3817,133 @@ impl SettingsTab {
 #[derive(Clone, Debug)]
 struct DestinationItem {
     id: &'static str,
+    dest_id: u64,
+    platform: Platform,
     name: &'static str,
     logo_path: &'static str,
     vertical: bool,
     enabled: bool,
+    server: String,
+    key: String,
+}
+
+impl DestinationItem {
+    fn is_configured(&self) -> bool {
+        !self.server.trim().is_empty() && !self.key.trim().is_empty()
+    }
+
+    fn to_config_dest(&self) -> Destination {
+        Destination {
+            id: self.dest_id,
+            platform: self.platform,
+            name: self.name.to_string(),
+            enabled: self.enabled,
+            server: self.server.trim().to_string(),
+            key: self.key.trim().to_string(),
+            canvas: if self.vertical {
+                Canvas::Vertical
+            } else {
+                Canvas::Main
+            },
+            enhanced: false,
+            enhanced_vertical: false,
+            bandwidth_test: false,
+        }
+    }
 }
 
 fn default_destinations() -> Vec<DestinationItem> {
     vec![
         DestinationItem {
             id: "youtube",
+            dest_id: 101,
+            platform: Platform::YouTube,
             name: "YouTube",
             logo_path: "midulive/platforms/youtube.svg",
             vertical: false,
             enabled: false,
+            server: Platform::YouTube.default_server().to_string(),
+            key: String::new(),
         },
         DestinationItem {
             id: "twitch",
+            dest_id: 102,
+            platform: Platform::Twitch,
             name: "Twitch",
             logo_path: "midulive/platforms/twitch.svg",
             vertical: false,
             enabled: false,
+            server: Platform::Twitch.default_server().to_string(),
+            key: String::new(),
         },
         DestinationItem {
             id: "kick",
+            dest_id: 103,
+            platform: Platform::Kick,
             name: "Kick",
             logo_path: "midulive/platforms/kick.svg",
             vertical: false,
             enabled: false,
+            server: Platform::Kick.default_server().to_string(),
+            key: String::new(),
         },
         DestinationItem {
             id: "tiktok",
+            dest_id: 104,
+            platform: Platform::TikTok,
             name: "TikTok",
             logo_path: "midulive/platforms/tiktok.svg",
             vertical: true,
             enabled: false,
+            server: Platform::TikTok.default_server().to_string(),
+            key: String::new(),
         },
         DestinationItem {
             id: "instagram",
+            dest_id: 105,
+            platform: Platform::Instagram,
             name: "Instagram",
             logo_path: "midulive/platforms/instagram.svg",
             vertical: true,
             enabled: false,
+            server: Platform::Instagram.default_server().to_string(),
+            key: String::new(),
+        },
+        DestinationItem {
+            id: "custom",
+            dest_id: 106,
+            platform: Platform::Custom,
+            name: "Custom RTMP",
+            logo_path: "midulive/radio.svg",
+            vertical: false,
+            enabled: false,
+            server: String::new(),
+            key: String::new(),
         },
     ]
+}
+
+fn load_destinations_from_config(cfg: &Config) -> Vec<DestinationItem> {
+    let mut items = default_destinations();
+    for item in &mut items {
+        if let Some(saved) = cfg
+            .destinations
+            .iter()
+            .find(|d| d.platform == item.platform)
+        {
+            if saved.id != 0 {
+                item.dest_id = saved.id;
+            }
+            item.enabled = saved.enabled;
+            if !saved.server.trim().is_empty()
+                || matches!(item.platform, Platform::Custom | Platform::TikTok)
+            {
+                item.server = saved.server.clone();
+            }
+            item.key = saved.key.clone();
+        }
+    }
+    items
 }
 
 struct MiduliveWindowsShell {
@@ -3410,6 +3951,8 @@ struct MiduliveWindowsShell {
     engine: Option<EngineRuntime>,
     scenes: SceneManager,
     destinations: Vec<DestinationItem>,
+    dest_server_inputs: HashMap<&'static str, Entity<InputState>>,
+    dest_key_inputs: HashMap<&'static str, Entity<InputState>>,
     language: Language,
     image_layer_cache: HashMap<u64, Arc<ImageLayerData>>,
     last_revision: u64,
@@ -3484,6 +4027,7 @@ impl MiduliveWindowsShell {
             initial_sys_gain,
             initial_mic_gain,
             cfg.audio.voice_processing,
+            cfg.audio.ai_noise_suppression,
             cfg.audio.noise_gate_enabled,
             cfg.audio.noise_gate_threshold_db,
             cfg.output.multitrack_audio,
@@ -3504,6 +4048,7 @@ impl MiduliveWindowsShell {
                 fallback.set_system_gain(initial_sys_gain);
                 fallback.set_mic_gain(initial_mic_gain);
                 fallback.voice_processing = cfg.audio.voice_processing;
+                fallback.ai_noise_suppression = cfg.audio.ai_noise_suppression;
                 fallback.set_noise_gate(
                     cfg.audio.noise_gate_enabled,
                     cfg.audio.noise_gate_threshold_db,
@@ -3552,7 +4097,7 @@ impl MiduliveWindowsShell {
             true
         });
 
-        let subs = vec![
+        let mut subs = vec![
             cx.subscribe(&mic_slider, |this: &mut Self, _, ev: &SliderEvent, cx| {
                 let pos = match ev {
                     SliderEvent::Change(v) | SliderEvent::Release(v) => v.start(),
@@ -3579,6 +4124,59 @@ impl MiduliveWindowsShell {
             }),
         ];
 
+        let destinations = load_destinations_from_config(&cfg);
+        let mut dest_server_inputs: HashMap<&'static str, Entity<InputState>> = HashMap::new();
+        let mut dest_key_inputs: HashMap<&'static str, Entity<InputState>> = HashMap::new();
+        for dest in &destinations {
+            let dest_id = dest.id;
+            let server_val = dest.server.clone();
+            let server_input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(server_val)
+                    .placeholder("rtmps://... o rtmp://...")
+            });
+            subs.push(cx.subscribe(
+                &server_input,
+                move |this: &mut Self, input, ev: &InputEvent, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        let val = input.read(cx).value().trim().to_string();
+                        if let Some(d) = this.destinations.iter_mut().find(|d| d.id == dest_id)
+                            && d.server != val
+                        {
+                            d.server = val;
+                            persist_shell_config(&this.state, &this.destinations, this.language);
+                            cx.notify();
+                        }
+                    }
+                },
+            ));
+            dest_server_inputs.insert(dest_id, server_input);
+
+            let key_val = dest.key.clone();
+            let key_input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(key_val)
+                    .placeholder(tr("Clave de emisión (Stream Key)", "Stream Key"))
+                    .masked(true)
+            });
+            subs.push(cx.subscribe(
+                &key_input,
+                move |this: &mut Self, input, ev: &InputEvent, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        let val = input.read(cx).value().trim().to_string();
+                        if let Some(d) = this.destinations.iter_mut().find(|d| d.id == dest_id)
+                            && d.key != val
+                        {
+                            d.key = val;
+                            persist_shell_config(&this.state, &this.destinations, this.language);
+                            cx.notify();
+                        }
+                    }
+                },
+            ));
+            dest_key_inputs.insert(dest_id, key_input);
+        }
+
         let poll_task = cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(UI_POLL_INTERVAL).await;
@@ -3598,7 +4196,9 @@ impl MiduliveWindowsShell {
             state,
             engine,
             scenes,
-            destinations: default_destinations(),
+            destinations,
+            dest_server_inputs,
+            dest_key_inputs,
             language,
             image_layer_cache: HashMap::new(),
             last_revision: 0,
@@ -3788,7 +4388,7 @@ impl MiduliveWindowsShell {
     fn set_video_resolution(&mut self, width: u32, height: u32, use_native: bool, cx: &mut Context<Self>) {
         if self.state.set_video_resolution(width, height, use_native) {
             self.send_cmd(EngineCommand::SetVideoConfig(self.state.video));
-            persist_shell_config(&self.state, self.language);
+            persist_shell_config(&self.state, &self.destinations, self.language);
             cx.notify();
         }
     }
@@ -3796,7 +4396,7 @@ impl MiduliveWindowsShell {
     fn set_video_fps(&mut self, fps: u32, cx: &mut Context<Self>) {
         if self.state.set_video_fps(fps) {
             self.send_cmd(EngineCommand::SetVideoConfig(self.state.video));
-            persist_shell_config(&self.state, self.language);
+            persist_shell_config(&self.state, &self.destinations, self.language);
             cx.notify();
         }
     }
@@ -3804,7 +4404,7 @@ impl MiduliveWindowsShell {
     fn set_video_bitrate_kbps(&mut self, kbps: u32, cx: &mut Context<Self>) {
         if self.state.set_video_bitrate_kbps(kbps) {
             self.send_cmd(EngineCommand::SetVideoConfig(self.state.video));
-            persist_shell_config(&self.state, self.language);
+            persist_shell_config(&self.state, &self.destinations, self.language);
             cx.notify();
         }
     }
@@ -3822,7 +4422,7 @@ impl MiduliveWindowsShell {
     fn set_video_hevc(&mut self, hevc: bool, cx: &mut Context<Self>) {
         if self.state.set_video_hevc(hevc) {
             self.send_cmd(EngineCommand::SetVideoConfig(self.state.video));
-            persist_shell_config(&self.state, self.language);
+            persist_shell_config(&self.state, &self.destinations, self.language);
             cx.notify();
         }
     }
@@ -3834,14 +4434,14 @@ impl MiduliveWindowsShell {
         let next = !self.state.multitrack_audio;
         self.state.multitrack_audio = next;
         self.send_cmd(EngineCommand::SetMultitrackAudio(next));
-        persist_shell_config(&self.state, self.language);
+        persist_shell_config(&self.state, &self.destinations, self.language);
         cx.notify();
     }
 
     fn set_audio_bitrate_kbps(&mut self, kbps: u32, cx: &mut Context<Self>) {
         if self.state.set_audio_bitrate_kbps(kbps) {
             self.send_cmd(EngineCommand::SetVideoConfig(self.state.video));
-            persist_shell_config(&self.state, self.language);
+            persist_shell_config(&self.state, &self.destinations, self.language);
             cx.notify();
         }
     }
@@ -3858,14 +4458,14 @@ impl MiduliveWindowsShell {
                 s.set_value(kbps, window, cx);
             });
             self.send_cmd(EngineCommand::SetVideoConfig(self.state.video));
-            persist_shell_config(&self.state, self.language);
+            persist_shell_config(&self.state, &self.destinations, self.language);
             cx.notify();
         }
     }
 
     fn toggle_pause_preview_on_record(&mut self, cx: &mut Context<Self>) {
         self.state.pause_preview_on_record = !self.state.pause_preview_on_record;
-        persist_shell_config(&self.state, self.language);
+        persist_shell_config(&self.state, &self.destinations, self.language);
         cx.notify();
     }
 
@@ -3873,7 +4473,7 @@ impl MiduliveWindowsShell {
         if self.language != language {
             self.language = language;
             i18n::apply(language);
-            persist_shell_config(&self.state, self.language);
+            persist_shell_config(&self.state, &self.destinations, self.language);
             cx.notify();
         }
     }
@@ -3894,13 +4494,21 @@ impl MiduliveWindowsShell {
 
     fn toggle_destination(&mut self, id: &'static str, enabled: bool, cx: &mut Context<Self>) {
         let mut needs_vertical = false;
+        let mut live_dest: Option<Destination> = None;
         if let Some(dest) = self.destinations.iter_mut().find(|d| d.id == id) {
             dest.enabled = enabled;
             needs_vertical = dest.vertical && enabled;
+            live_dest = Some(dest.to_config_dest());
         }
         if needs_vertical && !self.show_vertical {
             self.show_vertical = true;
             self.sync_layers_to_engine();
+        }
+        persist_shell_config(&self.state, &self.destinations, self.language);
+        if self.state.is_streaming()
+            && let Some(dest) = live_dest
+        {
+            self.send_cmd(EngineCommand::SetStreamDestination { dest, enabled });
         }
         cx.notify();
     }
@@ -3916,7 +4524,7 @@ impl MiduliveWindowsShell {
         let next = !self.state.system_audio_enabled;
         self.state.set_system_audio_enabled(next);
         self.send_cmd(EngineCommand::SetSystemAudioEnabled(next));
-        persist_shell_config(&self.state, self.language);
+        persist_shell_config(&self.state, &self.destinations, self.language);
         cx.notify();
     }
 
@@ -3924,21 +4532,21 @@ impl MiduliveWindowsShell {
         let next = !self.state.mic_enabled;
         self.state.set_mic_enabled(next);
         self.send_cmd(EngineCommand::SetMicEnabled(next));
-        persist_shell_config(&self.state, self.language);
+        persist_shell_config(&self.state, &self.destinations, self.language);
         cx.notify();
     }
 
     fn set_system_gain(&mut self, gain: f32, cx: &mut Context<Self>) {
         self.state.set_system_gain(gain);
         self.send_cmd(EngineCommand::SetSystemGain(self.state.system_gain));
-        persist_shell_config(&self.state, self.language);
+        persist_shell_config(&self.state, &self.destinations, self.language);
         cx.notify();
     }
 
     fn set_mic_gain(&mut self, gain: f32, cx: &mut Context<Self>) {
         self.state.set_mic_gain(gain);
         self.send_cmd(EngineCommand::SetMicGain(self.state.mic_gain));
-        persist_shell_config(&self.state, self.language);
+        persist_shell_config(&self.state, &self.destinations, self.language);
         cx.notify();
     }
 
@@ -4519,7 +5127,15 @@ impl MiduliveWindowsShell {
         let next = !self.state.voice_processing;
         self.state.voice_processing = next;
         self.send_cmd(EngineCommand::SetVoiceProcessing(next));
-        persist_shell_config(&self.state, self.language);
+        persist_shell_config(&self.state, &self.destinations, self.language);
+        cx.notify();
+    }
+
+    fn toggle_ai_noise_suppression(&mut self, cx: &mut Context<Self>) {
+        let next = !self.state.ai_noise_suppression;
+        self.state.ai_noise_suppression = next;
+        self.send_cmd(EngineCommand::SetAiNoiseSuppression(next));
+        persist_shell_config(&self.state, &self.destinations, self.language);
         cx.notify();
     }
 
@@ -4530,7 +5146,7 @@ impl MiduliveWindowsShell {
             enabled: self.state.noise_gate_enabled,
             threshold_db: self.state.noise_gate_threshold_db,
         });
-        persist_shell_config(&self.state, self.language);
+        persist_shell_config(&self.state, &self.destinations, self.language);
         cx.notify();
     }
 
@@ -4540,7 +5156,7 @@ impl MiduliveWindowsShell {
             enabled: self.state.noise_gate_enabled,
             threshold_db: self.state.noise_gate_threshold_db,
         });
-        persist_shell_config(&self.state, self.language);
+        persist_shell_config(&self.state, &self.destinations, self.language);
         cx.notify();
     }
 
@@ -4556,7 +5172,7 @@ impl MiduliveWindowsShell {
         if self.state.selected_mic_device_id != device_id {
             self.state.selected_mic_device_id = device_id.clone();
             self.send_cmd(EngineCommand::SelectMicDevice(device_id));
-            persist_shell_config(&self.state, self.language);
+            persist_shell_config(&self.state, &self.destinations, self.language);
             cx.notify();
         }
     }
@@ -4585,7 +5201,7 @@ impl MiduliveWindowsShell {
                     let free = free_space_bytes(Path::new(&dir));
                     if shell.state.set_output_dir(dir.clone(), free) {
                         shell.send_cmd(EngineCommand::SetOutputDir(dir));
-                        persist_shell_config(&shell.state, shell.language);
+                        persist_shell_config(&shell.state, &shell.destinations, shell.language);
                         cx.notify();
                     }
                 });
@@ -4620,6 +5236,38 @@ impl MiduliveWindowsShell {
                 cx.notify();
             }
             RecordingPhase::Stopping => {}
+        }
+    }
+
+    fn toggle_streaming(&mut self, cx: &mut Context<Self>) {
+        match self.state.stream_phase {
+            StreamPhase::Idle => {
+                let active_dests: Vec<Destination> = self
+                    .destinations
+                    .iter()
+                    .filter(|d| d.enabled && d.is_configured())
+                    .map(DestinationItem::to_config_dest)
+                    .collect();
+                if active_dests.is_empty() {
+                    self.state.last_error = Some(
+                        tr(
+                            "Activa y configura al menos un destino en Ajustes → Destinos / Stream.",
+                            "Enable and configure at least one destination in Settings → Destinations / Stream.",
+                        )
+                        .to_string(),
+                    );
+                    self.open_settings_tab(SettingsTab::Stream, cx);
+                    return;
+                }
+                self.state.last_error = None;
+                self.send_cmd(EngineCommand::StartStreaming(active_dests));
+                cx.notify();
+            }
+            StreamPhase::Live => {
+                self.send_cmd(EngineCommand::StopStreaming);
+                cx.notify();
+            }
+            StreamPhase::Stopping => {}
         }
     }
 }
@@ -5399,6 +6047,182 @@ impl Render for MiduliveWindowsShell {
                             h_flex().gap_2().children(fps_pills),
                         ))
                 }
+                SettingsTab::Stream => {
+                    let is_streaming_now = self.state.stream_phase != StreamPhase::Idle;
+                    let dest_cards = self.destinations.iter().enumerate().map(|(ix, dest)| {
+                        let dest_id = dest.id;
+                        let enabled = dest.enabled;
+                        let configured = dest.is_configured();
+                        let live = self
+                            .state
+                            .dest_statuses
+                            .iter()
+                            .find(|s| s.dest_id == dest.dest_id);
+                        let (badge_text, badge_color) = if let Some(st) = live {
+                            match &st.state {
+                                DestState::Connecting => {
+                                    (tr("Conectando...", "Connecting...").to_string(), palette::warn())
+                                }
+                                DestState::Live => (
+                                    format!("{} · {} kbps", tr("En vivo", "Live"), st.kbps),
+                                    palette::live(),
+                                ),
+                                DestState::Reconnecting { attempt, .. } => (
+                                    format!("{} #{attempt}", tr("Reconectando", "Reconnecting")),
+                                    palette::warn(),
+                                ),
+                                DestState::Failed(_) => {
+                                    (tr("Error", "Failed").to_string(), palette::live())
+                                }
+                                DestState::Stopped => {
+                                    (tr("Detenido", "Stopped").to_string(), theme.muted_foreground)
+                                }
+                            }
+                        } else if configured {
+                            (tr("Listo", "Ready").to_string(), palette::ok())
+                        } else {
+                            (
+                                tr("Falta clave", "Key missing").to_string(),
+                                theme.muted_foreground,
+                            )
+                        };
+
+                        let server_input = self.dest_server_inputs.get(dest_id).cloned();
+                        let key_input = self.dest_key_inputs.get(dest_id).cloned();
+
+                        v_flex()
+                            .p_3()
+                            .gap_2p5()
+                            .rounded(theme.radius)
+                            .bg(palette::panel())
+                            .border_1()
+                            .border_color(if enabled && configured {
+                                palette::accent().opacity(0.6)
+                            } else {
+                                theme.border
+                            })
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(img(dest.logo_path).flex_none().size(px(18.)))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.5))
+                                                    .font_semibold()
+                                                    .text_color(theme.foreground)
+                                                    .child(if dest.platform == Platform::Custom {
+                                                        tr("RTMP personalizado", "Custom RTMP")
+                                                    } else {
+                                                        dest.name
+                                                    }),
+                                            )
+                                            .when(dest.vertical, |el| {
+                                                el.child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py(px(1.))
+                                                        .rounded(px(4.))
+                                                        .bg(palette::accent().opacity(0.18))
+                                                        .text_color(palette::accent())
+                                                        .text_size(px(10.5))
+                                                        .font_semibold()
+                                                        .child("Vertical"),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py(px(1.))
+                                                    .rounded(px(4.))
+                                                    .bg(badge_color.opacity(0.16))
+                                                    .text_color(badge_color)
+                                                    .text_size(px(10.5))
+                                                    .font_semibold()
+                                                    .font_features(tabular_figures())
+                                                    .child(badge_text),
+                                            ),
+                                    )
+                                    .child(
+                                        Switch::new(SharedString::from(format!(
+                                            "settings-dest-switch-{ix}"
+                                        )))
+                                        .small()
+                                        .checked(enabled)
+                                        .on_change(cx.listener(move |this, on: &bool, _, cx| {
+                                            this.toggle_destination(dest_id, *on, cx);
+                                        })),
+                                    ),
+                            )
+                            .when_some(server_input, |el, inp| {
+                                el.child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(tr("URL del servidor RTMP", "RTMP server URL")),
+                                        )
+                                        .child(Input::new(&inp).small().disabled(is_streaming_now)),
+                                )
+                            })
+                            .when_some(key_input, |el, inp| {
+                                el.child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(tr("Clave de emisión (Stream Key)", "Stream key")),
+                                        )
+                                        .child(
+                                            Input::new(&inp)
+                                                .small()
+                                                .mask_toggle()
+                                                .disabled(is_streaming_now),
+                                        ),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(dest.platform.hint()),
+                            )
+                    });
+
+                    v_flex()
+                        .gap_4()
+                        .child(
+                            h_flex()
+                                .px_3()
+                                .py_2()
+                                .gap_2()
+                                .items_center()
+                                .rounded(theme.radius)
+                                .bg(palette::accent().opacity(0.10))
+                                .border_1()
+                                .border_color(palette::accent().opacity(0.30))
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .child(AppIcon::Radio.icon().small().text_color(palette::accent()))
+                                .child(tr(
+                                    "Un solo encode hardware alimenta todos los destinos RTMP y la grabación MP4 simultáneamente. Si algún destino no admite HEVC, RTMP usa H.264 automáticamente.",
+                                    "A single hardware encode feeds all RTMP destinations and MP4 recording simultaneously. If any destination lacks HEVC support, RTMP uses H.264 automatically.",
+                                )),
+                        )
+                        .child(settings_group(
+                            tr("Destinos de emisión (RTMP / RTMPS)", "Streaming destinations (RTMP / RTMPS)"),
+                            v_flex().gap_3().children(dest_cards),
+                        ))
+                }
                 SettingsTab::Recording => {
                     let is_simple = self.settings_mode == SettingsMode::Simple;
                     let pause_on_rec = self.state.pause_preview_on_record;
@@ -6125,8 +6949,8 @@ impl Render for MiduliveWindowsShell {
                                                     .text_size(px(13.))
                                                     .text_color(theme.muted_foreground)
                                                     .child(tr(
-                                                        "Rango: 2,000 – 30,000 kbps",
-                                                        "Range: 2,000 – 30,000 kbps",
+                                                        "Rango: 2,000 – 50,000 kbps",
+                                                        "Range: 2,000 – 50,000 kbps",
                                                     )),
                                             )
                                             .child(
@@ -6422,6 +7246,45 @@ impl Render for MiduliveWindowsShell {
                                                 .checked(self.state.voice_processing)
                                                 .on_change(cx.listener(|this, _, _, cx| {
                                                     this.toggle_voice_processing(cx);
+                                                })),
+                                        ),
+                                )
+                                .child(div().h(px(1.)).bg(theme.border))
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_3()
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.5))
+                                                        .font_medium()
+                                                        .text_color(theme.foreground)
+                                                        .child(tr(
+                                                            "Supresión de ruido IA (RNNoise)",
+                                                            "AI Noise Suppression (RNNoise)",
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(tr(
+                                                            "Red neuronal en tiempo real a 48 kHz (~1% CPU, 0% GPU). Elimina ventiladores, estática y teclado incluso mientras hablas.",
+                                                            "Real-time 48 kHz neural denoiser (~1% CPU, 0% GPU). Removes fans, static, and keyboard even while speaking.",
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            Switch::new("toggle-ai-noise-suppression")
+                                                .checked(self.state.ai_noise_suppression)
+                                                .disabled(!self.state.voice_processing)
+                                                .on_change(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_ai_noise_suppression(cx);
                                                 })),
                                         ),
                                 )
@@ -7491,15 +8354,54 @@ impl Render for MiduliveWindowsShell {
         let dest_rows = self.destinations.iter().enumerate().map(|(ix, dest)| {
             let dest_id = dest.id;
             let enabled = dest.enabled;
-            let status_text = if enabled {
-                tr("Listo · RTMP Fase 4", "Ready · RTMP Phase 4")
+            let configured = dest.is_configured();
+            let live_st = self
+                .state
+                .dest_statuses
+                .iter()
+                .find(|s| s.dest_id == dest.dest_id);
+            let (status_text, status_color) = if let Some(st) = live_st {
+                match &st.state {
+                    DestState::Connecting => (
+                        tr("Conectando...", "Connecting...").to_string(),
+                        palette::warn(),
+                    ),
+                    DestState::Live => (
+                        format!("{} · {} kbps", tr("En vivo", "Live"), st.kbps),
+                        palette::live(),
+                    ),
+                    DestState::Reconnecting { attempt, .. } => (
+                        format!("{} #{attempt}", tr("Reconectando", "Reconnecting")),
+                        palette::warn(),
+                    ),
+                    DestState::Failed(err) => (
+                        format!("{}: {err}", tr("Error", "Failed")),
+                        palette::live(),
+                    ),
+                    DestState::Stopped => (
+                        tr("Detenido", "Stopped").to_string(),
+                        theme.muted_foreground,
+                    ),
+                }
+            } else if configured {
+                (
+                    tr("Listo", "Ready").to_string(),
+                    if enabled {
+                        palette::ok()
+                    } else {
+                        theme.muted_foreground
+                    },
+                )
             } else {
-                tr("Falta la clave de emisión", "Stream key missing")
+                (
+                    tr("Falta la clave de emisión", "Stream key missing").to_string(),
+                    theme.muted_foreground,
+                )
             };
-            let status_color = if enabled {
-                palette::ok()
+            let display_name = if dest.platform == Platform::Custom {
+                tr("RTMP personalizado", "Custom RTMP")
             } else {
-                theme.muted_foreground
+                dest.name
             };
 
             h_flex()
@@ -7534,7 +8436,7 @@ impl Render for MiduliveWindowsShell {
                                                 .font_medium()
                                                 .truncate()
                                                 .text_color(theme.foreground)
-                                                .child(dest.name),
+                                                .child(display_name),
                                         )
                                         .when(dest.vertical, |el| {
                                             el.child(
@@ -7555,6 +8457,7 @@ impl Render for MiduliveWindowsShell {
                                     div()
                                         .text_xs()
                                         .truncate()
+                                        .font_features(tabular_figures())
                                         .text_color(status_color)
                                         .child(status_text),
                                 ),
@@ -7576,24 +8479,13 @@ impl Render for MiduliveWindowsShell {
             h_flex()
                 .gap_0p5()
                 .child(
-                    Button::new("dest-pages")
-                        .ghost()
-                        .xsmall()
-                        .icon(Icon::default().path("icons/globe.svg"))
-                        .disabled(true)
-                        .tooltip(tr(
-                            "Páginas de destinos (próximamente en Fase 4)",
-                            "Destination pages (coming soon in Phase 4)",
-                        )),
-                )
-                .child(
                     Button::new("dest-config")
                         .ghost()
                         .xsmall()
                         .icon(IconName::Settings2)
-                        .tooltip(tr("Configurar salida y destinos", "Configure output & destinations"))
+                        .tooltip(tr("Configurar destinos y claves RTMP", "Configure destinations & RTMP keys"))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_settings_tab(SettingsTab::Recording, cx);
+                            this.open_settings_tab(SettingsTab::Stream, cx);
                         })),
                 ),
             v_flex()
@@ -7606,25 +8498,29 @@ impl Render for MiduliveWindowsShell {
         );
 
         // --- Columna 5: CONTROLES (1:1 con src/ui/main_view.rs) ---
-        let stream_btn = div()
-            .id("toggle-stream")
-            .w_full()
-            .h_9()
-            .px_3()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(palette::accent().opacity(0.55))
-            .bg(palette::accent().opacity(0.16))
-            .opacity(0.65)
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .text_size(px(13.5))
-            .font_medium()
-            .text_color(gpui_kit::white())
-            .child(AppIcon::Radio.icon().small())
-            .child(tr("Iniciar transmisión", "Start streaming"));
+        let is_streaming = self.state.stream_phase == StreamPhase::Live;
+        let is_stream_stopping = self.state.stream_phase == StreamPhase::Stopping;
+        let stream_btn = if is_streaming {
+            Button::new("toggle-stream")
+                .w_full()
+                .danger()
+                .icon(Icon::new(IconName::Square))
+                .label(tr("Detener transmisión", "Stop streaming"))
+        } else if is_stream_stopping {
+            Button::new("toggle-stream")
+                .w_full()
+                .outline()
+                .disabled(true)
+                .icon(AppIcon::Radio.icon())
+                .label(tr("Deteniendo...", "Stopping..."))
+        } else {
+            Button::new("toggle-stream")
+                .w_full()
+                .primary()
+                .icon(AppIcon::Radio.icon())
+                .label(tr("Iniciar transmisión", "Start streaming"))
+        }
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_streaming(cx)));
 
         let record_btn = if is_recording {
             Button::new("toggle-record")
@@ -7686,11 +8582,58 @@ impl Render for MiduliveWindowsShell {
                 .child(text)
         };
 
+        let stream_duration_text = format_duration_hms(self.state.stream_elapsed_secs);
         let status_left = if let Some(err) = self.state.last_error.as_ref() {
             status_item(
                 Icon::new(IconName::TriangleAlert),
                 div().child(format!("Error: {err}")).into_any_element(),
                 palette::live(),
+            )
+        } else if is_streaming && is_recording {
+            h_flex()
+                .gap_3()
+                .items_center()
+                .child(status_item(
+                    AppIcon::Radio.icon(),
+                    steady(
+                        format!(
+                            "LIVE {stream_duration_text} · {} kbps · {} drop",
+                            self.state.stream_kbps, self.state.stream_dropped_frames
+                        ),
+                        "LIVE 00:00:00 · 00000 kbps · 000 drop",
+                    )
+                    .into_any_element(),
+                    palette::live(),
+                ))
+                .child(status_item(
+                    AppIcon::Record.icon(),
+                    steady(
+                        format!("REC {duration_text} · {size_text}"),
+                        "REC 00:00:00 · 000.0 MB",
+                    )
+                    .into_any_element(),
+                    palette::accent(),
+                ))
+        } else if is_streaming {
+            status_item(
+                AppIcon::Radio.icon(),
+                steady(
+                    format!(
+                        "LIVE {stream_duration_text} · {} kbps · {} drop",
+                        self.state.stream_kbps, self.state.stream_dropped_frames
+                    ),
+                    "LIVE 00:00:00 · 00000 kbps · 000 drop",
+                )
+                .into_any_element(),
+                palette::live(),
+            )
+        } else if is_stream_stopping {
+            status_item(
+                AppIcon::Radio.icon(),
+                div()
+                    .child(tr("Cerrando transmisión RTMP...", "Closing RTMP stream..."))
+                    .into_any_element(),
+                palette::accent(),
             )
         } else if is_recording {
             status_item(
@@ -9737,8 +10680,8 @@ mod tests {
             "Segoe UI"
         );
 
-        // 1b. Simple presets (Gaming / Valorant, Balanced, HighQuality, Light) apply exact targets.
-        assert_eq!(VIDEO_BITRATE_MAX_KBPS, 30_000);
+        // 1b. Simple presets (Gaming / Valorant, Balanced, HighQuality, UltraYouTube, MaxEditing, Light) apply exact targets.
+        assert_eq!(VIDEO_BITRATE_MAX_KBPS, 50_000);
         let mut preset_st = GpuiRecorderState::new(
             "Test GPU".to_string(),
             sample_displays(),
@@ -9785,6 +10728,30 @@ mod tests {
                 preset_st.video.video_bitrate_kbps,
             ),
             (1920, 1080, 60, 20_000)
+        );
+
+        assert!(preset_st.apply_simple_preset(SimpleOutputPreset::UltraYouTube));
+        assert_eq!(
+            (
+                preset_st.video.width,
+                preset_st.video.height,
+                preset_st.video.fps,
+                preset_st.video.video_bitrate_kbps,
+                preset_st.video.hevc,
+            ),
+            (1920, 1080, 60, 25_000, true)
+        );
+
+        assert!(preset_st.apply_simple_preset(SimpleOutputPreset::MaxEditing));
+        assert_eq!(
+            (
+                preset_st.video.width,
+                preset_st.video.height,
+                preset_st.video.fps,
+                preset_st.video.video_bitrate_kbps,
+                preset_st.video.hevc,
+            ),
+            (2560, 1440, 60, 40_000, true)
         );
 
         assert!(preset_st.apply_simple_preset(SimpleOutputPreset::Light));
@@ -9863,9 +10830,9 @@ mod tests {
         assert!(!st.set_video_bitrate_kbps(6_000));
         assert!(!st.set_audio_bitrate_kbps(128));
 
-        // 3. Clean destinations list matches original platforms (3 horizontal + 2 vertical).
+        // 3. Clean destinations list matches all 6 platforms (4 horizontal incl. Custom RTMP + 2 vertical).
         let dests = default_destinations();
-        assert_eq!(dests.len(), 5);
+        assert_eq!(dests.len(), 6);
         assert_eq!(dests.iter().filter(|d| d.vertical).count(), 2);
         let assets = AppAssets;
         for d in &dests {
@@ -9875,6 +10842,7 @@ mod tests {
                 d.name
             );
         }
+        assert!(super::SettingsTab::ALL.contains(&super::SettingsTab::Stream));
 
         // 4. Val-Live rebrand assets, About tab, and mandatory NOTICE.md attribution.
         assert!(

@@ -16,6 +16,7 @@ dirs = "7.0.0"
 getrandom = "0.3"
 gpui-kit = "0.10.0"
 log = "0.4.35"
+nnnoiseless = "0.5"
 parking_lot = "0.13.0"
 platform = { package = "midulive-platform", path = "crates/platform" }
 rustls = "0.23"
