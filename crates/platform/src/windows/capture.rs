@@ -350,6 +350,11 @@ pub struct DesktopCapture {
     vertical_layers: Vec<LayerSpec>,
     vertical_bgra_output: Option<ID3D11Texture2D>,
     vertical_bgra_rtv: Option<ID3D11RenderTargetView>,
+    vertical_nv12_output: Option<ID3D11Texture2D>,
+    vertical_vp_enum: Option<ID3D11VideoProcessorEnumerator>,
+    vertical_processor: Option<ID3D11VideoProcessor>,
+    vertical_vp_in_view: Option<ID3D11VideoProcessorInputView>,
+    vertical_vp_out_view: Option<ID3D11VideoProcessorOutputView>,
     camera_slots: HashMap<String, CameraSlot>,
     window_slots: HashMap<u64, WindowSlot>,
     live_textures: LiveTextureMap,
@@ -603,6 +608,11 @@ impl DesktopCapture {
             vertical_layers: Vec::new(),
             vertical_bgra_output: None,
             vertical_bgra_rtv: None,
+            vertical_nv12_output: None,
+            vertical_vp_enum: None,
+            vertical_processor: None,
+            vertical_vp_in_view: None,
+            vertical_vp_out_view: None,
             camera_slots: HashMap::new(),
             window_slots: HashMap::new(),
             live_textures: HashMap::new(),
@@ -904,6 +914,186 @@ impl DesktopCapture {
         self.vertical_bgra_output = Some(tex);
         self.vertical_bgra_rtv = Some(rtv);
         Ok(())
+    }
+
+    fn ensure_vertical_nv12_target(&mut self) -> Result<(), String> {
+        self.ensure_vertical_target()?;
+        if self.vertical_nv12_output.is_some()
+            && self.vertical_processor.is_some()
+            && self.vertical_vp_in_view.is_some()
+            && self.vertical_vp_out_view.is_some()
+        {
+            return Ok(());
+        }
+        let bgra_tex = self
+            .vertical_bgra_output
+            .as_ref()
+            .ok_or_else(|| "vertical_bgra_output not initialized".to_string())?;
+        let video_device: ID3D11VideoDevice = self
+            .device
+            .cast()
+            .map_err(|e| format!("ID3D11Device -> ID3D11VideoDevice failed: {e}"))?;
+
+        let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
+            InputWidth: VERTICAL_WIDTH,
+            InputHeight: VERTICAL_HEIGHT,
+            OutputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
+            OutputWidth: VERTICAL_WIDTH,
+            OutputHeight: VERTICAL_HEIGHT,
+            Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
+        };
+        // SAFETY: `video_device` es COM válido; crea enumerador 1:1 1080×1920.
+        let enumerator = unsafe {
+            video_device
+                .CreateVideoProcessorEnumerator(&content_desc)
+                .map_err(|e| format!("CreateVideoProcessorEnumerator(vertical) failed: {e}"))?
+        };
+        // SAFETY: Crea el procesador de vídeo hardware índice 0 para BGRA → NV12 vertical.
+        let processor = unsafe {
+            video_device
+                .CreateVideoProcessor(&enumerator, 0)
+                .map_err(|e| format!("CreateVideoProcessor(vertical) failed: {e}"))?
+        };
+        let full_rect = RECT {
+            left: 0,
+            top: 0,
+            right: VERTICAL_WIDTH as i32,
+            bottom: VERTICAL_HEIGHT as i32,
+        };
+        // SAFETY: `self.video_context` y `processor` son COM válidos; rectángulos 1:1.
+        unsafe {
+            self.video_context
+                .VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&full_rect));
+            self.video_context
+                .VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&full_rect));
+            self.video_context
+                .VideoProcessorSetOutputTargetRect(&processor, true, Some(&full_rect));
+        }
+        configure_video_processor_color_space(&self.video_context, &processor);
+
+        let nv12_desc = D3D11_TEXTURE2D_DESC {
+            Width: VERTICAL_WIDTH,
+            Height: VERTICAL_HEIGHT,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut nv12_tex: Option<ID3D11Texture2D> = None;
+        // SAFETY: `self.device` es COM válido; asigna textura NV12 1080×1920 en VRAM.
+        unsafe {
+            self.device
+                .CreateTexture2D(&nv12_desc, None, Some(&mut nv12_tex))
+                .map_err(|e| format!("CreateTexture2D(vertical NV12) failed: {e}"))?;
+        }
+        let nv12_tex =
+            nv12_tex.ok_or_else(|| "CreateTexture2D(vertical NV12) returned null".to_string())?;
+
+        let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+            },
+        };
+        let mut out_view: Option<ID3D11VideoProcessorOutputView> = None;
+        // SAFETY: `nv12_tex` tiene `D3D11_BIND_RENDER_TARGET` y coincide con `enumerator`.
+        unsafe {
+            video_device
+                .CreateVideoProcessorOutputView(
+                    &nv12_tex,
+                    &enumerator,
+                    &out_view_desc,
+                    Some(&mut out_view),
+                )
+                .map_err(|e| format!("CreateVideoProcessorOutputView(vertical NV12) failed: {e}"))?;
+        }
+        let out_view = out_view
+            .ok_or_else(|| "CreateVideoProcessorOutputView(vertical NV12) returned null".to_string())?;
+
+        let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPIV {
+                    MipSlice: 0,
+                    ArraySlice: 0,
+                },
+            },
+        };
+        let mut in_view: Option<ID3D11VideoProcessorInputView> = None;
+        // SAFETY: `bgra_tex` es `B8G8R8A8_UNORM` 1080×1920 y coincide con `enumerator`.
+        unsafe {
+            video_device
+                .CreateVideoProcessorInputView(
+                    bgra_tex,
+                    &enumerator,
+                    &in_view_desc,
+                    Some(&mut in_view),
+                )
+                .map_err(|e| format!("CreateVideoProcessorInputView(vertical BGRA) failed: {e}"))?;
+        }
+        let in_view = in_view
+            .ok_or_else(|| "CreateVideoProcessorInputView(vertical BGRA) returned null".to_string())?;
+
+        self.vertical_nv12_output = Some(nv12_tex);
+        self.vertical_vp_enum = Some(enumerator);
+        self.vertical_processor = Some(processor);
+        self.vertical_vp_in_view = Some(in_view);
+        self.vertical_vp_out_view = Some(out_view);
+        Ok(())
+    }
+
+    /// Convierte 1:1 en GPU (`BT.709`) la textura vertical compuesta (`1080×1920` BGRA) a NV12
+    /// y devuelve la textura NV12 en VRAM lista para codificación hardware zero-copy.
+    pub fn convert_vertical_to_nv12(&mut self) -> Result<&ID3D11Texture2D, String> {
+        self.ensure_vertical_nv12_target()?;
+        let in_view = self
+            .vertical_vp_in_view
+            .as_ref()
+            .ok_or_else(|| "vertical_vp_in_view missing".to_string())?
+            .clone();
+        let out_view = self
+            .vertical_vp_out_view
+            .as_ref()
+            .ok_or_else(|| "vertical_vp_out_view missing".to_string())?;
+        let proc = self
+            .vertical_processor
+            .as_ref()
+            .ok_or_else(|| "vertical_processor missing".to_string())?;
+
+        let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: true.into(),
+            OutputIndex: 0,
+            InputFrameOrField: 0,
+            PastFrames: 0,
+            FutureFrames: 0,
+            ppPastSurfaces: std::ptr::null_mut(),
+            pInputSurface: std::mem::ManuallyDrop::new(Some(in_view)),
+            ppFutureSurfaces: std::ptr::null_mut(),
+            ppPastSurfacesRight: std::ptr::null_mut(),
+            pInputSurfaceRight: std::mem::ManuallyDrop::new(None),
+            ppFutureSurfacesRight: std::ptr::null_mut(),
+        };
+        let mut streams = [stream];
+
+        // SAFETY: `VideoProcessorBlt` convierte 1:1 `vertical_bgra_output` → `vertical_nv12_output` en GPU.
+        let res = unsafe {
+            self.video_context
+                .VideoProcessorBlt(proc, out_view, 0, &streams)
+                .map_err(|e| format!("VideoProcessorBlt(vertical NV12) failed: {e}"))
+        };
+        // SAFETY: Liberamos el `ManuallyDrop` de `pInputSurface` para evitar fuga COM.
+        let _ = unsafe { std::mem::ManuallyDrop::take(&mut streams[0].pInputSurface) };
+        res?;
+        self.vertical_nv12_output
+            .as_ref()
+            .ok_or_else(|| "vertical_nv12_output missing".to_string())
     }
 
     /// Re-compone inmediatamente el último frame en VRAM con las capas/transformación actuales sin

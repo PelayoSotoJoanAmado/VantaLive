@@ -10,6 +10,7 @@
 //! imagen al compositor GPU Direct3D 11.
 
 use ::platform::windows::capture::CaptureScaleMode;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use tiny_skia::{
@@ -49,8 +50,30 @@ impl CanvasId {
     }
 }
 
+mod scale_mode_serde {
+    use ::platform::windows::capture::CaptureScaleMode;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(mode: &CaptureScaleMode, s: S) -> Result<S::Ok, S::Error> {
+        let label = match mode {
+            CaptureScaleMode::Fit => "Fit",
+            CaptureScaleMode::Fill => "Fill",
+        };
+        s.serialize_str(label)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<CaptureScaleMode, D::Error> {
+        let s = String::deserialize(d)?;
+        Ok(match s.as_str() {
+            "Fill" => CaptureScaleMode::Fill,
+            _ => CaptureScaleMode::Fit,
+        })
+    }
+}
+
 /// Transformación espacial y visual independiente por lienzo para una fuente.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LayerLayout {
     pub scale_x: f32,
     pub scale_y: f32,
@@ -59,6 +82,7 @@ pub struct LayerLayout {
     pub rotation: f32,
     pub corner_radius: f32,
     pub opacity: f32,
+    #[serde(with = "scale_mode_serde")]
     pub mode: CaptureScaleMode,
 }
 
@@ -199,7 +223,8 @@ pub const BACKGROUND_PRESETS: &[BackgroundPreset] = &[
 ];
 
 /// Estilo de fondo degradado del lienzo.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BackgroundStyle {
     pub top_left: [f32; 4],
     pub bottom_right: [f32; 4],
@@ -242,13 +267,15 @@ impl Default for BackgroundStyle {
 }
 
 /// Configuración de fuente de logotipo (SVG, PNG o JPEG; `None` usa el logo embebido).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LogoConfig {
     pub path: Option<PathBuf>,
 }
 
 /// Configuración de tarjeta de título / lower-third.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TitleConfig {
     pub heading: String,
     pub subtitle: String,
@@ -268,14 +295,15 @@ impl Default for TitleConfig {
 }
 
 /// Elemento individual de la lista de tareas del directo.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChecklistItem {
     pub text: String,
     pub done: bool,
 }
 
 /// Configuración de la tarjeta de checklist.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ChecklistConfig {
     pub heading: String,
     pub items: Vec<ChecklistItem>,
@@ -308,7 +336,7 @@ impl Default for ChecklistConfig {
 }
 
 /// Mensaje individual del overlay de chat.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub author: String,
     pub color: [u8; 4],
@@ -316,7 +344,8 @@ pub struct ChatMessage {
 }
 
 /// Configuración de la tarjeta de chat en pantalla.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ChatConfig {
     pub heading: String,
     pub messages: Vec<ChatMessage>,
@@ -353,7 +382,7 @@ impl Default for ChatConfig {
 }
 
 /// Tipo y configuración específica de cada fuente de una escena.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum SourceKind {
     Background(BackgroundStyle),
     Display { display_index: u32 },
@@ -444,17 +473,25 @@ pub struct RasterBuffer {
 }
 
 /// Elemento individual dentro de la lista **SOURCES** de una escena.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SourceItem {
     pub id: u64,
     pub name: String,
     pub kind: SourceKind,
     pub visible: bool,
     pub locked: bool,
+    #[serde(default)]
     pub layout_h: LayerLayout,
+    #[serde(default)]
     pub layout_v: LayerLayout,
+    #[serde(default = "default_content_version")]
     pub content_version: u64,
+    #[serde(skip)]
     pub cached_raster: Option<RasterBuffer>,
+}
+
+fn default_content_version() -> u64 {
+    1
 }
 
 impl SourceItem {
@@ -523,7 +560,7 @@ impl SourceItem {
 /// **SOURCES** de la UI) y `sources.last()` es la capa del fondo (`Background`).
 /// Para dibujar en GPU de atrás hacia adelante, iterar `scene.draw_order()`
 /// (`sources.iter().rev()`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Scene {
     pub id: u64,
     pub name: String,
@@ -548,13 +585,103 @@ impl Scene {
 }
 
 /// Gestor completo de escenas y fuentes del estudio.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SceneManager {
     pub scenes: Vec<Scene>,
+    #[serde(default)]
     pub active_scene: usize,
+    #[serde(default)]
     pub selected_source_id: Option<u64>,
+    #[serde(default = "default_next_id")]
     next_scene_id: u64,
+    #[serde(default = "default_next_id")]
     next_source_id: u64,
+}
+
+fn default_next_id() -> u64 {
+    1
+}
+
+/// Estado persistido de escenas de Windows (`windows-scenes.json`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PersistedWindowsScenes {
+    #[serde(default)]
+    pub show_vertical: bool,
+    pub manager: SceneManager,
+}
+
+impl SceneManager {
+    /// Sanitiza rangos, recalcula contadores de ID y regenera overlays tras cargar de disco.
+    pub fn sanitize_after_load(&mut self, fallback_display_index: u32) {
+        if self.scenes.is_empty() {
+            *self = Self::default_coding(fallback_display_index);
+            return;
+        }
+        self.active_scene = self.active_scene.min(self.scenes.len().saturating_sub(1));
+        let mut max_scene_id = 0u64;
+        let mut max_source_id = 0u64;
+        for scene in &mut self.scenes {
+            max_scene_id = max_scene_id.max(scene.id);
+            for src in &mut scene.sources {
+                max_source_id = max_source_id.max(src.id);
+                src.layout_h = src.layout_h.sanitized();
+                src.layout_v = src.layout_v.sanitized();
+                src.content_version = src.content_version.max(1);
+                src.cached_raster = None;
+                src.ensure_raster_fresh();
+            }
+        }
+        self.next_scene_id = self.next_scene_id.max(max_scene_id.saturating_add(1));
+        self.next_source_id = self.next_source_id.max(max_source_id.saturating_add(1));
+        let valid_selected = self
+            .selected_source_id
+            .is_some_and(|id| self.active_scene().source(id).is_some());
+        if !valid_selected {
+            self.selected_source_id = self
+                .active_scene()
+                .sources
+                .iter()
+                .find(|s| !matches!(s.kind, SourceKind::Background(_)))
+                .or_else(|| self.active_scene().sources.first())
+                .map(|s| s.id);
+        }
+    }
+}
+
+impl PersistedWindowsScenes {
+    /// Guarda atómicamente las escenas en `path` (`.tmp` → `rename`).
+    pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create_dir_all({}) failed: {e}", parent.display()))?;
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("serialize windows scenes failed: {e}"))?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, json)
+            .map_err(|e| format!("write({}) failed: {e}", tmp.display()))?;
+        // En Windows `rename` falla si el destino existe en algunas versiones/FS; eliminamos primero si hace falta.
+        if let Err(rename_err) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&tmp, path)
+                .map_err(|e| format!("rename({} -> {}) failed: {rename_err} / {e}", tmp.display(), path.display()))?;
+        }
+        Ok(())
+    }
+
+    /// Carga y sanitiza las escenas guardadas desde `path`.
+    pub fn load_from_path(path: &Path, fallback_display_index: u32) -> Option<Self> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        let mut parsed: Self = match serde_json::from_str(&raw) {
+            Ok(p) => p,
+            Err(err) => {
+                log::warn!("Could not parse persisted scenes ({}): {err}", path.display());
+                return None;
+            }
+        };
+        parsed.manager.sanitize_after_load(fallback_display_index);
+        Some(parsed)
+    }
 }
 
 impl SceneManager {
@@ -2279,5 +2406,41 @@ mod tests {
         assert!(win_h.scale_x > 0.6 && win_h.scale_x <= 1.0, "Window should fit cleanly");
         assert_eq!(win_h.mode, CaptureScaleMode::Fit);
         assert!(win_v.scale_x > 0.7 && win_v.scale_x <= 1.0);
+    }
+
+    #[test]
+    fn persisted_windows_scenes_round_trips_scenes_layouts_and_vertical_flag() {
+        let mut mgr = SceneManager::default_coding(0);
+        mgr.create_scene("Valorant", 0);
+        mgr.select_scene(1);
+        if let Some(src) = mgr.active_scene_mut().sources.first_mut() {
+            src.layout_h.scale_x = 0.75;
+            src.layout_h.offset_x = -0.25;
+            src.layout_v.scale_y = 0.88;
+            src.locked = true;
+        }
+        let persisted = PersistedWindowsScenes {
+            show_vertical: true,
+            manager: mgr,
+        };
+        let path = std::env::temp_dir().join(format!(
+            "val-live-scenes-test-{}.json",
+            std::process::id()
+        ));
+        persisted.save_to_path(&path).expect("save scenes json");
+
+        let loaded = PersistedWindowsScenes::load_from_path(&path, 0)
+            .expect("load scenes json");
+        let _ = std::fs::remove_file(&path);
+
+        assert!(loaded.show_vertical);
+        assert_eq!(loaded.manager.scenes.len(), 2);
+        assert_eq!(loaded.manager.active_scene, 1);
+        assert_eq!(loaded.manager.active_scene().name, "Valorant");
+        let first = loaded.manager.active_scene().sources.first().expect("source exists");
+        assert!((first.layout_h.scale_x - 0.75).abs() < 1e-5);
+        assert!((first.layout_h.offset_x - (-0.25)).abs() < 1e-5);
+        assert!((first.layout_v.scale_y - 0.88).abs() < 1e-5);
+        assert!(first.locked);
     }
 }

@@ -16,8 +16,8 @@ use crate::engine::voice::{
 };
 use crate::i18n::{self, Language, tr};
 use crate::overlay_raster::{
-    BACKGROUND_PRESETS, CanvasId, ChatMessage, ChecklistItem, LayerLayout, Scene, SceneManager,
-    SourceItem, SourceKind, SourcePreset,
+    BACKGROUND_PRESETS, CanvasId, ChatMessage, ChecklistItem, LayerLayout, PersistedWindowsScenes,
+    Scene, SceneManager, SourceItem, SourceKind, SourcePreset,
 };
 use crate::ui_windows::MIN_START_FREE_BYTES;
 use arrayvec::ArrayVec;
@@ -801,6 +801,7 @@ pub struct GpuiRecorderState {
     pub noise_gate_enabled: bool,
     pub noise_gate_threshold_db: f32,
     pub multitrack_audio: bool,
+    pub record_vertical: bool,
     pub stream_bitrate_kbps: Option<u32>,
     pub separate_stream_encoder: bool,
     pub pause_preview_on_record: bool,
@@ -864,6 +865,7 @@ impl GpuiRecorderState {
             noise_gate_enabled: false,
             noise_gate_threshold_db: NOISE_GATE_DEFAULT_THRESHOLD_DB,
             multitrack_audio: false,
+            record_vertical: false,
             stream_bitrate_kbps: None,
             separate_stream_encoder: false,
             pause_preview_on_record: false,
@@ -1260,6 +1262,7 @@ enum EngineCommand {
     SetAiNoiseSuppression(bool),
     SetNoiseGate { enabled: bool, threshold_db: f32 },
     SetMultitrackAudio(bool),
+    SetRecordVertical(bool),
     SetStreamBitrate(Option<u32>),
     SetSeparateStreamEncoder(bool),
     StartRecording,
@@ -1454,11 +1457,20 @@ struct SecondaryEncoder {
     headers: Headers,
 }
 
+struct VerticalBranch {
+    encoder: WindowsH264Encoder,
+    headers: Headers,
+    recorder: Option<ActiveRecorder>,
+    broadcaster: Option<ActiveBroadcaster>,
+    encoded_frames: u32,
+}
+
 struct ActivePipeline {
     video: VideoOutputConfig,
     actual_hevc: bool,
     encoder: WindowsH264Encoder,
     secondary: Option<SecondaryEncoder>,
+    vertical: Option<VerticalBranch>,
     aac_encoder: Option<WindowsAacEncoder>,
     aac_sys_encoder: Option<WindowsAacEncoder>,
     aac_mic_encoder: Option<WindowsAacEncoder>,
@@ -1552,6 +1564,7 @@ impl EngineRuntime {
         noise_gate_enabled: bool,
         noise_gate_threshold_db: f32,
         multitrack_audio: bool,
+        record_vertical: bool,
         stream_bitrate_kbps: Option<u32>,
         separate_stream_encoder: bool,
         initial_mic_device: Option<String>,
@@ -1596,6 +1609,7 @@ impl EngineRuntime {
                     noise_gate_enabled,
                     noise_gate_threshold_db,
                     multitrack_audio,
+                    record_vertical,
                     stream_bitrate_kbps,
                     separate_stream_encoder,
                     initial_mic_device,
@@ -1815,6 +1829,7 @@ fn gpui_engine_loop(
     noise_gate_enabled: bool,
     noise_gate_threshold_db: f32,
     multitrack_audio: bool,
+    record_vertical: bool,
     stream_bitrate_kbps: Option<u32>,
     separate_stream_encoder: bool,
     initial_mic_device: Option<String>,
@@ -1870,6 +1885,7 @@ fn gpui_engine_loop(
     state.ai_noise_suppression = ai_noise_suppression;
     state.set_noise_gate(noise_gate_enabled, noise_gate_threshold_db);
     state.multitrack_audio = multitrack_audio;
+    state.record_vertical = record_vertical;
     state.stream_bitrate_kbps = stream_bitrate_kbps
         .map(|k| k.clamp(VIDEO_BITRATE_MIN_KBPS, VIDEO_BITRATE_MAX_KBPS));
     state.separate_stream_encoder = separate_stream_encoder;
@@ -2135,6 +2151,12 @@ fn gpui_engine_loop(
                         cmd_dirty = true;
                     }
                 }
+                EngineCommand::SetRecordVertical(enabled) => {
+                    if state.can_change_capture_settings() {
+                        state.record_vertical = enabled;
+                        cmd_dirty = true;
+                    }
+                }
                 EngineCommand::SetStreamBitrate(kbps) => {
                     if state.stream_phase == StreamPhase::Idle {
                         state.stream_bitrate_kbps =
@@ -2151,8 +2173,9 @@ fn gpui_engine_loop(
                 EngineCommand::StartRecording => {
                     if state.phase == RecordingPhase::Idle {
                         state.free_space_bytes = free_space_bytes(Path::new(&state.output_dir));
+                        let vertical_ready = desktop.as_ref().is_some_and(|c| c.vertical_enabled());
                         let res = if let Some(pipeline) = active.as_mut() {
-                            attach_recorder(&gpu, pipeline, &mut state)
+                            attach_recorder(&gpu, pipeline, &mut state, vertical_ready)
                         } else {
                             match create_pipeline(
                                 &gpu,
@@ -2163,7 +2186,12 @@ fn gpui_engine_loop(
                                 None,
                             ) {
                                 Ok(mut pipeline) => {
-                                    match attach_recorder(&gpu, &mut pipeline, &mut state) {
+                                    match attach_recorder(
+                                        &gpu,
+                                        &mut pipeline,
+                                        &mut state,
+                                        vertical_ready,
+                                    ) {
                                         Ok(()) => {
                                             active = Some(pipeline);
                                             next_tick = Instant::now();
@@ -2186,7 +2214,12 @@ fn gpui_engine_loop(
                     if let Some(pipeline) = active.as_mut()
                         && pipeline.recorder.is_some()
                     {
-                        if pipeline.broadcaster.is_some() {
+                        let has_stream = pipeline.broadcaster.is_some()
+                            || pipeline
+                                .vertical
+                                .as_ref()
+                                .is_some_and(|v| v.broadcaster.is_some());
+                        if has_stream {
                             detach_recorder_only(pipeline, &mut state, &snapshot);
                         } else if let Some(pipeline_owned) = active.take() {
                             stop_pipeline_session(pipeline_owned, &mut state, &snapshot);
@@ -2202,8 +2235,17 @@ fn gpui_engine_loop(
                             .unwrap_or_else(|| state.video.sanitized().video_bitrate_kbps);
                         let effective_kbps = effective_stream_bitrate_kbps(requested_kbps, &dests);
                         let bitrate_override = Some(effective_kbps);
+                        let vertical_ready = desktop.as_ref().is_some_and(|c| c.vertical_enabled());
                         let res = if let Some(pipeline) = active.as_mut() {
-                            attach_broadcaster(&gpu, pipeline, &mut state, &dests, force_h264, effective_kbps)
+                            attach_broadcaster(
+                                &gpu,
+                                pipeline,
+                                &mut state,
+                                &dests,
+                                force_h264,
+                                effective_kbps,
+                                vertical_ready,
+                            )
                         } else {
                             match create_pipeline(
                                 &gpu,
@@ -2221,6 +2263,7 @@ fn gpui_engine_loop(
                                         &dests,
                                         force_h264,
                                         effective_kbps,
+                                        vertical_ready,
                                     ) {
                                         Ok(()) => {
                                             active = Some(pipeline);
@@ -2244,7 +2287,11 @@ fn gpui_engine_loop(
                 }
                 EngineCommand::StopStreaming => {
                     if let Some(pipeline) = active.as_mut()
-                        && pipeline.broadcaster.is_some()
+                        && (pipeline.broadcaster.is_some()
+                            || pipeline
+                                .vertical
+                                .as_ref()
+                                .is_some_and(|v| v.broadcaster.is_some()))
                     {
                         if pipeline.recorder.is_some() {
                             detach_broadcaster_only(pipeline, &mut state, &snapshot);
@@ -2255,19 +2302,31 @@ fn gpui_engine_loop(
                     }
                 }
                 EngineCommand::SetStreamDestination { dest, enabled } => {
-                    if let Some(pipeline) = active.as_mut()
-                        && let Some(bc) = pipeline.broadcaster.as_mut()
-                    {
-                        if enabled {
-                            if dest.is_configured()
-                                && (!pipeline.actual_hevc || dest.platform.supports_hevc())
+                    if let Some(pipeline) = active.as_mut() {
+                        if dest.canvas == Canvas::Vertical {
+                            if let Some(v) = pipeline.vertical.as_mut()
+                                && let Some(vbc) = v.broadcaster.as_mut()
                             {
-                                bc.broadcaster.add(&dest.for_stream());
+                                if enabled {
+                                    if dest.is_configured() {
+                                        vbc.broadcaster.add(&dest.for_stream());
+                                    }
+                                } else {
+                                    vbc.broadcaster.remove(dest.id);
+                                }
                             }
-                        } else {
-                            bc.broadcaster.remove(dest.id);
+                        } else if let Some(bc) = pipeline.broadcaster.as_mut() {
+                            if enabled {
+                                if dest.is_configured()
+                                    && (!pipeline.actual_hevc || dest.platform.supports_hevc())
+                                {
+                                    bc.broadcaster.add(&dest.for_stream());
+                                }
+                            } else {
+                                bc.broadcaster.remove(dest.id);
+                            }
                         }
-                        refresh_stream_telemetry(bc, &mut state);
+                        refresh_pipeline_stream_telemetry(pipeline, &mut state);
                         cmd_dirty = true;
                     }
                 }
@@ -2406,7 +2465,7 @@ fn gpui_engine_loop(
         audio_monitor.pump_inputs(&mut state);
 
         if let Some(pipeline) = active.as_mut() {
-            let step_res = if let Some(cap) = desktop.as_ref() {
+            let step_res = if let Some(cap) = desktop.as_mut() {
                 step_pipeline_frame(pipeline, cap, &mut audio_monitor, &mut state)
             } else {
                 Err("Desktop capture lost during active output".to_string())
@@ -2694,6 +2753,7 @@ fn create_pipeline(
         actual_hevc,
         encoder,
         secondary: None,
+        vertical: None,
         aac_encoder,
         aac_sys_encoder: None,
         aac_mic_encoder: None,
@@ -2766,10 +2826,60 @@ fn create_secondary_encoder(
     })
 }
 
+fn ensure_vertical_branch<'a>(
+    gpu: &GpuDevice,
+    pipeline: &'a mut ActivePipeline,
+) -> Result<&'a mut VerticalBranch, String> {
+    if pipeline.vertical.is_none() {
+        let v_kbps = 6_000u32;
+        let encoder = WindowsH264Encoder::new(
+            gpu,
+            H264EncoderConfig {
+                width: 1080,
+                height: 1920,
+                fps: pipeline.video.fps,
+                bitrate_bps: v_kbps * 1000,
+                hevc: false,
+            },
+        )?;
+        let info = StreamInfo {
+            width: 1080,
+            height: 1920,
+            fps: pipeline.video.fps,
+            video_kbps: v_kbps,
+            audio_kbps: if pipeline.aac_encoder.is_some() {
+                pipeline.video.audio_bitrate_kbps
+            } else {
+                0
+            },
+            hevc: false,
+        };
+        let mut headers = Headers::default();
+        headers.update(&flv::metadata_packet(&info));
+        if pipeline.aac_encoder.is_some() {
+            headers.update(&flv::audio_sequence_header());
+        }
+        log::info!(
+            "Started 9:16 vertical hardware encoder: 1080x1920 @ {} fps · {} kbps H.264",
+            pipeline.video.fps,
+            v_kbps
+        );
+        pipeline.vertical = Some(VerticalBranch {
+            encoder,
+            headers,
+            recorder: None,
+            broadcaster: None,
+            encoded_frames: 0,
+        });
+    }
+    Ok(pipeline.vertical.as_mut().expect("vertical branch initialized"))
+}
+
 fn attach_recorder(
     gpu: &GpuDevice,
     pipeline: &mut ActivePipeline,
     state: &mut GpuiRecorderState,
+    vertical_ready: bool,
 ) -> Result<(), String> {
     state.begin_recording()?;
     let multitrack_audio = state.multitrack_audio && pipeline.aac_encoder.is_some();
@@ -2842,6 +2952,49 @@ fn attach_recorder(
         recorder_bytes,
         started: Instant::now(),
     });
+
+    // Grabación paralela MP4 Vertical (1080×1920) en subcarpeta `vertical/` si está habilitada.
+    if state.record_vertical && vertical_ready {
+        let v_dir = Path::new(&state.output_dir).join("vertical");
+        let _ = std::fs::create_dir_all(&v_dir);
+        let v_dir_str = v_dir.to_string_lossy().to_string();
+        let audio_kbps = if pipeline.aac_encoder.is_some() {
+            pipeline.video.audio_bitrate_kbps
+        } else {
+            0
+        };
+        let v_info = StreamInfo {
+            width: 1080,
+            height: 1920,
+            fps: pipeline.video.fps,
+            video_kbps: 6_000,
+            audio_kbps,
+            hevc: false,
+        };
+        let vert = ensure_vertical_branch(gpu, pipeline)?;
+        let v_workers = OutputWorkers::default();
+        let v_noop_kf = Arc::new(|_, _| {});
+        let v_rec = Recorder::start_with_audio_tracks(
+            &v_dir_str,
+            v_info,
+            vert.headers.clone(),
+            v_noop_kf,
+            &v_workers,
+            1,
+        )
+        .map_err(|e| format!("Vertical Recorder::start failed: {e}"))?;
+        let v_mp4_path = v_rec.path.clone();
+        let v_rec_err = Arc::clone(&v_rec.error);
+        let v_rec_bytes = Arc::clone(&v_rec.bytes);
+        vert.recorder = Some(ActiveRecorder {
+            recorder: v_rec,
+            workers: v_workers,
+            mp4_path: v_mp4_path,
+            recorder_error: v_rec_err,
+            recorder_bytes: v_rec_bytes,
+            started: Instant::now(),
+        });
+    }
     Ok(())
 }
 
@@ -2852,6 +3005,7 @@ fn attach_broadcaster(
     dests: &[Destination],
     force_h264: bool,
     effective_kbps: u32,
+    vertical_ready: bool,
 ) -> Result<(), String> {
     let active_dests: Vec<Destination> = dests
         .iter()
@@ -2866,87 +3020,133 @@ fn attach_broadcaster(
         .to_string());
     }
 
-    let need_separate_stream = pipeline.recorder.is_some()
-        && state.separate_stream_encoder
-        && pipeline.secondary.is_none()
-        && ((force_h264 && pipeline.actual_hevc)
-            || effective_kbps != pipeline.video.video_bitrate_kbps);
+    let (vert_dests, horiz_dests): (Vec<Destination>, Vec<Destination>) = active_dests
+        .into_iter()
+        .partition(|d| d.canvas == Canvas::Vertical);
 
-    let (bc_hevc, bc_headers) = if need_separate_stream {
-        let want_hevc = state.video.hevc && !force_h264;
-        let sec = create_secondary_encoder(
-            gpu,
-            pipeline.video,
-            pipeline.aac_encoder.is_some(),
-            SecondaryTarget::Broadcaster,
-            effective_kbps,
-            want_hevc,
-        )?;
-        let actual_hevc = sec.actual_hevc;
-        let hdrs = sec.headers.clone();
-        pipeline.secondary = Some(sec);
-        (actual_hevc, hdrs)
-    } else {
-        if pipeline.actual_hevc && !active_dests.iter().all(|d| d.platform.supports_hevc()) {
-            return Err(tr(
-                "La grabación actual usa HEVC (H.265), pero un destino solo admite H.264. Detén la grabación, cambia a H.264 o activa «Encoder separado» en Configuración → Stream.",
-                "Current recording uses HEVC (H.265), but a destination only supports H.264. Stop recording, switch to H.264, or enable 'Separate encoder' in Settings → Stream.",
-            )
-            .to_string());
-        }
-        (pipeline.actual_hevc, pipeline.headers.clone())
-    };
+    if !vert_dests.is_empty() && !vertical_ready {
+        return Err(tr(
+            "Activa el lienzo Vertical en la barra superior para emitir a destinos verticales (TikTok / Instagram).",
+            "Enable the Vertical canvas in the top bar to stream to vertical destinations (TikTok / Instagram).",
+        )
+        .to_string());
+    }
 
-    let workers = OutputWorkers::default();
-    let noop_kf = Arc::new(|_, _| {});
-    let options = BroadcastOptions {
-        hevc: bc_hevc,
-        auto_reconnect: true,
-        max_reconnect_attempts: None,
-        video_tracks: 1,
-    };
-    let broadcaster = Broadcaster::start(
-        workers.clone(),
-        &active_dests,
-        options,
-        bc_headers,
-        noop_kf,
-    );
-    let bc = ActiveBroadcaster {
-        broadcaster,
-        workers,
-        started: Instant::now(),
-    };
+    if !horiz_dests.is_empty() {
+        let need_separate_stream = pipeline.recorder.is_some()
+            && state.separate_stream_encoder
+            && pipeline.secondary.is_none()
+            && ((force_h264 && pipeline.actual_hevc)
+                || effective_kbps != pipeline.video.video_bitrate_kbps);
+
+        let (bc_hevc, bc_headers) = if need_separate_stream {
+            let want_hevc = state.video.hevc && !force_h264;
+            let sec = create_secondary_encoder(
+                gpu,
+                pipeline.video,
+                pipeline.aac_encoder.is_some(),
+                SecondaryTarget::Broadcaster,
+                effective_kbps,
+                want_hevc,
+            )?;
+            let actual_hevc = sec.actual_hevc;
+            let hdrs = sec.headers.clone();
+            pipeline.secondary = Some(sec);
+            (actual_hevc, hdrs)
+        } else {
+            if pipeline.actual_hevc && !horiz_dests.iter().all(|d| d.platform.supports_hevc()) {
+                return Err(tr(
+                    "La grabación actual usa HEVC (H.265), pero un destino solo admite H.264. Detén la grabación, cambia a H.264 o activa «Encoder separado» en Configuración → Stream.",
+                    "Current recording uses HEVC (H.265), but a destination only supports H.264. Stop recording, switch to H.264, or enable 'Separate encoder' in Settings → Stream.",
+                )
+                .to_string());
+            }
+            (pipeline.actual_hevc, pipeline.headers.clone())
+        };
+
+        let workers = OutputWorkers::default();
+        let noop_kf = Arc::new(|_, _| {});
+        let options = BroadcastOptions {
+            hevc: bc_hevc,
+            auto_reconnect: true,
+            max_reconnect_attempts: None,
+            video_tracks: 1,
+        };
+        let broadcaster = Broadcaster::start(
+            workers.clone(),
+            &horiz_dests,
+            options,
+            bc_headers,
+            noop_kf,
+        );
+        pipeline.broadcaster = Some(ActiveBroadcaster {
+            broadcaster,
+            workers,
+            started: Instant::now(),
+        });
+    }
+
+    if !vert_dests.is_empty() {
+        let vert = ensure_vertical_branch(gpu, pipeline)?;
+        let v_workers = OutputWorkers::default();
+        let v_noop_kf = Arc::new(|_, _| {});
+        let v_options = BroadcastOptions {
+            hevc: false,
+            auto_reconnect: true,
+            max_reconnect_attempts: None,
+            video_tracks: 1,
+        };
+        let v_bc = Broadcaster::start(
+            v_workers.clone(),
+            &vert_dests,
+            v_options,
+            vert.headers.clone(),
+            v_noop_kf,
+        );
+        vert.broadcaster = Some(ActiveBroadcaster {
+            broadcaster: v_bc,
+            workers: v_workers,
+            started: Instant::now(),
+        });
+    }
+
     state.stream_phase = StreamPhase::Live;
     state.stream_elapsed_secs = 0;
     state.stream_kbps = 0;
     state.stream_dropped_frames = 0;
     state.last_error = None;
-    refresh_stream_telemetry(&bc, state);
-    pipeline.broadcaster = Some(bc);
+    refresh_pipeline_stream_telemetry(pipeline, state);
     Ok(())
 }
 
-fn refresh_stream_telemetry(bc: &ActiveBroadcaster, state: &mut GpuiRecorderState) {
-    let statuses = bc.broadcaster.statuses();
+fn refresh_pipeline_stream_telemetry(pipeline: &ActivePipeline, state: &mut GpuiRecorderState) {
     let mut total_kbps = 0u32;
     let mut total_dropped = 0u64;
-    let mut list = Vec::with_capacity(statuses.len());
-    for st in statuses {
-        let kbps = st.kbps.load(Ordering::Relaxed);
-        let dropped = st.dropped_frames.load(Ordering::Relaxed);
-        let total = st.total_frames.load(Ordering::Relaxed);
-        total_kbps = total_kbps.saturating_add(kbps);
-        total_dropped = total_dropped.saturating_add(dropped);
-        list.push(DestLiveStatus {
-            dest_id: st.id,
-            state: st.state(),
-            kbps,
-            dropped_frames: dropped,
-            total_frames: total,
-        });
+    let mut elapsed_secs = 0u64;
+    let mut list = Vec::new();
+
+    for bc in pipeline
+        .broadcaster
+        .iter()
+        .chain(pipeline.vertical.as_ref().and_then(|v| v.broadcaster.as_ref()))
+    {
+        elapsed_secs = elapsed_secs.max(bc.started.elapsed().as_secs());
+        for st in bc.broadcaster.statuses() {
+            let kbps = st.kbps.load(Ordering::Relaxed);
+            let dropped = st.dropped_frames.load(Ordering::Relaxed);
+            let total = st.total_frames.load(Ordering::Relaxed);
+            total_kbps = total_kbps.saturating_add(kbps);
+            total_dropped = total_dropped.saturating_add(dropped);
+            list.push(DestLiveStatus {
+                dest_id: st.id,
+                state: st.state(),
+                kbps,
+                dropped_frames: dropped,
+                total_frames: total,
+            });
+        }
     }
-    state.stream_elapsed_secs = bc.started.elapsed().as_secs();
+    state.stream_elapsed_secs = elapsed_secs;
     state.stream_kbps = total_kbps;
     state.stream_dropped_frames = total_dropped;
     state.dest_statuses = list;
@@ -2995,7 +3195,7 @@ fn push_encoded_frames(
 
 fn step_pipeline_frame(
     pipeline: &mut ActivePipeline,
-    cap: &DesktopCapture,
+    cap: &mut DesktopCapture,
     audio_monitor: &mut AudioMonitor,
     state: &mut GpuiRecorderState,
 ) -> Result<(), String> {
@@ -3048,6 +3248,19 @@ fn step_pipeline_frame(
             }
         }
     }
+    if let Some(vert) = pipeline.vertical.as_mut()
+        && cap.vertical_enabled()
+    {
+        let v_nv12 = cap.convert_vertical_to_nv12()?;
+        let v_frames = vert.encoder.encode_texture(v_nv12, pts_ms)?;
+        push_encoded_frames(
+            &mut vert.headers,
+            vert.recorder.as_ref().map(|r| &r.recorder),
+            vert.broadcaster.as_ref().map(|b| &b.broadcaster),
+            v_frames,
+            &mut vert.encoded_frames,
+        );
+    }
 
     let want_multitrack = pipeline.recorder.is_some() && pipeline.multitrack_audio;
     if let Some(aac) = pipeline.aac_encoder.as_mut() {
@@ -3092,6 +3305,14 @@ fn step_pipeline_frame(
             if let Some(bc) = pipeline.broadcaster.as_ref() {
                 bc.broadcaster.push(&media_pkt);
             }
+            if let Some(vert) = pipeline.vertical.as_ref() {
+                if let Some(vrec) = vert.recorder.as_ref() {
+                    vrec.recorder.push(&media_pkt);
+                }
+                if let Some(vbc) = vert.broadcaster.as_ref() {
+                    vbc.broadcaster.push(&media_pkt);
+                }
+            }
             pipeline.encoded_audio_packets += 1;
         }
 
@@ -3133,8 +3354,13 @@ fn step_pipeline_frame(
         state.elapsed_secs = rec.started.elapsed().as_secs();
         state.bytes_written = rec.recorder_bytes.load(Ordering::Relaxed);
     }
-    if let Some(bc) = pipeline.broadcaster.as_ref() {
-        refresh_stream_telemetry(bc, state);
+    if pipeline.broadcaster.is_some()
+        || pipeline
+            .vertical
+            .as_ref()
+            .is_some_and(|v| v.broadcaster.is_some())
+    {
+        refresh_pipeline_stream_telemetry(pipeline, state);
     }
     state.peaks = audio_monitor.mixer.take_peaks();
     Ok(())
@@ -3161,6 +3387,26 @@ fn detach_recorder_only(
         let mut c = 0u32;
         push_encoded_frames(&mut sec.headers, Some(&rec.recorder), None, tail, &mut c);
     }
+    if let Some(vert) = pipeline.vertical.as_mut()
+        && let Some(vrec) = vert.recorder.take()
+    {
+        if vert.broadcaster.is_none()
+            && let Ok(tail) = vert.encoder.finish()
+        {
+            push_encoded_frames(
+                &mut vert.headers,
+                Some(&vrec.recorder),
+                None,
+                tail,
+                &mut vert.encoded_frames,
+            );
+        }
+        drop(vrec.recorder);
+        vrec.workers.wait();
+        if vert.broadcaster.is_none() {
+            pipeline.vertical = None;
+        }
+    }
     let mp4_path = rec.mp4_path;
     let err_cell = rec.recorder_error;
     let workers = rec.workers;
@@ -3180,23 +3426,49 @@ fn detach_broadcaster_only(
     state: &mut GpuiRecorderState,
     snapshot: &Arc<Mutex<EngineSnapshot>>,
 ) {
-    let Some(bc) = pipeline.broadcaster.take() else {
+    let bc_opt = pipeline.broadcaster.take();
+    let vbc_opt = pipeline
+        .vertical
+        .as_mut()
+        .and_then(|v| v.broadcaster.take());
+    if bc_opt.is_none() && vbc_opt.is_none() {
         return;
-    };
+    }
     state.stream_phase = StreamPhase::Stopping;
     publish_snapshot(snapshot, state);
-    if pipeline
-        .secondary
-        .as_ref()
-        .is_some_and(|s| s.target == SecondaryTarget::Broadcaster)
-        && let Some(mut sec) = pipeline.secondary.take()
-        && let Ok(tail) = sec.encoder.finish()
-    {
-        let mut c = 0u32;
-        push_encoded_frames(&mut sec.headers, None, Some(&bc.broadcaster), tail, &mut c);
+    if let Some(bc) = bc_opt {
+        if pipeline
+            .secondary
+            .as_ref()
+            .is_some_and(|s| s.target == SecondaryTarget::Broadcaster)
+            && let Some(mut sec) = pipeline.secondary.take()
+            && let Ok(tail) = sec.encoder.finish()
+        {
+            let mut c = 0u32;
+            push_encoded_frames(&mut sec.headers, None, Some(&bc.broadcaster), tail, &mut c);
+        }
+        bc.broadcaster.stop();
+        bc.workers.wait();
     }
-    bc.broadcaster.stop();
-    bc.workers.wait();
+    if let Some(vbc) = vbc_opt {
+        if let Some(vert) = pipeline.vertical.as_mut()
+            && vert.recorder.is_none()
+            && let Ok(tail) = vert.encoder.finish()
+        {
+            push_encoded_frames(
+                &mut vert.headers,
+                None,
+                Some(&vbc.broadcaster),
+                tail,
+                &mut vert.encoded_frames,
+            );
+        }
+        vbc.broadcaster.stop();
+        vbc.workers.wait();
+        if pipeline.vertical.as_ref().is_some_and(|v| v.recorder.is_none()) {
+            pipeline.vertical = None;
+        }
+    }
     state.stream_phase = StreamPhase::Idle;
     state.stream_elapsed_secs = 0;
     state.stream_kbps = 0;
@@ -3358,6 +3630,31 @@ fn finalize_pipeline(mut pipeline: ActivePipeline) -> (Option<Result<PathBuf, St
         );
     }
 
+    if let Some(mut vert) = pipeline.vertical.take() {
+        if let Ok(tail) = vert.encoder.finish() {
+            push_encoded_frames(
+                &mut vert.headers,
+                vert.recorder.as_ref().map(|r| &r.recorder),
+                vert.broadcaster.as_ref().map(|b| &b.broadcaster),
+                tail,
+                &mut vert.encoded_frames,
+            );
+        }
+        if let Some(vbc) = vert.broadcaster.take() {
+            vbc.broadcaster.stop();
+            vbc.workers.wait();
+        }
+        if let Some(vrec) = vert.recorder.take() {
+            log::info!(
+                "GPUI vertical recording finalized: {} frames -> {}",
+                vert.encoded_frames,
+                vrec.mp4_path.display()
+            );
+            drop(vrec.recorder);
+            vrec.workers.wait();
+        }
+    }
+
     let had_stream = if let Some(bc) = pipeline.broadcaster.take() {
         bc.broadcaster.stop();
         bc.workers.wait();
@@ -3440,6 +3737,10 @@ fn bgra_frame_to_render_image(width: u32, height: u32, bytes: Vec<u8>) -> Option
     Some(Arc::new(RenderImage::new(smallvec![frame])))
 }
 
+fn windows_scenes_path() -> PathBuf {
+    Config::path().with_file_name("windows-scenes.json")
+}
+
 fn persist_shell_config(
     state: &GpuiRecorderState,
     destinations: &[DestinationItem],
@@ -3457,6 +3758,7 @@ fn persist_shell_config(
         RecordCodec::H264
     };
     cfg.output.multitrack_audio = state.multitrack_audio;
+    cfg.output.record_vertical = state.record_vertical;
     cfg.output.stream_bitrate_kbps = state.stream_bitrate_kbps;
     cfg.output.separate_stream_encoder = state.separate_stream_encoder;
     cfg.output.record_dir = state.output_dir.clone();
@@ -4320,6 +4622,7 @@ struct MiduliveWindowsShell {
     preview_paused: bool,
     preview_paused_for_gaming: bool,
     closing: bool,
+    scenes_dirty_since: Option<Instant>,
     _subs: Vec<Subscription>,
     poll_task: Option<Task<()>>,
 }
@@ -4367,6 +4670,7 @@ impl MiduliveWindowsShell {
             cfg.audio.noise_gate_enabled,
             cfg.audio.noise_gate_threshold_db,
             cfg.output.multitrack_audio,
+            cfg.output.record_vertical,
             cfg.output.stream_bitrate_kbps,
             cfg.output.separate_stream_encoder,
             initial_mic_device,
@@ -4392,6 +4696,7 @@ impl MiduliveWindowsShell {
                     cfg.audio.noise_gate_threshold_db,
                 );
                 fallback.multitrack_audio = cfg.output.multitrack_audio;
+                fallback.record_vertical = cfg.output.record_vertical;
                 fallback.stream_bitrate_kbps = cfg.output.stream_bitrate_kbps;
                 fallback.separate_stream_encoder = cfg.output.separate_stream_encoder;
                 fallback.last_error = Some(err);
@@ -4529,7 +4834,12 @@ impl MiduliveWindowsShell {
             }
         });
 
-        let mut scenes = SceneManager::default_coding(state.selected_display_index());
+        let scenes_path = windows_scenes_path();
+        let (mut scenes, restored_vertical) =
+            match PersistedWindowsScenes::load_from_path(&scenes_path, state.selected_display_index()) {
+                Some(p) => (p.manager, p.show_vertical),
+                None => (SceneManager::default_coding(state.selected_display_index()), false),
+            };
         scenes.ensure_rasters_fresh();
 
         let mut shell = Self {
@@ -4558,7 +4868,7 @@ impl MiduliveWindowsShell {
             meter_held: [FLOOR_DB; 6],
             last_meter_tick: Instant::now(),
             show_horizontal: true,
-            show_vertical: false,
+            show_vertical: restored_vertical,
             show_add_source_menu: false,
             editing_scene_rename: None,
             editing_source: None,
@@ -4571,16 +4881,32 @@ impl MiduliveWindowsShell {
             preview_paused: false,
             preview_paused_for_gaming: false,
             closing: false,
+            scenes_dirty_since: None,
             _subs: subs,
             poll_task: Some(poll_task),
         };
         shell.sync_layers_to_engine();
+        shell.scenes_dirty_since = None;
         shell
+    }
+
+    fn flush_persisted_scenes(&mut self) {
+        self.scenes_dirty_since = None;
+        let payload = PersistedWindowsScenes {
+            show_vertical: self.show_vertical,
+            manager: self.scenes.clone(),
+        };
+        if let Err(err) = payload.save_to_path(&windows_scenes_path()) {
+            log::warn!("Could not persist Val-Live scenes: {err}");
+        }
     }
 
     fn begin_shutdown(&mut self) {
         self.closing = true;
         self.source_drag = None;
+        if self.scenes_dirty_since.is_some() {
+            self.flush_persisted_scenes();
+        }
         drop(self.poll_task.take());
         drop(self.engine.take());
     }
@@ -4689,6 +5015,14 @@ impl MiduliveWindowsShell {
             }
         }
 
+        if self.source_drag.is_none()
+            && self
+                .scenes_dirty_since
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(400))
+        {
+            self.flush_persisted_scenes();
+        }
+
         if changed && !window_hidden {
             cx.notify();
         }
@@ -4718,6 +5052,9 @@ impl MiduliveWindowsShell {
             vertical_enabled: self.show_vertical,
             vertical,
         });
+        if !self.closing {
+            self.scenes_dirty_since = Some(Instant::now());
+        }
     }
 
     fn send_cmd(&self, cmd: EngineCommand) {
@@ -4775,6 +5112,17 @@ impl MiduliveWindowsShell {
         let next = !self.state.multitrack_audio;
         self.state.multitrack_audio = next;
         self.send_cmd(EngineCommand::SetMultitrackAudio(next));
+        persist_shell_config(&self.state, &self.destinations, self.language);
+        cx.notify();
+    }
+
+    fn toggle_record_vertical(&mut self, cx: &mut Context<Self>) {
+        if !self.state.can_change_capture_settings() {
+            return;
+        }
+        let next = !self.state.record_vertical;
+        self.state.record_vertical = next;
+        self.send_cmd(EngineCommand::SetRecordVertical(next));
         persist_shell_config(&self.state, &self.destinations, self.language);
         cx.notify();
     }
@@ -7168,6 +7516,48 @@ impl Render for MiduliveWindowsShell {
                             ),
                     );
 
+                    let make_vertical_record_card = || {
+                        settings_group(
+                            tr("Grabación Vertical (9:16)", "Vertical Recording (9:16)"),
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_size(px(13.5))
+                                                .font_medium()
+                                                .text_color(theme.foreground)
+                                                .child(tr(
+                                                    "Grabar también MP4 Vertical (1080×1920)",
+                                                    "Also record Vertical MP4 (1080×1920)",
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(tr(
+                                                    "Guarda un segundo clip 9:16 en la subcarpeta «vertical/» cuando el lienzo Vertical está activo (listo para TikTok, Reels y Shorts).",
+                                                    "Saves a second 9:16 clip in the 'vertical/' subfolder when the Vertical canvas is active (ready for TikTok, Reels, and Shorts).",
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    Switch::new("toggle-record-vertical")
+                                        .checked(self.state.record_vertical)
+                                        .disabled(locked)
+                                        .on_change(cx.listener(|this, _, _, cx| {
+                                            this.toggle_record_vertical(cx);
+                                        })),
+                                ),
+                        )
+                    };
+
                     let output_dir_card = settings_group(
                         tr("Carpeta de salida", "Output folder"),
                         v_flex()
@@ -7333,6 +7723,7 @@ impl Render for MiduliveWindowsShell {
                             ))
                             .child(codec_card)
                             .child(multitrack_card)
+                            .child(make_vertical_record_card())
                             .child(gaming_mode_card)
                             .child(output_dir_card)
                     } else {
@@ -7683,6 +8074,7 @@ impl Render for MiduliveWindowsShell {
                                 h_flex().gap_2().children(aac_pills),
                             ))
                             .child(multitrack_card)
+                            .child(make_vertical_record_card())
                             .child(gaming_mode_card)
                             .child(output_dir_card)
                             .child(settings_group(

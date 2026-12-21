@@ -515,6 +515,8 @@ pub struct OutputSettings {
     pub record_codec: RecordCodec,
     /// Grabar pistas de audio separadas en el MP4 (Mezcla + Juego + Micrófono).
     pub multitrack_audio: bool,
+    /// Grabar también un segundo archivo MP4 Vertical (1080×1920) cuando el lienzo vertical está activo.
+    pub record_vertical: bool,
     /// Bitrate de vídeo independiente para streaming (kbps). `None` = automático
     /// (usa el de grabación limitado al techo seguro de los destinos activos).
     pub stream_bitrate_kbps: Option<u32>,
@@ -549,6 +551,7 @@ impl Default for OutputSettings {
             record_quality: RecordQuality::High,
             record_codec: RecordCodec::Hevc,
             multitrack_audio: false,
+            record_vertical: false,
             stream_bitrate_kbps: None,
             separate_stream_encoder: false,
             auto_reconnect: true,
