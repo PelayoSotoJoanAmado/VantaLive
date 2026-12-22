@@ -2103,6 +2103,7 @@ fn gpui_engine_loop(
 
     let mut last_capture_err: Option<String> = None;
     let mut capture_retry_attempts = 0u32;
+    let mut capture_lost_since: Option<Instant> = None;
     let mut current_h_layers: Option<Vec<LayerSpec>> = None;
     let mut current_v_enabled = false;
     let mut current_v_layers: Vec<LayerSpec> = Vec::new();
@@ -2781,6 +2782,7 @@ fn gpui_engine_loop(
             if let Some(cap) = desktop.as_ref() {
                 state.active_desktop_size = cap.desktop_size();
                 capture_retry_attempts = 0;
+                capture_lost_since = None;
                 cmd_dirty = true;
             } else {
                 let wait = capture_retry_backoff(capture_retry_attempts);
@@ -2838,7 +2840,32 @@ fn gpui_engine_loop(
         if capture_lost {
             desktop = None;
             capture_retry_attempts = 0;
-            next_capture_retry = Instant::now() + capture_retry_backoff(0);
+            capture_lost_since.get_or_insert_with(Instant::now);
+            // Al entrar o salir de pantalla completa exclusiva (ej. Valorant), Windows invalida
+            // `IDXGIOutputDuplication` (`DXGI_ERROR_ACCESS_LOST`). Intentamos reconectar al instante
+            // antes de esperar backoff para no cortar la grabación, directo ni Replay Buffer.
+            desktop = open_desktop_capture(
+                &gpu,
+                &preview,
+                &preview_wake,
+                &preview_v,
+                &preview_v_wake,
+                state.selected_display_index(),
+                state.video.width,
+                state.video.height,
+                state.capture_transform,
+                current_h_layers.as_deref(),
+                current_v_enabled,
+                &current_v_layers,
+                &mut last_capture_err,
+            );
+            if let Some(cap) = desktop.as_ref() {
+                state.active_desktop_size = cap.desktop_size();
+                capture_lost_since = None;
+                cmd_dirty = true;
+            } else {
+                next_capture_retry = Instant::now() + capture_retry_backoff(0);
+            }
         }
 
         // Drena siempre WASAPI (sistema + micrófono) para vúmetros en vivo y grabación.
@@ -2846,9 +2873,20 @@ fn gpui_engine_loop(
 
         if let Some(pipeline) = active.as_mut() {
             let step_res = if let Some(cap) = desktop.as_mut() {
+                capture_lost_since = None;
                 step_pipeline_frame(pipeline, cap, &mut audio_monitor, &mut state)
             } else {
-                Err("Desktop capture lost during active output".to_string())
+                // Transición de pantalla completa / UAC / cambio de modo DXGI: mantenemos vivo
+                // el pipeline mientras reconecta (hasta 15 s) sin abortar la grabación ni el stream.
+                let lost_for = capture_lost_since
+                    .get_or_insert_with(Instant::now)
+                    .elapsed();
+                if lost_for >= Duration::from_secs(15) {
+                    Err("Desktop capture lost during active output".to_string())
+                } else {
+                    audio_monitor.drain_idle_peaks(&mut state);
+                    Ok(())
+                }
             };
 
             let async_rec_err = pipeline
