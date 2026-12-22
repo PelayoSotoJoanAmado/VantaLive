@@ -869,6 +869,7 @@ pub struct GpuiRecorderState {
     pub last_replay_error: Option<String>,
     pub hotkey_feedback_sound: bool,
     pub hotkeys: HotkeySettings,
+    pub settings_size: u8,
     pub output_dir: String,
     pub free_space_bytes: Option<u64>,
     pub peaks: MixerPeaks,
@@ -944,6 +945,7 @@ impl GpuiRecorderState {
             last_replay_error: None,
             hotkey_feedback_sound: true,
             hotkeys: HotkeySettings::default(),
+            settings_size: 1,
             output_dir,
             free_space_bytes,
             peaks: MixerPeaks::default(),
@@ -4180,6 +4182,7 @@ fn persist_shell_config(
     cfg.ui.pause_preview_on_record = state.pause_preview_on_record;
     cfg.ui.hotkey_feedback_sound = state.hotkey_feedback_sound;
     cfg.ui.hotkeys = state.hotkeys.clone();
+    cfg.ui.settings_size = state.settings_size.min(2);
     for item in destinations {
         let updated = item.to_config_dest();
         if let Some(existing) = cfg
@@ -4414,6 +4417,57 @@ fn hit_test_scene_source(
         }
     }
     None
+}
+
+/// Decide qué fuente seleccionar/arrastrar al hacer clic dentro del lienzo:
+/// - Si hay una fuente más al frente que la seleccionada y más pequeña (o igual) que ella
+///   (p. ej. un overlay `Web` delante de `Display` a pantalla completa), selecciona esa fuente frontal.
+/// - Si la fuente ya seleccionada es más pequeña y el clic cae dentro de su marco
+///   (p. ej. seleccionaste `Web` en `SOURCES` aunque `Display` esté delante), mantiene `Web` para poder moverla.
+/// - En cualquier otro caso, usa `hit_test_scene_source` normal (de frente hacia atrás).
+fn resolve_canvas_click_target(
+    scene: &Scene,
+    canvas: CanvasId,
+    pos: (f32, f32),
+    selected_id: Option<u64>,
+    desktop_size: (u32, u32),
+    canvas_size: (u32, u32),
+    live_sizes: Option<&HashMap<u64, (u32, u32)>>,
+) -> Option<u64> {
+    let front_hit =
+        hit_test_scene_source(scene, canvas, pos, desktop_size, canvas_size, live_sizes);
+
+    if let Some(sel_id) = selected_id
+        && let Some(sel_idx) = scene.sources.iter().position(|s| s.id == sel_id)
+    {
+        let sel_src = &scene.sources[sel_idx];
+        if sel_src.visible && !sel_src.locked && !matches!(sel_src.kind, SourceKind::Background(_)) {
+            let sel_rect =
+                source_rect_on_canvas(sel_src, canvas, desktop_size, canvas_size, live_sizes);
+            if point_in_capture_rect(pos, sel_rect) {
+                if let Some(hit_id) = front_hit
+                    && hit_id != sel_id
+                    && let Some(hit_idx) = scene.sources.iter().position(|s| s.id == hit_id)
+                {
+                    let hit_rect = source_rect_on_canvas(
+                        &scene.sources[hit_idx],
+                        canvas,
+                        desktop_size,
+                        canvas_size,
+                        live_sizes,
+                    );
+                    let hit_area = i64::from(hit_rect.width()) * i64::from(hit_rect.height());
+                    let sel_area = i64::from(sel_rect.width()) * i64::from(sel_rect.height());
+                    if hit_idx < sel_idx && hit_area <= sel_area {
+                        return Some(hit_id);
+                    }
+                }
+                return Some(sel_id);
+            }
+        }
+    }
+
+    front_hit
 }
 
 /// Construye la lista ordenada de capas GPU (atrás → adelante) reutilizando `Arc<ImageLayerData>`
@@ -5284,6 +5338,7 @@ impl MiduliveWindowsShell {
         state.replay_buffer_secs = sanitize_duration_secs(cfg.output.replay_buffer_secs);
         state.hotkey_feedback_sound = cfg.ui.hotkey_feedback_sound;
         state.hotkeys = cfg.ui.hotkeys.clone();
+        state.settings_size = cfg.ui.settings_size.min(2);
 
         let initial_bindings = vec![
             (HotkeyAction::SaveReplay, state.hotkeys.save_replay.clone()),
@@ -5500,6 +5555,8 @@ impl MiduliveWindowsShell {
                 .as_str()
             {
                 "hotkeys" => SettingsTab::Hotkeys,
+                "stream" => SettingsTab::Stream,
+                "general" => SettingsTab::General,
                 "recording" => SettingsTab::Recording,
                 _ => SettingsTab::Recording,
             },
@@ -5616,10 +5673,12 @@ impl MiduliveWindowsShell {
             let pause_preview_on_record = self.state.pause_preview_on_record;
             let hotkey_feedback_sound = self.state.hotkey_feedback_sound;
             let hotkeys = self.state.hotkeys.clone();
+            let settings_size = self.state.settings_size;
             self.state = guard.state.clone();
             self.state.pause_preview_on_record = pause_preview_on_record;
             self.state.hotkey_feedback_sound = hotkey_feedback_sound;
             self.state.hotkeys = hotkeys;
+            self.state.settings_size = settings_size;
             if self.state.last_replay_saved_seq != self.last_seen_replay_seq {
                 self.last_seen_replay_seq = self.state.last_replay_saved_seq;
                 let clip_label = self
@@ -6137,20 +6196,15 @@ impl MiduliveWindowsShell {
         let canvas_u32 = self.canvas_size_u32(canvas);
         let desktop_size = self.state.active_desktop_size;
 
-        let target_id = if let Some((sel_id, _, rect)) = self.selected_source_rect_on(canvas)
-            && point_in_capture_rect(pos, rect)
-        {
-            Some(sel_id)
-        } else {
-            hit_test_scene_source(
-                self.scenes.active_scene(),
-                canvas,
-                pos,
-                desktop_size,
-                canvas_u32,
-                Some(&self.state.live_source_sizes),
-            )
-        };
+        let target_id = resolve_canvas_click_target(
+            self.scenes.active_scene(),
+            canvas,
+            pos,
+            self.scenes.selected_source_id,
+            desktop_size,
+            canvas_u32,
+            Some(&self.state.live_source_sizes),
+        );
         if let Some(id) = target_id {
             self.scenes.selected_source_id = Some(id);
             self.context_menu = Some(SourceContextMenu {
@@ -6191,20 +6245,15 @@ impl MiduliveWindowsShell {
                     return;
                 }
             }
-            let target_id = if let Some((sel_id, false, rect)) = self.selected_source_rect_on(canvas)
-                && point_in_capture_rect(pos, rect)
-            {
-                Some(sel_id)
-            } else {
-                hit_test_scene_source(
-                    self.scenes.active_scene(),
-                    canvas,
-                    pos,
-                    desktop_size,
-                    canvas_u32,
-                    Some(&self.state.live_source_sizes),
-                )
-            }
+            let target_id = resolve_canvas_click_target(
+                self.scenes.active_scene(),
+                canvas,
+                pos,
+                self.scenes.selected_source_id,
+                desktop_size,
+                canvas_u32,
+                Some(&self.state.live_source_sizes),
+            )
             .or(self.scenes.selected_source_id);
             if let Some(id) = target_id
                 && let Some(src) = self.scenes.active_scene().source(id)
@@ -6221,68 +6270,51 @@ impl MiduliveWindowsShell {
             return;
         }
 
-        // 1. Si hay fuente seleccionada visible y desbloqueada, priorizar sus 8 manijas (resize)
-        //    y su área interior (mover) incluso si otra capa como Display está encima (estilo OBS).
+        // 1. Si hay fuente seleccionada visible y desbloqueada, priorizar siempre sus 8 manijas (resize/crop).
         if let Some((sel_id, false, rect)) = self.selected_source_rect_on(canvas)
             && let Some(src) = self.scenes.active_scene().source(sel_id)
+            && let Some(handle) = hit_test_handle(pos, rect, HANDLE_HIT_RADIUS * scale)
         {
-            if let Some(handle) = hit_test_handle(pos, rect, HANDLE_HIT_RADIUS * scale) {
-                let layout = src.layout(canvas).sanitized();
-                let (nat_w, nat_h) = source_natural_size(
-                    src,
-                    desktop_size,
-                    canvas_u32,
-                    Some(&self.state.live_source_sizes),
-                );
-                let base_rect = compute_layer_rect(
-                    nat_w,
-                    nat_h,
-                    canvas_u32.0,
-                    canvas_u32.1,
-                    layout.mode,
-                    false,
-                    1.0,
-                    1.0,
-                    0.0,
-                    0.0,
-                );
-                self.source_drag = Some(SourceDrag {
-                    canvas,
-                    source_id: sel_id,
-                    kind: SourceDragKind::Resize(handle),
-                    start_mouse: pos,
-                    start_layout: layout,
-                    start_rect: rect,
-                    base_size: (base_rect.width() as f32, base_rect.height() as f32),
-                    anchor: opposite_handle_anchor(handle, rect),
-                });
-                cx.notify();
-                return;
-            }
-            if !matches!(src.kind, SourceKind::Background(_))
-                && point_in_capture_rect(pos, rect)
-            {
-                let layout = src.layout(canvas).sanitized();
-                self.source_drag = Some(SourceDrag {
-                    canvas,
-                    source_id: sel_id,
-                    kind: SourceDragKind::Move,
-                    start_mouse: pos,
-                    start_layout: layout,
-                    start_rect: rect,
-                    base_size: (rect.width() as f32, rect.height() as f32),
-                    anchor: (0.0, 0.0),
-                });
-                cx.notify();
-                return;
-            }
+            let layout = src.layout(canvas).sanitized();
+            let (nat_w, nat_h) = source_natural_size(
+                src,
+                desktop_size,
+                canvas_u32,
+                Some(&self.state.live_source_sizes),
+            );
+            let base_rect = compute_layer_rect(
+                nat_w,
+                nat_h,
+                canvas_u32.0,
+                canvas_u32.1,
+                layout.mode,
+                false,
+                1.0,
+                1.0,
+                0.0,
+                0.0,
+            );
+            self.source_drag = Some(SourceDrag {
+                canvas,
+                source_id: sel_id,
+                kind: SourceDragKind::Resize(handle),
+                start_mouse: pos,
+                start_layout: layout,
+                start_rect: rect,
+                base_size: (base_rect.width() as f32, base_rect.height() as f32),
+                anchor: opposite_handle_anchor(handle, rect),
+            });
+            cx.notify();
+            return;
         }
 
-        // 2. Hit-test de cualquier fuente visible y desbloqueada en orden Z (frente → fondo).
-        if let Some(hit_id) = hit_test_scene_source(
+        // 2. Resolución inteligente Z + tamaño: permite seleccionar una capa pequeña delante de
+        //    Display Y también arrastrar una capa pequeña seleccionada detrás de Display.
+        if let Some(hit_id) = resolve_canvas_click_target(
             self.scenes.active_scene(),
             canvas,
             pos,
+            self.scenes.selected_source_id,
             desktop_size,
             canvas_u32,
             Some(&self.state.live_source_sizes),
@@ -10066,6 +10098,44 @@ impl Render for MiduliveWindowsShell {
                             }))
                     };
 
+                    let cur_settings_size = self.state.settings_size.min(2);
+                    let size_btn = |id: &'static str, label: &'static str, sz: u8, active: bool| {
+                        div()
+                            .id(id)
+                            .flex_1()
+                            .h(px(34.))
+                            .rounded(theme.radius)
+                            .border_1()
+                            .border_color(if active {
+                                palette::accent()
+                            } else {
+                                theme.border
+                            })
+                            .bg(if active {
+                                palette::row_selected()
+                            } else {
+                                palette::panel()
+                            })
+                            .cursor_pointer()
+                            .when(!active, |el| el.hover(|s| s.bg(palette::row_hover())))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(13.))
+                            .font_semibold()
+                            .text_color(if active {
+                                theme.foreground
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.settings_size = sz;
+                                persist_shell_config(&this.state, &this.destinations, this.language);
+                                cx.notify();
+                            }))
+                    };
+
                     v_flex()
                         .gap_4()
                         .child(settings_group(
@@ -10074,6 +10144,14 @@ impl Render for MiduliveWindowsShell {
                                 .gap_2()
                                 .child(lang_btn("settings-lang-es", "Español", Language::Spanish, !is_en))
                                 .child(lang_btn("settings-lang-en", "English", Language::English, is_en)),
+                        ))
+                        .child(settings_group(
+                            tr("Tamaño de ventana de Ajustes", "Settings window size"),
+                            h_flex()
+                                .gap_2()
+                                .child(size_btn("settings-sz-0", tr("Compacto", "Compact"), 0, cur_settings_size == 0))
+                                .child(size_btn("settings-sz-1", tr("Normal", "Normal"), 1, cur_settings_size == 1))
+                                .child(size_btn("settings-sz-2", tr("Grande", "Large"), 2, cur_settings_size == 2)),
                         ))
                         .child(settings_group(
                             tr("Encuadre del lienzo", "Canvas framing"),
@@ -10326,11 +10404,19 @@ impl Render for MiduliveWindowsShell {
                 .p_6()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx)))
-                .child(
+                .child({
+                    let vp = window.viewport_size();
+                    let (base_w, base_h) = match self.state.settings_size {
+                        0 => (760.0f32, 560.0f32),
+                        2 => (980.0f32, 720.0f32),
+                        _ => (880.0f32, 650.0f32),
+                    };
+                    let modal_w = base_w.min((f32::from(vp.width) - 48.0).max(620.0));
+                    let modal_h = base_h.min((f32::from(vp.height) - 48.0).max(460.0));
                     h_flex()
                         .id("settings-modal-card")
-                        .w(px(760.))
-                        .h(px(560.))
+                        .w(px(modal_w))
+                        .h(px(modal_h))
                         .rounded(theme.radius_lg)
                         .bg(theme.popover)
                         .border_1()
@@ -10469,8 +10555,8 @@ impl Render for MiduliveWindowsShell {
                                                 })),
                                         ),
                                 ),
-                        ),
-                )
+                        )
+                })
         });
 
         // --- Columna 1: ESCENAS ---
@@ -14128,6 +14214,61 @@ mod tests {
         assert_eq!(
             super::effective_stream_bitrate_kbps(10_000, &[yt, tw, tt]),
             6_000
+        );
+
+        // 6. Smart canvas click resolution (small overlay in front of Display AND small overlay selected behind Display).
+        let mut mgr = super::SceneManager::default_coding(0);
+        let display_id = mgr
+            .active_scene()
+            .sources
+            .iter()
+            .find(|s| matches!(s.kind, super::SourceKind::Display { .. }))
+            .unwrap()
+            .id;
+        let logo_src = mgr
+            .active_scene()
+            .sources
+            .iter()
+            .find(|s| matches!(s.kind, super::SourceKind::Logo(_)))
+            .unwrap();
+        let logo_id = logo_src.id;
+        let logo_rect = super::source_rect_on_canvas(
+            logo_src,
+            super::CanvasId::Horizontal,
+            (1920, 1080),
+            (1920, 1080),
+            None,
+        );
+        let logo_center = (
+            (logo_rect.left + logo_rect.right) as f32 * 0.5,
+            (logo_rect.top + logo_rect.bottom) as f32 * 0.5,
+        );
+        // Case A: Display (big) selected, small Logo in front -> clicking Logo selects Logo.
+        assert_eq!(
+            super::resolve_canvas_click_target(
+                mgr.active_scene(),
+                super::CanvasId::Horizontal,
+                logo_center,
+                Some(display_id),
+                (1920, 1080),
+                (1920, 1080),
+                None,
+            ),
+            Some(logo_id)
+        );
+        // Case B: Bring Display in front of Logo, select Logo in SOURCES -> clicking inside Logo keeps Logo.
+        mgr.bring_source_to_front(display_id);
+        assert_eq!(
+            super::resolve_canvas_click_target(
+                mgr.active_scene(),
+                super::CanvasId::Horizontal,
+                logo_center,
+                Some(logo_id),
+                (1920, 1080),
+                (1920, 1080),
+                None,
+            ),
+            Some(logo_id)
         );
     }
 }

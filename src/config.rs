@@ -1862,6 +1862,8 @@ pub struct UiSettings {
     pub hotkey_feedback_sound: bool,
     /// Atajos globales configurables.
     pub hotkeys: HotkeySettings,
+    /// Tamaño preferido del modal de Ajustes (`0` = Compacto, `1` = Normal, `2` = Grande).
+    pub settings_size: u8,
 }
 
 impl Default for UiSettings {
@@ -1877,6 +1879,7 @@ impl Default for UiSettings {
             pause_preview_on_record: false,
             hotkey_feedback_sound: true,
             hotkeys: HotkeySettings::default(),
+            settings_size: 1,
         }
     }
 }

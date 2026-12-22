@@ -20,7 +20,10 @@ Guía operativa para agentes trabajando en el port de **Midulive** (Rust, origin
 3. **Separa lo determinista de lo no determinista:** nunca escanees manualmente 50 archivos si existe un script en `.agents/skills/*/scripts/`. Usa scripts para inventarios, compilación y tests; reserva el razonamiento para diseño de `trait`s y debugging.
 4. **Escalera de verificación obligatoria (`VERIFY` + `show-me-your-work`):** ninguna tarea está terminada sin evidencia ejecutable del nivel adecuado (siempre el más barato que pruebe realmente el cambio):
    - **Nivel 1 (lógica / backend / refactor):** `python .agents/skills/verify-midulive/scripts/verify.py --doctor --unit` (`0` warnings, `0` errores de `clippy::undocumented_unsafe_blocks`, tests en verde).
-   - **Nivel 2 (UI / modales / tipografía / colores / compositor):** Nivel 1 + captura real `.png` de la ventana abierta inspeccionada visualmente con `read_file`.
+   - **Nivel 2 (UI / modales / tipografía / colores / compositor):** Nivel 1 + captura real `.png` de la ventana abierta inspeccionada visualmente con `read_file`, comprobando explícitamente:
+     - ningún texto cortado o desbordado (todo `flex_1()` con texto lleva `.min_w_0()`),
+     - ningún botón con texto apretado (usar `.small()` en modales, nunca `.xsmall()` salvo iconos puros),
+     - márgenes y aire suficientes dentro de los modales (`Settings` responsive con tamaño configurable `Compacto / Normal / Grande`).
    - **Nivel 3 (movimiento / drag / vídeo A/V / encoder):** Nivel 1 + `verify.py --all` (MP4 binario verificado) o clip corto `.mp4` (3–5 s a `1 FPS`) inspeccionado con `read_file`.
 5. **Cambios incrementales y limpios:** arregla causas raíz, no parches superficiales. Mantén los diffs pequeños y enfocados por fase.
 6. **Licencia y marca:** este repo es GPL-3.0 con términos adicionales (`NOTICE.md`, `TRADEMARKS.md`). El fork se llama **Val-Live**, usa `resources/icons/val-live.svg` y acredita *"Based on Midulive by midudev (https://github.com/midudev/midulive)"*.
