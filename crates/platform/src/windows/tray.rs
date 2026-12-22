@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindow, GetWindowLongPtrW,
     GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL, ICONINFO, IDI_APPLICATION, IsIconic,
     IsWindowVisible, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow,
+    RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow,
     SetWindowLongPtrW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu,
     TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE,
     WM_NCDESTROY, WM_RBUTTONUP, WM_SETICON, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
@@ -685,11 +685,12 @@ fn apply_taskbar_icon(exclude_hwnd: isize, hicon: HICON) {
         return;
     };
     let icon_lparam = LPARAM(hicon.0 as isize);
-    // SAFETY: `main_hwnd` pertenece al proceso actual y `hicon` permanece vivo hasta el siguiente
-    // cambio de estado o el cierre de la aplicación.
+    // SAFETY: Usamos `PostMessageW` (no bloqueante) en lugar de `SendMessageW` para evitar
+    // deadlock cruzado entre el hilo del tray y el hilo principal de GPUI; `hicon` permanece
+    // vivo hasta el siguiente cambio de estado o el cierre de la aplicación.
     unsafe {
-        let _ = SendMessageW(main_hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(icon_lparam));
-        let _ = SendMessageW(main_hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(icon_lparam));
+        let _ = PostMessageW(Some(main_hwnd), WM_SETICON, WPARAM(ICON_BIG as usize), icon_lparam);
+        let _ = PostMessageW(Some(main_hwnd), WM_SETICON, WPARAM(ICON_SMALL as usize), icon_lparam);
     }
 }
 
