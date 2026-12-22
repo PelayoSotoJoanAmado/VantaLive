@@ -26,12 +26,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, GW_OWNER,
     GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindow, GetWindowLongPtrW,
-    GetWindowThreadProcessId, HICON, ICONINFO, IDI_APPLICATION, IsIconic, IsWindowVisible,
-    LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP,
-    WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY,
-    WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL, ICONINFO, IDI_APPLICATION, IsIconic,
+    IsWindowVisible, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu,
+    TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE,
+    WM_NCDESTROY, WM_RBUTTONUP, WM_SETICON, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -459,6 +459,9 @@ fn run_tray_thread(
         return;
     }
 
+    // Aplica el ícono inicial de Val-Live también a la barra de tareas de la ventana principal.
+    apply_taskbar_icon(hwnd.0 as isize, hicon);
+
     let _ = ready_tx.send(Ok(hwnd.0 as isize));
 
     let mut msg = MSG::default();
@@ -538,12 +541,15 @@ unsafe extern "system" fn tray_wnd_proc(
                 unsafe {
                     let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
                 }
-                if let Some(ic) = new_icon
-                    && let Some(old) = state.current_custom_icon.replace(ic)
-                {
-                    // SAFETY: Liberamos el `HICON` anterior ya reemplazado en el Shell.
-                    unsafe {
-                        let _ = DestroyIcon(old);
+                if let Some(ic) = new_icon {
+                    // Actualiza también el ícono de la barra de tareas de Windows (`WM_SETICON`)
+                    // ANTES de liberar el `HICON` anterior para que el shell nunca vea un handle liberado.
+                    apply_taskbar_icon(hwnd.0 as isize, ic);
+                    if let Some(old) = state.current_custom_icon.replace(ic) {
+                        // SAFETY: Liberamos el `HICON` anterior ya reemplazado en bandeja y barra de tareas.
+                        unsafe {
+                            let _ = DestroyIcon(old);
+                        }
                     }
                 }
             }
@@ -672,6 +678,19 @@ unsafe extern "system" fn find_main_window_cb(hwnd: HWND, lparam: LPARAM) -> BOO
         return BOOL(0);
     }
     BOOL(1)
+}
+
+fn apply_taskbar_icon(exclude_hwnd: isize, hicon: HICON) {
+    let Some(main_hwnd) = find_process_main_window(exclude_hwnd) else {
+        return;
+    };
+    let icon_lparam = LPARAM(hicon.0 as isize);
+    // SAFETY: `main_hwnd` pertenece al proceso actual y `hicon` permanece vivo hasta el siguiente
+    // cambio de estado o el cierre de la aplicación.
+    unsafe {
+        let _ = SendMessageW(main_hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(icon_lparam));
+        let _ = SendMessageW(main_hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(icon_lparam));
+    }
 }
 
 fn find_process_main_window(exclude_hwnd: isize) -> Option<HWND> {

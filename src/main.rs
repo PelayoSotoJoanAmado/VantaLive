@@ -4,6 +4,7 @@
 //! Midulive: alternativa nativa a OBS para macOS. Todo el código `unsafe` (FFI con
 //! los frameworks del sistema) vive en `crates/platform`, tras APIs seguras.
 #![forbid(unsafe_code)]
+#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 #[macro_use]
 mod i18n;
