@@ -19,7 +19,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -35,12 +36,28 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCWSTR, w};
 
 const WM_TRAY_ICON: u32 = WM_APP + 42;
+const WM_TRAY_UPDATE_STATUS: u32 = WM_APP + 43;
 const TRAY_ICON_ID: u32 = 1;
 
 const CMD_TOGGLE_VISIBLE: usize = 1001;
 const CMD_TOGGLE_RECORD: usize = 1002;
 const CMD_SAVE_REPLAY: usize = 1003;
 const CMD_QUIT: usize = 1004;
+
+/// Estado visual del icono en la bandeja del sistema (bolita de estado en la esquina).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TrayStatus {
+    #[default]
+    Idle,
+    /// Grabando MP4 (bolita roja).
+    Recording,
+    /// Transmitiendo en directo (bolita cian).
+    Streaming,
+    /// Grabando y transmitiendo a la vez (bolita roja + bolita cian).
+    LiveAndRecording,
+    /// Solo Replay Buffer armado en RAM (bolita ámbar sutil).
+    ReplayOnly,
+}
 
 /// Acciones emitidas por el icono de la bandeja del sistema.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,11 +91,15 @@ impl Default for TrayLabels {
 struct TrayWindowState {
     tx: Sender<TrayAction>,
     labels: TrayLabels,
+    base_icon_rgba: Option<(Vec<u8>, u32, u32)>,
+    current_custom_icon: Option<HICON>,
+    pending_status: std::sync::Arc<std::sync::Mutex<Option<(TrayStatus, String)>>>,
 }
 
 /// Gestor RAII del icono en la bandeja del sistema de Windows.
 pub struct SystemTrayManager {
     tray_hwnd: AtomicIsize,
+    pending_status: std::sync::Arc<std::sync::Mutex<Option<(TrayStatus, String)>>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -94,12 +115,21 @@ impl SystemTrayManager {
     ) -> Result<(Self, Receiver<TrayAction>), String> {
         let (action_tx, action_rx) = mpsc::channel::<TrayAction>();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<isize, String>>(1);
+        let pending_status = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let pending_worker = std::sync::Arc::clone(&pending_status);
         let tooltip_owned = tooltip.to_string();
 
         let worker = std::thread::Builder::new()
             .name("val-live-tray".to_string())
             .spawn(move || {
-                run_tray_thread(tooltip_owned, icon_rgba, labels, action_tx, ready_tx);
+                run_tray_thread(
+                    tooltip_owned,
+                    icon_rgba,
+                    labels,
+                    action_tx,
+                    pending_worker,
+                    ready_tx,
+                );
             })
             .map_err(|e| format!("Failed to spawn val-live-tray thread: {e}"))?;
 
@@ -118,10 +148,27 @@ impl SystemTrayManager {
         Ok((
             Self {
                 tray_hwnd: AtomicIsize::new(hwnd_raw),
+                pending_status,
                 worker: Some(worker),
             },
             action_rx,
         ))
+    }
+
+    /// Actualiza el icono de la bandeja con la bolita de estado (`Recording`/`Streaming`/`LiveAndRecording`/`ReplayOnly`)
+    /// y el tooltip visible al pasar el cursor.
+    pub fn set_status(&self, status: TrayStatus, tooltip: &str) {
+        if let Ok(mut guard) = self.pending_status.lock() {
+            *guard = Some((status, tooltip.to_string()));
+        }
+        let raw = self.tray_hwnd.load(Ordering::Acquire);
+        if raw != 0 {
+            let hwnd = HWND(raw as *mut c_void);
+            // SAFETY: `PostMessageW` notifica al hilo del tray que aplique el nuevo estado.
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_TRAY_UPDATE_STATUS, WPARAM(0), LPARAM(0));
+            }
+        }
     }
 
     /// Alterna la visibilidad de la ventana principal de Val-Live (ocultar a bandeja / restaurar).
@@ -238,11 +285,81 @@ fn create_hicon_from_rgba(rgba: &[u8], width: u32, height: u32) -> Option<HICON>
     icon
 }
 
+/// Dibuja un círculo anti-aliased con borde oscuro sobre un buffer RGBA8 para indicar estado en el tray.
+fn paint_status_dot(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    fill_rgb: [u8; 3],
+) {
+    let border_r = radius + 1.6;
+    let w = width as usize;
+    let h = height as usize;
+    for y in 0..h {
+        for x in 0..w {
+            let dx = (x as f32 + 0.5) - cx;
+            let dy = (y as f32 + 0.5) - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist <= border_r + 0.7 {
+                let idx = (y * w + x) * 4;
+                if dist <= radius {
+                    rgba[idx] = fill_rgb[0];
+                    rgba[idx + 1] = fill_rgb[1];
+                    rgba[idx + 2] = fill_rgb[2];
+                    rgba[idx + 3] = 255;
+                } else if dist <= border_r {
+                    // Anillo oscuro (#0D0F14) para alto contraste sobre el ícono Val-Live.
+                    rgba[idx] = 13;
+                    rgba[idx + 1] = 15;
+                    rgba[idx + 2] = 20;
+                    rgba[idx + 3] = 255;
+                }
+            }
+        }
+    }
+}
+
+fn build_status_icon_rgba(
+    base: &(Vec<u8>, u32, u32),
+    status: TrayStatus,
+) -> (Vec<u8>, u32, u32) {
+    let (ref src, w, h) = *base;
+    let mut px = src.clone();
+    let wf = w as f32;
+    let hf = h as f32;
+    let r = (wf.min(hf) * 0.21).max(3.2);
+    let br_x = wf - r - 1.5;
+    let br_y = hf - r - 1.5;
+    let bl_x = r + 1.5;
+
+    match status {
+        TrayStatus::Idle => {}
+        TrayStatus::Recording => {
+            paint_status_dot(&mut px, w, h, br_x, br_y, r, [239, 68, 68]); // Rojo REC
+        }
+        TrayStatus::Streaming => {
+            paint_status_dot(&mut px, w, h, br_x, br_y, r, [34, 211, 238]); // Cian LIVE
+        }
+        TrayStatus::LiveAndRecording => {
+            paint_status_dot(&mut px, w, h, br_x, br_y, r, [239, 68, 68]); // Rojo REC (der)
+            paint_status_dot(&mut px, w, h, bl_x, br_y, r, [34, 211, 238]); // Cian LIVE (izq)
+        }
+        TrayStatus::ReplayOnly => {
+            paint_status_dot(&mut px, w, h, br_x, br_y, r * 0.85, [245, 158, 11]); // Ámbar Replay
+        }
+    }
+    (px, w, h)
+}
+
 fn run_tray_thread(
     tooltip: String,
     icon_rgba: Option<(Vec<u8>, u32, u32)>,
     labels: TrayLabels,
     tx: Sender<TrayAction>,
+    pending_status: std::sync::Arc<std::sync::Mutex<Option<(TrayStatus, String)>>>,
     ready_tx: mpsc::SyncSender<Result<isize, String>>,
 ) {
     // SAFETY: `GetModuleHandleW(None)` devuelve el `HMODULE` del ejecutable actual.
@@ -267,7 +384,24 @@ fn run_tray_thread(
         let _ = RegisterClassExW(&wc);
     }
 
-    let state = Box::new(TrayWindowState { tx, labels });
+    let custom_icon = icon_rgba
+        .as_ref()
+        .and_then(|(px, w, h)| create_hicon_from_rgba(px, *w, *h));
+    let hicon = match custom_icon {
+        Some(ic) => ic,
+        None => {
+            // SAFETY: Carga del ícono de aplicación por defecto como fallback.
+            unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() }
+        }
+    };
+
+    let state = Box::new(TrayWindowState {
+        tx,
+        labels,
+        base_icon_rgba: icon_rgba,
+        current_custom_icon: custom_icon,
+        pending_status,
+    });
     let state_ptr = Box::into_raw(state);
 
     // SAFETY: Creamos una ventana oculta (no `WS_VISIBLE`, `WS_EX_TOOLWINDOW`) para recibir
@@ -290,23 +424,15 @@ fn run_tray_thread(
     } {
         Ok(h) => h,
         Err(e) => {
-            // SAFETY: `CreateWindowExW` falló, recuperamos el `Box` para evitar fuga.
+            // SAFETY: `CreateWindowExW` falló, recuperamos el `Box` y liberamos `HICON` si aplica.
             unsafe {
-                drop(Box::from_raw(state_ptr));
+                let boxed = Box::from_raw(state_ptr);
+                if let Some(ic) = boxed.current_custom_icon {
+                    let _ = DestroyIcon(ic);
+                }
             }
             let _ = ready_tx.send(Err(format!("CreateWindowExW(tray) failed: {e}")));
             return;
-        }
-    };
-
-    let custom_icon = icon_rgba
-        .as_ref()
-        .and_then(|(px, w, h)| create_hicon_from_rgba(px, *w, *h));
-    let hicon = match custom_icon {
-        Some(ic) => ic,
-        None => {
-            // SAFETY: Carga del ícono de aplicación por defecto como fallback.
-            unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() }
         }
     };
 
@@ -325,12 +451,9 @@ fn run_tray_thread(
     // SAFETY: `nid` apunta a `hwnd` y `hicon` válidos creados en este hilo.
     let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool();
     if !added {
-        // SAFETY: Limpieza si el Shell rechazó añadir el icono.
+        // SAFETY: Limpieza si el Shell rechazó añadir el icono (`WM_NCDESTROY` liberará el `Box`).
         unsafe {
             let _ = DestroyWindow(hwnd);
-            if let Some(ic) = custom_icon {
-                let _ = DestroyIcon(ic);
-            }
         }
         let _ = ready_tx.send(Err("Shell_NotifyIconW(NIM_ADD) failed".to_string()));
         return;
@@ -346,9 +469,6 @@ fn run_tray_thread(
             DispatchMessageW(&msg);
         }
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-        if let Some(ic) = custom_icon {
-            let _ = DestroyIcon(ic);
-        }
     }
 }
 
@@ -387,6 +507,48 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_TRAY_UPDATE_STATUS => {
+            // SAFETY: Leemos el puntero mutable a `TrayWindowState` almacenado en `GWLP_USERDATA`.
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut TrayWindowState;
+            // SAFETY: `ptr` es nulo o apunta a un `TrayWindowState` vivo hasta `WM_NCDESTROY`.
+            if let Some(state) = unsafe { ptr.as_mut() }
+                && let Ok(mut guard) = state.pending_status.lock()
+                && let Some((status, tooltip)) = guard.take()
+            {
+                drop(guard);
+                let new_icon = state.base_icon_rgba.as_ref().and_then(|base| {
+                    let (px, w, h) = build_status_icon_rgba(base, status);
+                    create_hicon_from_rgba(&px, w, h)
+                });
+                let mut nid = NOTIFYICONDATAW {
+                    cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: hwnd,
+                    uID: TRAY_ICON_ID,
+                    uFlags: NIF_TIP,
+                    ..Default::default()
+                };
+                if let Some(ic) = new_icon {
+                    nid.uFlags |= NIF_ICON;
+                    nid.hIcon = ic;
+                }
+                let tip_wide: Vec<u16> =
+                    tooltip.encode_utf16().take(nid.szTip.len() - 1).collect();
+                nid.szTip[..tip_wide.len()].copy_from_slice(&tip_wide);
+                // SAFETY: `Shell_NotifyIconW(NIM_MODIFY)` actualiza icono y tooltip en la bandeja.
+                unsafe {
+                    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                }
+                if let Some(ic) = new_icon
+                    && let Some(old) = state.current_custom_icon.replace(ic)
+                {
+                    // SAFETY: Liberamos el `HICON` anterior ya reemplazado en el Shell.
+                    unsafe {
+                        let _ = DestroyIcon(old);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_CLOSE => {
             // SAFETY: Destruye la ventana del hilo de bandeja.
             unsafe {
@@ -407,7 +569,10 @@ unsafe extern "system" fn tray_wnd_proc(
             if !ptr.is_null() {
                 // SAFETY: `ptr` fue creado con `Box::into_raw` en `run_tray_thread` y se libera una sola vez.
                 unsafe {
-                    drop(Box::from_raw(ptr));
+                    let boxed = Box::from_raw(ptr);
+                    if let Some(ic) = boxed.current_custom_icon {
+                        let _ = DestroyIcon(ic);
+                    }
                 }
             }
             // SAFETY: Llamada estándar a `DefWindowProcW`.

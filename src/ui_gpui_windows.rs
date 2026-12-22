@@ -63,7 +63,7 @@ use ::platform::windows::hotkeys::{
     format_keystroke_combo, play_feedback_tone,
 };
 use ::platform::windows::mixer::{self, MixerConfig, MixerPeaks, WindowsAudioMixer};
-use ::platform::windows::tray::{SystemTrayManager, TrayAction, TrayLabels};
+use ::platform::windows::tray::{SystemTrayManager, TrayAction, TrayLabels, TrayStatus};
 use ::platform::windows::preview::PreviewFrameSlot;
 use smallvec::smallvec;
 use std::borrow::Cow;
@@ -2840,7 +2840,6 @@ fn gpui_engine_loop(
             }
         }
         if capture_lost {
-            desktop = None;
             capture_retry_attempts = 0;
             capture_lost_since.get_or_insert_with(Instant::now);
             // Al entrar o salir de pantalla completa exclusiva (ej. Valorant), Windows invalida
@@ -5283,6 +5282,7 @@ struct MiduliveWindowsShell {
     hotkey_manager: Option<GlobalHotkeyManager>,
     tray_manager: Option<SystemTrayManager>,
     tray_rx: Option<Receiver<TrayAction>>,
+    last_tray_status: TrayStatus,
     shortcut_status: Option<String>,
     hotkey_status: HotkeyRegistrationStatus,
     capturing_hotkey: Option<HotkeyAction>,
@@ -5619,6 +5619,7 @@ impl MiduliveWindowsShell {
             hotkey_manager: Some(hotkey_mgr),
             tray_manager,
             tray_rx,
+            last_tray_status: TrayStatus::Idle,
             shortcut_status: None,
             hotkey_status,
             capturing_hotkey: None,
@@ -5896,6 +5897,35 @@ impl MiduliveWindowsShell {
                 .is_some_and(|t| t.elapsed() >= Duration::from_millis(400))
         {
             self.flush_persisted_scenes();
+        }
+
+        let next_tray_status = match (
+            self.state.phase == RecordingPhase::Recording && !self.state.recording_paused,
+            self.state.stream_phase == StreamPhase::Live,
+            self.state.replay_active,
+        ) {
+            (true, true, _) => TrayStatus::LiveAndRecording,
+            (true, false, _) => TrayStatus::Recording,
+            (false, true, _) => TrayStatus::Streaming,
+            (false, false, true) => TrayStatus::ReplayOnly,
+            (false, false, false) => TrayStatus::Idle,
+        };
+        if next_tray_status != self.last_tray_status {
+            self.last_tray_status = next_tray_status;
+            if let Some(tray) = self.tray_manager.as_ref() {
+                let tip = match next_tray_status {
+                    TrayStatus::Idle => "Val-Live",
+                    TrayStatus::Recording => tr("Val-Live · Grabando (REC)", "Val-Live · Recording (REC)"),
+                    TrayStatus::Streaming => tr("Val-Live · En vivo (LIVE)", "Val-Live · Live (Streaming)"),
+                    TrayStatus::LiveAndRecording => {
+                        tr("Val-Live · En vivo + Grabando", "Val-Live · Live + Recording")
+                    }
+                    TrayStatus::ReplayOnly => {
+                        tr("Val-Live · Replay Buffer activo", "Val-Live · Replay Buffer armed")
+                    }
+                };
+                tray.set_status(next_tray_status, tip);
+            }
         }
 
         if changed && !window_hidden {
