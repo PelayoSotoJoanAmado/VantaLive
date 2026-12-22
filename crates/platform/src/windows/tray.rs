@@ -9,13 +9,15 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
     DeleteObject, HBITMAP, HDC, HGDIOBJ,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
@@ -550,6 +552,110 @@ fn toggle_process_main_window(exclude_hwnd: isize) -> bool {
         unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
     set_process_main_window_visible(exclude_hwnd, !currently_visible);
     !currently_visible
+}
+
+/// Guardia RAII de instancia única en Windows (`Local\ValLiveSingleInstanceMutex`).
+///
+/// Si ya existe otra instancia de Val-Live en ejecución, restaura y enfoca su ventana
+/// (incluso si estaba oculta en la bandeja del sistema) y devuelve `None`.
+pub struct SingleInstanceGuard {
+    mutex: HANDLE,
+}
+
+impl SingleInstanceGuard {
+    /// Intenta adquirir el mutex de instancia única. Devuelve `None` si ya hay otro Val-Live abierto.
+    pub fn acquire_or_focus_existing() -> Option<Self> {
+        // SAFETY: `CreateMutexW` crea o abre un mutex con nombre en la sesión local del usuario.
+        let Ok(handle) = (unsafe { CreateMutexW(None, false, w!("Local\\ValLiveSingleInstanceMutex")) }) else {
+            return None;
+        };
+        // SAFETY: `GetLastError` consulta inmediatamente si el mutex ya existía.
+        let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        if already_exists {
+            focus_existing_val_live_window();
+            // SAFETY: Cerramos nuestra referencia duplicada al mutex antes de salir.
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            return None;
+        }
+        Some(Self { mutex: handle })
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.mutex.is_invalid() {
+            // SAFETY: Liberamos el handle de mutex propiedad de esta guardia.
+            unsafe {
+                let _ = CloseHandle(self.mutex);
+            }
+        }
+    }
+}
+
+struct ExistingWindowFindCtx {
+    own_pid: u32,
+    found: Option<HWND>,
+}
+
+unsafe extern "system" fn find_existing_val_live_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: `lparam` apunta a `ExistingWindowFindCtx` en el stack de `focus_existing_val_live_window`.
+    let ctx = unsafe { &mut *(lparam.0 as *mut ExistingWindowFindCtx) };
+    let mut win_pid = 0u32;
+    // SAFETY: `GetWindowThreadProcessId` escribe el PID de `hwnd` en `win_pid`.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
+    }
+    if win_pid == ctx.own_pid {
+        return BOOL(1);
+    }
+    // SAFETY: Solo consideramos ventanas de nivel superior sin propietario.
+    let owner = unsafe { GetWindow(hwnd, GW_OWNER) };
+    if owner.is_ok_and(|o| !o.0.is_null()) {
+        return BOOL(1);
+    }
+    let mut title_buf = [0u16; 64];
+    // SAFETY: Lectura acotada del título de la ventana.
+    let len = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(hwnd, &mut title_buf)
+    };
+    if len <= 0 {
+        return BOOL(1);
+    }
+    let title = String::from_utf16_lossy(&title_buf[..len as usize]);
+    if title.starts_with("Val-Live") {
+        ctx.found = Some(hwnd);
+        return BOOL(0);
+    }
+    BOOL(1)
+}
+
+fn focus_existing_val_live_window() {
+    // SAFETY: Consulta el PID propio para ignorar ventanas del proceso actual.
+    let own_pid = unsafe { GetCurrentProcessId() };
+    let mut ctx = ExistingWindowFindCtx {
+        own_pid,
+        found: None,
+    };
+    // SAFETY: `EnumWindows` ejecuta el callback síncronamente mientras `ctx` vive.
+    unsafe {
+        let _ = EnumWindows(
+            Some(find_existing_val_live_cb),
+            LPARAM((&mut ctx as *mut ExistingWindowFindCtx) as isize),
+        );
+    }
+    if let Some(hwnd) = ctx.found {
+        // SAFETY: Restauramos y enfocamos la ventana existente de Val-Live (incluso desde bandeja).
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
 }
 
 #[cfg(test)]

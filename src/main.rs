@@ -162,6 +162,21 @@ fn main() {
         logging::flush();
         std::process::exit(code);
     }
+    // Evitar abrir 2 instancias de Val-Live a la vez: si ya hay una abierta (o en la bandeja),
+    // restaura y enfoca la ventana existente y cierra esta copia limpiamente.
+    let _single_instance = if std::env::var_os("VAL_LIVE_VERIFY_TAB").is_none() {
+        match platform::windows::tray::SingleInstanceGuard::acquire_or_focus_existing() {
+            Some(guard) => Some(guard),
+            None => {
+                log::info!("Val-Live is already running; focused existing window");
+                logging::flush();
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
     // Por defecto (y también con `--gpui`), abrimos la interfaz GPUI nativa de Midulive.
     let force_mic = flag(&args, "--mic");
     ui_gpui_windows::run_with_options(force_mic);

@@ -870,6 +870,7 @@ pub struct GpuiRecorderState {
     pub hotkey_feedback_sound: bool,
     pub hotkeys: HotkeySettings,
     pub settings_size: u8,
+    pub minimize_to_tray: bool,
     pub output_dir: String,
     pub free_space_bytes: Option<u64>,
     pub peaks: MixerPeaks,
@@ -946,6 +947,7 @@ impl GpuiRecorderState {
             hotkey_feedback_sound: true,
             hotkeys: HotkeySettings::default(),
             settings_size: 1,
+            minimize_to_tray: false,
             output_dir,
             free_space_bytes,
             peaks: MixerPeaks::default(),
@@ -4221,6 +4223,7 @@ fn persist_shell_config(
     cfg.ui.hotkey_feedback_sound = state.hotkey_feedback_sound;
     cfg.ui.hotkeys = state.hotkeys.clone();
     cfg.ui.settings_size = state.settings_size.min(2);
+    cfg.ui.minimize_to_tray = state.minimize_to_tray;
     for item in destinations {
         let updated = item.to_config_dest();
         if let Some(existing) = cfg
@@ -5289,6 +5292,7 @@ struct MiduliveWindowsShell {
     preview_paused: bool,
     preview_paused_for_gaming: bool,
     closing: bool,
+    force_quit: bool,
     scenes_dirty_since: Option<Instant>,
     focus_handle: FocusHandle,
     _subs: Vec<Subscription>,
@@ -5377,6 +5381,7 @@ impl MiduliveWindowsShell {
         state.hotkey_feedback_sound = cfg.ui.hotkey_feedback_sound;
         state.hotkeys = cfg.ui.hotkeys.clone();
         state.settings_size = cfg.ui.settings_size.min(2);
+        state.minimize_to_tray = cfg.ui.minimize_to_tray;
 
         let initial_bindings = vec![
             (HotkeyAction::SaveReplay, state.hotkeys.save_replay.clone()),
@@ -5428,8 +5433,19 @@ impl MiduliveWindowsShell {
         // eliminando el spam de `ERROR_INVALID_WINDOW_HANDLE (0x80070578)` al cerrar.
         let shell = cx.weak_entity();
         window.on_window_should_close(cx, move |_window, cx| {
-            let _ = shell.update(cx, |this, _cx| this.begin_shutdown());
-            true
+            let mut allow_close = true;
+            let _ = shell.update(cx, |this, _cx| {
+                if this.state.minimize_to_tray
+                    && !this.force_quit
+                    && let Some(tray) = this.tray_manager.as_ref()
+                {
+                    tray.set_main_window_visible(false);
+                    allow_close = false;
+                } else {
+                    this.begin_shutdown();
+                }
+            });
+            allow_close
         });
 
         let mut subs = vec![
@@ -5612,6 +5628,7 @@ impl MiduliveWindowsShell {
             preview_paused: false,
             preview_paused_for_gaming: false,
             closing: false,
+            force_quit: false,
             scenes_dirty_since: None,
             focus_handle,
             _subs: subs,
@@ -5692,6 +5709,7 @@ impl MiduliveWindowsShell {
                     self.save_replay_clip(cx);
                 }
                 TrayAction::Quit => {
+                    self.force_quit = true;
                     self.begin_shutdown();
                     cx.quit();
                     return false;
@@ -5712,11 +5730,13 @@ impl MiduliveWindowsShell {
             let hotkey_feedback_sound = self.state.hotkey_feedback_sound;
             let hotkeys = self.state.hotkeys.clone();
             let settings_size = self.state.settings_size;
+            let minimize_to_tray = self.state.minimize_to_tray;
             self.state = guard.state.clone();
             self.state.pause_preview_on_record = pause_preview_on_record;
             self.state.hotkey_feedback_sound = hotkey_feedback_sound;
             self.state.hotkeys = hotkeys;
             self.state.settings_size = settings_size;
+            self.state.minimize_to_tray = minimize_to_tray;
             if self.state.last_replay_saved_seq != self.last_seen_replay_seq {
                 self.last_seen_replay_seq = self.state.last_replay_saved_seq;
                 let clip_label = self
@@ -10235,14 +10255,48 @@ impl Render for MiduliveWindowsShell {
                             v_flex()
                                 .gap_2p5()
                                 .child(
-                                    div()
-                                        .min_w_0()
-                                        .text_size(px(13.))
-                                        .text_color(theme.muted_foreground)
-                                        .child(tr(
-                                            "Val-Live incluye un icono permanente junto al reloj de Windows para grabar, guardar clips o mostrar/ocultar la ventana sin ocupar la barra de tareas.",
-                                            "Val-Live runs a Windows system tray icon near the clock to record, save clips, or show/hide the window without cluttering the taskbar.",
-                                        )),
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_3()
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.5))
+                                                        .font_medium()
+                                                        .text_color(theme.foreground)
+                                                        .child(tr(
+                                                            "Ocultar a la bandeja al pulsar × (en vez de cerrar)",
+                                                            "Minimize to system tray on × (instead of quitting)",
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(tr(
+                                                            "Deja Val-Live corriendo en segundo plano junto al reloj (Replay Buffer y atajos activos). Para cerrar del todo: clic derecho en el icono → Salir.",
+                                                            "Keeps Val-Live running in the background near the clock (Replay Buffer & hotkeys active). To quit completely: right-click tray icon → Quit.",
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            Switch::new("toggle-minimize-to-tray")
+                                                .checked(self.state.minimize_to_tray)
+                                                .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                                    this.state.minimize_to_tray = *on;
+                                                    persist_shell_config(
+                                                        &this.state,
+                                                        &this.destinations,
+                                                        this.language,
+                                                    );
+                                                    cx.notify();
+                                                })),
+                                        ),
                                 )
                                 .child(
                                     h_flex()
