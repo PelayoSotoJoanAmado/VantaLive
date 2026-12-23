@@ -63,7 +63,7 @@ Requires Windows 10/11 (x64) and a Rust MSVC toolchain (`x86_64-pc-windows-msvc`
 ```powershell
 # Optimized release build (no console window, LTO enabled)
 cargo build --release
-.\target\release\midulive.exe
+.\target\release\vantalive.exe
 
 # Fast development run (with console logs)
 cargo run

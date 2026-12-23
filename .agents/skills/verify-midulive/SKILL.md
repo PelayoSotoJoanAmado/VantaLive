@@ -9,7 +9,7 @@ description: >-
 
 # Verify Midulive (Windows)
 
-Drives the real Midulive Windows binary (`midulive.exe`), checks safety invariants (`#![forbid(unsafe_code)]` + documented `// SAFETY:` blocks in `crates/platform`), runs all workspace tests, and validates real hardware-encoded MP4 output.
+Drives the real VantaLive Windows binary (`vantalive.exe`), checks safety invariants (`#![forbid(unsafe_code)]` + documented `// SAFETY:` blocks in `crates/platform`), runs all workspace tests, and validates real hardware-encoded MP4 output.
 
 ## Launch
 

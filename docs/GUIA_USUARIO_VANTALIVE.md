@@ -8,7 +8,7 @@
 
 ## 1. Primeros pasos en 1 minuto
 
-1. **Abre VantaLive** desde `VantaLive` en tu Escritorio (o `target\release\midulive.exe`).
+1. **Abre VantaLive** desde `VantaLive` en tu Escritorio (o `target\release\vantalive.exe`).
    - Para crear el acceso directo con ícono propio en tu Escritorio: abre **`Settings → General`** y pulsa **`Crear acceso directo en el Escritorio`**.
 2. **Elige tu calidad según lo que vas a hacer** (`Settings → Recording`):
    - **Gaming / Valorant** *(0 % pérdida FPS)*: `1080p · 60 fps · 10,000 kbps · HEVC HW` (~45 % menos espacio en disco que H.264) + pausa automática del preview.

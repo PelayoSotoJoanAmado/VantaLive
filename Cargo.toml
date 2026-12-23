@@ -5,6 +5,10 @@ edition = "2024"
 license = "GPL-3.0-only"
 publish = false
 
+[[bin]]
+name = "vantalive"
+path = "src/main.rs"
+
 [dependencies]
 anyhow = "1.0.104"
 arrayvec = "0.7.8"
