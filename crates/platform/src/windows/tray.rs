@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Icono nativo en la bandeja del sistema de Windows (System Tray) usando
 //! `Shell_NotifyIconW`, menú contextual Win32 (`CreatePopupMenu` / `TrackPopupMenu`)
-//! y control de visibilidad de la ventana principal de Val-Live.
+//! y control de visibilidad de la ventana principal de VantaLive.
 //!
 //! Todo FFI `unsafe` vive encapsulado aquí con comentarios `// SAFETY:`.
 
@@ -80,10 +80,10 @@ pub struct TrayLabels {
 impl Default for TrayLabels {
     fn default() -> Self {
         Self {
-            toggle_visible: "Show / Hide Val-Live".to_string(),
+            toggle_visible: "Show / Hide VantaLive".to_string(),
             toggle_recording: "Start / Stop recording".to_string(),
             save_replay: "Save clip (Replay)".to_string(),
-            quit: "Quit Val-Live".to_string(),
+            quit: "Quit VantaLive".to_string(),
         }
     }
 }
@@ -120,7 +120,7 @@ impl SystemTrayManager {
         let tooltip_owned = tooltip.to_string();
 
         let worker = std::thread::Builder::new()
-            .name("val-live-tray".to_string())
+            .name("vantalive-tray".to_string())
             .spawn(move || {
                 run_tray_thread(
                     tooltip_owned,
@@ -131,7 +131,7 @@ impl SystemTrayManager {
                     ready_tx,
                 );
             })
-            .map_err(|e| format!("Failed to spawn val-live-tray thread: {e}"))?;
+            .map_err(|e| format!("Failed to spawn vantalive-tray thread: {e}"))?;
 
         let hwnd_raw = match ready_rx.recv() {
             Ok(Ok(raw)) => raw,
@@ -171,13 +171,13 @@ impl SystemTrayManager {
         }
     }
 
-    /// Alterna la visibilidad de la ventana principal de Val-Live (ocultar a bandeja / restaurar).
+    /// Alterna la visibilidad de la ventana principal de VantaLive (ocultar a bandeja / restaurar).
     pub fn toggle_main_window(&self) -> bool {
         let own_tray = self.tray_hwnd.load(Ordering::Acquire);
         toggle_process_main_window(own_tray)
     }
 
-    /// Muestra u oculta explícitamente la ventana principal de Val-Live.
+    /// Muestra u oculta explícitamente la ventana principal de VantaLive.
     pub fn set_main_window_visible(&self, visible: bool) {
         let own_tray = self.tray_hwnd.load(Ordering::Acquire);
         set_process_main_window_visible(own_tray, visible);
@@ -311,7 +311,7 @@ fn paint_status_dot(
                     rgba[idx + 2] = fill_rgb[2];
                     rgba[idx + 3] = 255;
                 } else if dist <= border_r {
-                    // Anillo oscuro (#0D0F14) para alto contraste sobre el ícono Val-Live.
+                    // Anillo oscuro (#0D0F14) para alto contraste sobre el ícono VantaLive.
                     rgba[idx] = 13;
                     rgba[idx + 1] = 15;
                     rgba[idx + 2] = 20;
@@ -371,7 +371,7 @@ fn run_tray_thread(
         }
     };
 
-    let class_name = w!("ValLiveTrayWindowClass");
+    let class_name = w!("VantaLiveTrayWindowClass");
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(tray_wnd_proc),
@@ -410,7 +410,7 @@ fn run_tray_thread(
         CreateWindowExW(
             WS_EX_TOOLWINDOW,
             class_name,
-            w!("Val-Live Tray"),
+            w!("VantaLive Tray"),
             WS_OVERLAPPED,
             0,
             0,
@@ -670,7 +670,7 @@ unsafe extern "system" fn find_main_window_cb(hwnd: HWND, lparam: LPARAM) -> BOO
         return BOOL(1);
     }
     let title = String::from_utf16_lossy(&title_buf[..len as usize]);
-    if title.contains("Val-Live") || title.contains("Midulive") {
+    if title.contains("VantaLive") || title.contains("Midulive") {
         ctx.found = Some(hwnd);
         return BOOL(0);
     }
@@ -736,19 +736,19 @@ fn toggle_process_main_window(exclude_hwnd: isize) -> bool {
     !currently_visible
 }
 
-/// Guardia RAII de instancia única en Windows (`Local\ValLiveSingleInstanceMutex`).
+/// Guardia RAII de instancia única en Windows (`Local\VantaLiveSingleInstanceMutex`).
 ///
-/// Si ya existe otra instancia de Val-Live en ejecución, restaura y enfoca su ventana
+/// Si ya existe otra instancia de VantaLive en ejecución, restaura y enfoca su ventana
 /// (incluso si estaba oculta en la bandeja del sistema) y devuelve `None`.
 pub struct SingleInstanceGuard {
     mutex: HANDLE,
 }
 
 impl SingleInstanceGuard {
-    /// Intenta adquirir el mutex de instancia única. Devuelve `None` si ya hay otro Val-Live abierto.
+    /// Intenta adquirir el mutex de instancia única. Devuelve `None` si ya hay otro VantaLive abierto.
     pub fn acquire_or_focus_existing() -> Option<Self> {
         // SAFETY: `CreateMutexW` crea o abre un mutex con nombre en la sesión local del usuario.
-        let Ok(handle) = (unsafe { CreateMutexW(None, false, w!("Local\\ValLiveSingleInstanceMutex")) }) else {
+        let Ok(handle) = (unsafe { CreateMutexW(None, false, w!("Local\\VantaLiveSingleInstanceMutex")) }) else {
             return None;
         };
         // SAFETY: `GetLastError` consulta inmediatamente si el mutex ya existía.
@@ -806,7 +806,7 @@ unsafe extern "system" fn find_existing_val_live_cb(hwnd: HWND, lparam: LPARAM) 
         return BOOL(1);
     }
     let title = String::from_utf16_lossy(&title_buf[..len as usize]);
-    if title.starts_with("Val-Live") {
+    if title.starts_with("VantaLive") {
         ctx.found = Some(hwnd);
         return BOOL(0);
     }
@@ -828,7 +828,7 @@ fn focus_existing_val_live_window() {
         );
     }
     if let Some(hwnd) = ctx.found {
-        // SAFETY: Restauramos y enfocamos la ventana existente de Val-Live (incluso desde bandeja).
+        // SAFETY: Restauramos y enfocamos la ventana existente de VantaLive (incluso desde bandeja).
         unsafe {
             if IsIconic(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);

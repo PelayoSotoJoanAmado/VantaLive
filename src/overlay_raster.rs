@@ -295,7 +295,7 @@ pub struct TitleConfig {
 impl Default for TitleConfig {
     fn default() -> Self {
         Self {
-            heading: "Building Val-Live for Windows".to_string(),
+            heading: "Building VantaLive for Windows".to_string(),
             subtitle: "Direct3D 11 + Rust + GPUI · Live coding".to_string(),
             show_live_badge: true,
             accent_rgba: [124, 108, 245, 255],
@@ -1123,10 +1123,10 @@ impl SceneManager {
 
 const MAX_LOGO_DIM: u32 = 512;
 
-/// SVG embebido por defecto de Val-Live (`resources/icons/val-live.svg`).
-const DEFAULT_LOGO_SVG: &str = include_str!("../resources/icons/val-live.svg");
+/// SVG embebido por defecto de VantaLive (`resources/icons/vantalive.svg`).
+const DEFAULT_LOGO_SVG: &str = include_str!("../resources/icons/vantalive.svg");
 
-/// Rasteriza el ícono propio de Val-Live (`resources/icons/val-live.svg`) a RGBA8
+/// Rasteriza el ícono propio de VantaLive (`resources/icons/vantalive.svg`) a RGBA8
 /// recto (sin premultiplicar) de `size × size` para la bandeja del sistema y `.ico`.
 pub fn rasterize_val_live_icon_rgba(size: u32) -> Option<(Vec<u8>, u32, u32)> {
     let dim = size.clamp(16, 256);
@@ -1143,7 +1143,7 @@ pub fn rasterize_val_live_icon_rgba(size: u32) -> Option<(Vec<u8>, u32, u32)> {
     Some((buf.pixels, buf.width, buf.height))
 }
 
-/// Rasteriza un logotipo desde SVG/PNG/JPEG o el ícono propio embebido de Val-Live.
+/// Rasteriza un logotipo desde SVG/PNG/JPEG o el ícono propio embebido de VantaLive.
 pub fn rasterize_logo(cfg: &LogoConfig) -> RasterBuffer {
     if let Some(path) = &cfg.path {
         if let Some(buf) = try_rasterize_logo_path(path) {
@@ -2513,7 +2513,7 @@ mod tests {
             manager: mgr,
         };
         let path = std::env::temp_dir().join(format!(
-            "val-live-scenes-test-{}.json",
+            "vantalive-scenes-test-{}.json",
             std::process::id()
         ));
         persisted.save_to_path(&path).expect("save scenes json");
@@ -2563,7 +2563,7 @@ mod tests {
             manager: mgr,
         };
         let path = std::env::temp_dir().join(format!(
-            "val-live-web-scene-test-{}.json",
+            "vantalive-web-scene-test-{}.json",
             std::process::id()
         ));
         persisted.save_to_path(&path).expect("save web scene json");

@@ -376,7 +376,7 @@ impl GlobalHotkeyManager {
         let pending_worker = Arc::clone(&pending);
 
         let join = std::thread::Builder::new()
-            .name("val-live-hotkeys".to_string())
+            .name("vantalive-hotkeys".to_string())
             .spawn(move || hotkey_thread_loop(ready_tx, event_tx, pending_worker))
             .ok();
 
@@ -577,7 +577,7 @@ pub fn play_feedback_tone(tone: FeedbackTone) {
         FeedbackTone::Error => &[(240, 110)],
     };
 
-    super::spawn_detached("val-live-tone", move || {
+    super::spawn_detached("vantalive-tone", move || {
         for &(freq, ms) in notes {
             // SAFETY: Win32 `Beep(dwFreq, dwDuration)` accepts frequency in 37..=32767 Hz
             // and duration in milliseconds; called on a detached thread so it never blocks UI.

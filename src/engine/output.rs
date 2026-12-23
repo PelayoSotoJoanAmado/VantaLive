@@ -870,7 +870,7 @@ mod tests {
         let mut dest = Destination::new(Platform::Custom);
         dest.enabled = true;
         dest.server = format!("rtmp://127.0.0.1:{port}/live");
-        dest.key = "val-live-test".into();
+        dest.key = "vantalive-test".into();
 
         let (live_tx, live_rx) = bounded(1);
         let mut headers = Headers::default();

@@ -82,7 +82,7 @@ fn main() {
 fn main() {
     logging::init();
     log::info!(
-        "Val-Live {} · Windows ({})",
+        "VantaLive {} · Windows ({})",
         env!("CARGO_PKG_VERSION"),
         platform::windows::BACKEND_NAME,
     );
@@ -163,13 +163,13 @@ fn main() {
         logging::flush();
         std::process::exit(code);
     }
-    // Evitar abrir 2 instancias de Val-Live a la vez: si ya hay una abierta (o en la bandeja),
+    // Evitar abrir 2 instancias de VantaLive a la vez: si ya hay una abierta (o en la bandeja),
     // restaura y enfoca la ventana existente y cierra esta copia limpiamente.
-    let _single_instance = if std::env::var_os("VAL_LIVE_VERIFY_TAB").is_none() {
+    let _single_instance = if std::env::var_os("VANTALIVE_VERIFY_TAB").is_none() {
         match platform::windows::tray::SingleInstanceGuard::acquire_or_focus_existing() {
             Some(guard) => Some(guard),
             None => {
-                log::info!("Val-Live is already running; focused existing window");
+                log::info!("VantaLive is already running; focused existing window");
                 logging::flush();
                 return;
             }

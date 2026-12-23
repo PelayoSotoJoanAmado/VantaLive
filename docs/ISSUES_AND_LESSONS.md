@@ -1,6 +1,6 @@
-# Val-Live (Windows Port) — Diario de Issues y Lecciones Aprendidas
+# VantaLive (Windows Port) — Diario de Issues y Lecciones Aprendidas
 
-Registro técnico de los bugs reales más memorables que aparecieron durante el port nativo de **Midulive (macOS / Apple Silicon)** hacia **Val-Live (Windows / Direct3D 11 + Media Foundation + GPUI)**, su causa raíz y cómo se resolvieron de forma definitiva.
+Registro técnico de los bugs reales más memorables que aparecieron durante el port nativo de **Midulive (macOS / Apple Silicon)** hacia **VantaLive (Windows / Direct3D 11 + Media Foundation + GPUI)**, su causa raíz y cómo se resolvieron de forma definitiva.
 
 > *Un buen codebase se construye convirtiendo cada bug encontrado en una causa raíz resuelta y una prueba verificable para que nunca vuelva a pasar.*
 
@@ -30,9 +30,9 @@ Registro técnico de los bugs reales más memorables que aparecieron durante el 
 - **Solución:** Mover `configure_codec_api(&mft, cfg)` **antes** de `SetOutputType`/`SetInputType` (el orden oficial de Media Foundation) + añadir test real en GPU a 1080p60 (`bitrate_control_bounds_output_size_at_60fps` → **`1.00×` exacto**, `8,000 kbps` reales) + tope automático por plataforma (Twitch `8,000 kbps`).
 
 ## 5. Vídeos de YouTube / Twitch en Chrome pillados en bucle de 3–4 frames
-- **Síntoma:** Mientras Val-Live corría en segundo plano, los vídeos en Chrome se quedaban ciclando los mismos 3–4 frames.
+- **Síntoma:** Mientras VantaLive corría en segundo plano, los vídeos en Chrome se quedaban ciclando los mismos 3–4 frames.
 - **Causa raíz:** En `capture_nv12` reteníamos el frame de `IDXGIOutputDuplication::AcquireNextFrame` durante todo el compositing D3D11 + VideoProcessor antes de llamar a `ReleaseFrame()`, bloqueando el swapchain MPO del DWM en AMD RDNA 3. Además, en reposo minimizado seguía capturando a 60 fps.
-- **Solución:** Copiar a `last_desktop_tex` → `context.Flush()` → **`ReleaseFrame()` inmediato** *antes* de componer, pausar por completo la captura DXGI cuando Val-Live está minimizado en reposo, y bajar el idle visible a 30 fps (`33 ms`).
+- **Solución:** Copiar a `last_desktop_tex` → `context.Flush()` → **`ReleaseFrame()` inmediato** *antes* de componer, pausar por completo la captura DXGI cuando VantaLive está minimizado en reposo, y bajar el idle visible a 30 fps (`33 ms`).
 
 ## 6. La fuente que "parecía Calibri" y no igualaba la elegancia de Midulive
 - **Síntoma:** Aunque el tema pedía `"Geist"`, la UI en Windows renderizaba con la fuente de fallback del sistema y se veía tosca.
@@ -66,7 +66,7 @@ Registro técnico de los bugs reales más memorables que aparecieron durante el 
 
 ---
 
-## Arquitectura final lograda (Val-Live Windows)
+## Arquitectura final lograda (VantaLive Windows)
 - **Seguridad:** `#![forbid(unsafe_code)]` en todo `src/`; todo `unsafe` FFI confinado a `crates/platform/src/windows/` con comentarios `// SAFETY:` auditados por `clippy::undocumented_unsafe_blocks`.
 - **Rendimiento en juegos (Valorant):** 100 % pipeline en VRAM (DXGI → D3D11 Compositor → Media Foundation H.264/HEVC HW → MP4 / RTMP / Replay Buffer en RAM), preview zero-copy `PaintSurface` y pausa automática en Modo Gaming.
 - **Metodología agéntica:** Pirámide Invertida de Confianza (`AGENTS.md`, `verify-midulive`, `in-your-own-words`, `show-me-your-work`, `docs/GUIA_TRABAJO_AGENTES.md`).

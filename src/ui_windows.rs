@@ -365,7 +365,7 @@ impl AppModel {
 
 pub fn build_window_labels() -> WindowLabels {
     WindowLabels {
-        title: "Val-Live".to_string(),
+        title: "VantaLive".to_string(),
         monitor: tr("Monitor", "Display").to_string(),
         system_audio: tr("Audio del sistema", "System Audio").to_string(),
         microphone: tr("Micrófono", "Microphone").to_string(),

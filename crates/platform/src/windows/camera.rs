@@ -113,7 +113,7 @@ impl CameraCapture {
         let worker_name = chosen.name.clone();
 
         let worker = std::thread::Builder::new()
-            .name("val-live-camera".to_string())
+            .name("vantalive-camera".to_string())
             .spawn(move || {
                 camera_worker_loop(&worker_id, &worker_name, worker_shared, init_tx);
             })

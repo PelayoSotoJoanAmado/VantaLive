@@ -1864,7 +1864,7 @@ pub struct UiSettings {
     pub hotkeys: HotkeySettings,
     /// Tamaño preferido del modal de Ajustes (`0` = Compacto, `1` = Normal, `2` = Grande).
     pub settings_size: u8,
-    /// Si es `true`, pulsar la `×` oculta Val-Live en la bandeja del sistema en lugar de cerrarlo.
+    /// Si es `true`, pulsar la `×` oculta VantaLive en la bandeja del sistema en lugar de cerrarlo.
     pub minimize_to_tray: bool,
 }
 

@@ -234,20 +234,20 @@ impl ReplayBuffer {
     }
 }
 
-/// Genera una ruta única `<output_dir>/clips/val-live-clip-YYYY-MM-DD-HH-MM-SS.mp4`.
+/// Genera una ruta única `<output_dir>/clips/vantalive-clip-YYYY-MM-DD-HH-MM-SS.mp4`.
 pub fn unique_clip_path(output_dir: &Path) -> PathBuf {
     let clips_dir = output_dir.join("clips");
     let stamp = chrono::Local::now().format("%Y-%m-%d-%H-%M-%S").to_string();
-    let mut path = clips_dir.join(format!("val-live-clip-{stamp}.mp4"));
+    let mut path = clips_dir.join(format!("vantalive-clip-{stamp}.mp4"));
     let mut n = 2u32;
     while path.exists() {
-        path = clips_dir.join(format!("val-live-clip-{stamp}-{n}.mp4"));
+        path = clips_dir.join(format!("vantalive-clip-{stamp}-{n}.mp4"));
         n += 1;
     }
     path
 }
 
-/// Vuelca una instantánea del Replay Buffer a `<output_dir>/clips/val-live-clip-*.mp4`.
+/// Vuelca una instantánea del Replay Buffer a `<output_dir>/clips/vantalive-clip-*.mp4`.
 pub fn save_snapshot_to_dir(
     snapshot: &ReplaySnapshot,
     output_dir: &Path,
@@ -385,7 +385,7 @@ mod tests {
         assert!(path.exists(), "clip file should exist");
         let file_name = path.file_name().unwrap().to_string_lossy();
         assert!(
-            file_name.starts_with("val-live-clip-") && file_name.ends_with(".mp4"),
+            file_name.starts_with("vantalive-clip-") && file_name.ends_with(".mp4"),
             "unexpected clip filename: {file_name}"
         );
         assert_eq!(path.parent().unwrap().file_name().unwrap(), "clips");

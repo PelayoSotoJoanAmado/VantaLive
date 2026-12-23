@@ -26,7 +26,7 @@ Guía operativa para agentes trabajando en el port de **Midulive** (Rust, origin
      - márgenes y aire suficientes dentro de los modales (`Settings` responsive con tamaño configurable `Compacto / Normal / Grande`).
    - **Nivel 3 (movimiento / drag / vídeo A/V / encoder):** Nivel 1 + `verify.py --all` (MP4 binario verificado) o clip corto `.mp4` (3–5 s a `1 FPS`) inspeccionado con `read_file`.
 5. **Cambios incrementales y limpios:** arregla causas raíz, no parches superficiales. Mantén los diffs pequeños y enfocados por fase.
-6. **Licencia y marca:** este repo es GPL-3.0 con términos adicionales (`NOTICE.md`, `TRADEMARKS.md`). El fork se llama **Val-Live**, usa `resources/icons/val-live.svg` y acredita *"Based on Midulive by midudev (https://github.com/midudev/midulive)"*.
+6. **Licencia y marca:** este repo es GPL-3.0 con términos adicionales (`NOTICE.md`, `TRADEMARKS.md`). El fork se llama **VantaLive**, usa `resources/icons/vantalive.svg` y acredita *"Based on Midulive by midudev (https://github.com/midudev/midulive)"*.
 
 ## 3. Convenciones del código
 - **Idioma en UI:** toda cadena visible usa `tr("Español", "English")` o `trf!(...)`. Logs y CLI (`--selftest`) van en inglés.

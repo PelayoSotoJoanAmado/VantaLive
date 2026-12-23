@@ -401,7 +401,7 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
         return TRUE;
     }
 
-    // Excluimos las ventanas pertenecientes al propio proceso de Val-Live.
+    // Excluimos las ventanas pertenecientes al propio proceso de VantaLive.
     let mut pid: u32 = 0;
     // SAFETY: `hwnd` es válido y `pid` es una variable local escribible.
     unsafe {
@@ -485,7 +485,7 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
 }
 
 /// Enumera las ventanas de nivel superior visibles y con título real en Windows,
-/// excluyendo la propia ventana de Val-Live, ventanas minimizadas, tool windows y
+/// excluyendo la propia ventana de VantaLive, ventanas minimizadas, tool windows y
 /// ventanas UWP ocultas (`DWMWA_CLOAKED`).
 pub fn enumerate_windows() -> Result<Vec<WindowInfo>, String> {
     // SAFETY: `GetCurrentProcessId` no tiene precondiciones.

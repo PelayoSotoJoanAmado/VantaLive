@@ -59,7 +59,7 @@ const TIMER_CAPTURE_ID: usize = 1;
 const WM_APP_WEB_CMD: u32 = WM_APP + 0x42;
 
 static REGISTER_HOST_CLASS: Once = Once::new();
-const HOST_CLASS_NAME: PCWSTR = w!("ValLiveWebView2OffscreenHost");
+const HOST_CLASS_NAME: PCWSTR = w!("VantaLiveWebView2OffscreenHost");
 
 /// Acota las dimensiones del viewport WebView2 a un rango seguro (`64..=3840`),
 /// usando `1280×720` si alguna dimensión llega a 0.
@@ -200,7 +200,7 @@ impl WebViewCapture {
         let thread_url = normalized_url.clone();
 
         let worker = std::thread::Builder::new()
-            .name("val-live-webview".to_string())
+            .name("vantalive-webview".to_string())
             .spawn(move || {
                 webview_worker_loop(thread_url, w, h, thread_shared, init_tx);
             })
@@ -452,7 +452,7 @@ fn create_offscreen_host_window(width: u32, height: u32) -> Result<HWND, String>
         CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
             HOST_CLASS_NAME,
-            w!("Val-Live WebView2 Host"),
+            w!("VantaLive WebView2 Host"),
             WS_POPUP,
             -32000,
             -32000,
@@ -486,10 +486,10 @@ fn webview2_user_data_dir() -> PathBuf {
         && !local_app_data.trim().is_empty()
     {
         return PathBuf::from(local_app_data)
-            .join("Val-Live")
+            .join("VantaLive")
             .join("WebView2");
     }
-    std::env::temp_dir().join("Val-Live-WebView2")
+    std::env::temp_dir().join("VantaLive-WebView2")
 }
 
 fn webview_worker_loop(

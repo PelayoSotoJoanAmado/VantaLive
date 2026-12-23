@@ -142,9 +142,9 @@ Cuando más adelante quieras entender el motor por dentro (sin prisa):
 
 ---
 
-## 7. Referencia de tu proyecto actual (`Val-Live` — Windows Port)
+## 7. Referencia de tu proyecto actual (`VantaLive` — Windows Port)
 
-- **Repositorio propio:** `origin` → `Val-Live` (fork GPL-3.0 con atribución a Midulive en `NOTICE.md` y pestaña *Acerca de*).
+- **Repositorio propio:** `origin` → `VantaLive` (fork GPL-3.0 con atribución a Midulive en `NOTICE.md` y pestaña *Acerca de*).
 - **Rama local:** `windows-port` (Roadmap Hito 1 → Hito 5.3 completado al 100%, verificado en `4a5ea49` con preview 100% zero-copy `PaintSurface` DXGI).
 - **Archivos clave del sistema agéntico ya creados en el repo:**
   - `AGENTS.md`

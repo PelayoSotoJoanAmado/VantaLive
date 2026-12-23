@@ -259,7 +259,7 @@ fn check_free_space(dir: &Path) -> std::io::Result<()> {
 
 fn unique_path(dir: &Path, ext: &str) -> PathBuf {
     let prefix = if cfg!(target_os = "windows") {
-        "Val-Live"
+        "VantaLive"
     } else {
         "Midulive"
     };

@@ -277,13 +277,13 @@ const ICONS: &[(&str, &[u8])] = embedded_icons![
     "star", "twitch",
 ];
 
-const VAL_LIVE_ICON_PATH: &str = "val-live/val-live.svg";
+const VANTALIVE_ICON_PATH: &str = "vantalive/vantalive.svg";
 const ATTRIBUTION_NOTICE: &str =
     "Based on Midulive by midudev (https://github.com/midudev/midulive)";
 
 const BRAND_ASSETS: &[(&str, &[u8])] = &[(
-    VAL_LIVE_ICON_PATH,
-    include_bytes!("../resources/icons/val-live.svg"),
+    VANTALIVE_ICON_PATH,
+    include_bytes!("../resources/icons/vantalive.svg"),
 )];
 
 const PLATFORM_LOGOS: &[(&str, &[u8])] = &[
@@ -2508,7 +2508,7 @@ fn gpui_engine_loop(
                                 let info = pipeline.stream_info();
                                 let out_cell = Arc::clone(&replay_save_result);
                                 ::platform::windows::spawn_detached(
-                                    "val-live-replay-save",
+                                    "vantalive-replay-save",
                                     move || {
                                         let res = save_snapshot_to_dir(&snap, &out_dir, &info)
                                             .map_err(|e| e.to_string());
@@ -4241,7 +4241,7 @@ fn persist_shell_config(
         }
     }
     if let Err(err) = cfg.save_seq(next_save_seq()) {
-        log::warn!("Could not save Val-Live config: {err}");
+        log::warn!("Could not save VantaLive config: {err}");
     }
 }
 
@@ -4255,8 +4255,8 @@ fn open_folder_in_explorer(path: &str) {
     }
 }
 
-/// Genera un archivo `.ico` válido (PNG-in-ICO 256×256) desde el SVG embebido de Val-Live
-/// y crea un acceso directo limpio `Val-Live.lnk` en el Escritorio de Windows.
+/// Genera un archivo `.ico` válido (PNG-in-ICO 256×256) desde el SVG embebido de VantaLive
+/// y crea un acceso directo limpio `VantaLive.lnk` en el Escritorio de Windows.
 fn create_val_live_desktop_shortcut() -> Result<PathBuf, String> {
     let exe_path = std::env::current_exe()
         .map_err(|e| format!("Could not resolve current executable path: {e}"))?;
@@ -4265,8 +4265,8 @@ fn create_val_live_desktop_shortcut() -> Result<PathBuf, String> {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
 
-    // Guardar `val-live.ico` junto a `config.json` para que el acceso directo tenga nuestro ícono.
-    let ico_path = Config::path().with_file_name("val-live.ico");
+    // Guardar `vantalive.ico` junto a `config.json` para que el acceso directo tenga nuestro ícono.
+    let ico_path = Config::path().with_file_name("vantalive.ico");
     if let Some((rgba, w, h)) = rasterize_val_live_icon_rgba(256)
         && let Some(img) = image::RgbaImage::from_raw(w, h, rgba)
     {
@@ -4294,7 +4294,7 @@ fn create_val_live_desktop_shortcut() -> Result<PathBuf, String> {
 
     let desktop = dirs::desktop_dir()
         .ok_or_else(|| "Could not locate Windows Desktop directory".to_string())?;
-    let lnk_path = desktop.join("Val-Live.lnk");
+    let lnk_path = desktop.join("VantaLive.lnk");
 
     let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
     let icon_line = if ico_path.exists() {
@@ -4307,7 +4307,7 @@ fn create_val_live_desktop_shortcut() -> Result<PathBuf, String> {
          $s = $ws.CreateShortcut('{}'); \
          $s.TargetPath = '{}'; \
          $s.WorkingDirectory = '{}'; \
-         $s.Description = 'Val-Live — Native GPU Recorder & Multistreamer'; \
+         $s.Description = 'VantaLive — Native GPU Recorder & Multistreamer'; \
          {} $s.Save();",
         esc(&lnk_path),
         esc(&exe_path),
@@ -5075,8 +5075,8 @@ impl SettingsTab {
                 "Interface language and framing reset.",
             ),
             Self::About => tr(
-                "Información legal, atribución y licencia de Val-Live.",
-                "Legal notices, attribution, and license for Val-Live.",
+                "Información legal, atribución y licencia de VantaLive.",
+                "Legal notices, attribution, and license for VantaLive.",
             ),
         }
     }
@@ -5552,13 +5552,13 @@ impl MiduliveWindowsShell {
         window.focus(&focus_handle, cx);
 
         let tray_labels = TrayLabels {
-            toggle_visible: tr("Mostrar / Ocultar Val-Live", "Show / Hide Val-Live").to_string(),
+            toggle_visible: tr("Mostrar / Ocultar VantaLive", "Show / Hide VantaLive").to_string(),
             toggle_recording: tr("Iniciar / Detener grabación", "Start / Stop recording").to_string(),
             save_replay: tr("Guardar clip (Replay)", "Save clip (Replay)").to_string(),
-            quit: tr("Salir de Val-Live", "Quit Val-Live").to_string(),
+            quit: tr("Salir de VantaLive", "Quit VantaLive").to_string(),
         };
         let tray_icon = rasterize_val_live_icon_rgba(32);
-        let (tray_manager, tray_rx) = match SystemTrayManager::start("Val-Live", tray_icon, tray_labels) {
+        let (tray_manager, tray_rx) = match SystemTrayManager::start("VantaLive", tray_icon, tray_labels) {
             Ok((mgr, rx)) => (Some(mgr), Some(rx)),
             Err(err) => {
                 log::warn!("System tray unavailable: {err}");
@@ -5602,8 +5602,8 @@ impl MiduliveWindowsShell {
             editing_source: None,
             available_cameras: Vec::new(),
             available_windows: Vec::new(),
-            show_settings: std::env::var("VAL_LIVE_VERIFY_TAB").is_ok(),
-            settings_tab: match std::env::var("VAL_LIVE_VERIFY_TAB")
+            show_settings: std::env::var("VANTALIVE_VERIFY_TAB").is_ok(),
+            settings_tab: match std::env::var("VANTALIVE_VERIFY_TAB")
                 .unwrap_or_default()
                 .to_ascii_lowercase()
                 .as_str()
@@ -5653,7 +5653,7 @@ impl MiduliveWindowsShell {
             manager: self.scenes.clone(),
         };
         if let Err(err) = payload.save_to_path(&windows_scenes_path()) {
-            log::warn!("Could not persist Val-Live scenes: {err}");
+            log::warn!("Could not persist VantaLive scenes: {err}");
         }
     }
 
@@ -5914,14 +5914,14 @@ impl MiduliveWindowsShell {
             self.last_tray_status = next_tray_status;
             if let Some(tray) = self.tray_manager.as_ref() {
                 let tip = match next_tray_status {
-                    TrayStatus::Idle => "Val-Live",
-                    TrayStatus::Recording => tr("Val-Live · Grabando (REC)", "Val-Live · Recording (REC)"),
-                    TrayStatus::Streaming => tr("Val-Live · En vivo (LIVE)", "Val-Live · Live (Streaming)"),
+                    TrayStatus::Idle => "VantaLive",
+                    TrayStatus::Recording => tr("VantaLive · Grabando (REC)", "VantaLive · Recording (REC)"),
+                    TrayStatus::Streaming => tr("VantaLive · En vivo (LIVE)", "VantaLive · Live (Streaming)"),
                     TrayStatus::LiveAndRecording => {
-                        tr("Val-Live · En vivo + Grabando", "Val-Live · Live + Recording")
+                        tr("VantaLive · En vivo + Grabando", "VantaLive · Live + Recording")
                     }
                     TrayStatus::ReplayOnly => {
-                        tr("Val-Live · Replay Buffer activo", "Val-Live · Replay Buffer armed")
+                        tr("VantaLive · Replay Buffer activo", "VantaLive · Replay Buffer armed")
                     }
                 };
                 tray.set_status(next_tray_status, tip);
@@ -7394,7 +7394,7 @@ impl Render for MiduliveWindowsShell {
                                         this.open_settings_tab(SettingsTab::About, cx);
                                     }))
                                     .child(
-                                        img(VAL_LIVE_ICON_PATH)
+                                        img(VANTALIVE_ICON_PATH)
                                             .flex_none()
                                             .size(px(18.))
                                             .rounded(px(4.)),
@@ -7404,7 +7404,7 @@ impl Render for MiduliveWindowsShell {
                                             .font_semibold()
                                             .text_sm()
                                             .text_color(theme.foreground)
-                                            .child("Val-Live"),
+                                            .child("VantaLive"),
                                     ),
                             )
                             .child(div().text_xs().text_color(theme.muted_foreground).child("/"))
@@ -10309,8 +10309,8 @@ impl Render for MiduliveWindowsShell {
                                                         .text_xs()
                                                         .text_color(theme.muted_foreground)
                                                         .child(tr(
-                                                            "Deja Val-Live corriendo en segundo plano junto al reloj (Replay Buffer y atajos activos). Para cerrar del todo: clic derecho en el icono → Salir.",
-                                                            "Keeps Val-Live running in the background near the clock (Replay Buffer & hotkeys active). To quit completely: right-click tray icon → Quit.",
+                                                            "Deja VantaLive corriendo en segundo plano junto al reloj (Replay Buffer y atajos activos). Para cerrar del todo: clic derecho en el icono → Salir.",
+                                                            "Keeps VantaLive running in the background near the clock (Replay Buffer & hotkeys active). To quit completely: right-click tray icon → Quit.",
                                                         )),
                                                 ),
                                         )
@@ -10388,7 +10388,7 @@ impl Render for MiduliveWindowsShell {
                                 .border_1()
                                 .border_color(theme.border)
                                 .child(
-                                    img(VAL_LIVE_ICON_PATH)
+                                    img(VANTALIVE_ICON_PATH)
                                         .flex_none()
                                         .size(px(52.))
                                         .rounded(px(12.)),
@@ -10405,7 +10405,7 @@ impl Render for MiduliveWindowsShell {
                                                         .text_size(px(17.))
                                                         .font_semibold()
                                                         .text_color(theme.foreground)
-                                                        .child("Val-Live"),
+                                                        .child("VantaLive"),
                                                 )
                                                 .child(
                                                     div()
@@ -10453,8 +10453,8 @@ impl Render for MiduliveWindowsShell {
                                         .text_size(px(12.5))
                                         .text_color(theme.muted_foreground)
                                         .child(tr(
-                                            "Val-Live es un fork independiente para Windows; no es una versión oficial ni está afiliado o respaldado por midudev.",
-                                            "Val-Live is an independent fork for Windows; it is not official and is not affiliated with or endorsed by midudev.",
+                                            "VantaLive es un fork independiente para Windows; no es una versión oficial ni está afiliado o respaldado por midudev.",
+                                            "VantaLive is an independent fork for Windows; it is not official and is not affiliated with or endorsed by midudev.",
                                         )),
                                 ),
                         ))
@@ -10585,7 +10585,7 @@ impl Render for MiduliveWindowsShell {
                                             cx.notify();
                                         }))
                                         .child(
-                                            img(VAL_LIVE_ICON_PATH)
+                                            img(VANTALIVE_ICON_PATH)
                                                 .flex_none()
                                                 .size(px(14.))
                                                 .rounded(px(3.)),
@@ -10594,7 +10594,7 @@ impl Render for MiduliveWindowsShell {
                                             div()
                                                 .text_xs()
                                                 .text_color(theme.muted_foreground)
-                                                .child(concat!("Val-Live ", env!("CARGO_PKG_VERSION"))),
+                                                .child(concat!("VantaLive ", env!("CARGO_PKG_VERSION"))),
                                         ),
                                 ),
                         )
@@ -11688,7 +11688,7 @@ impl Render for MiduliveWindowsShell {
             let name = mp4
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("Val-Live.mp4");
+                .unwrap_or("VantaLive.mp4");
             status_item(
                 AppIcon::BadgeCheck.icon(),
                 div()
@@ -12604,7 +12604,7 @@ impl Render for MiduliveWindowsShell {
                         .as_ref()
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| {
-                            tr("Ícono Val-Live por defecto (SVG)", "Default Val-Live icon (SVG)")
+                            tr("Ícono VantaLive por defecto (SVG)", "Default VantaLive icon (SVG)")
                                 .to_string()
                         });
                     v_flex()
@@ -12648,7 +12648,7 @@ impl Render for MiduliveWindowsShell {
                                     Button::new("ed-logo-default")
                                         .outline()
                                         .small()
-                                        .label(tr("Usar ícono Val-Live", "Use Val-Live icon"))
+                                        .label(tr("Usar ícono VantaLive", "Use VantaLive icon"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if let Some(s) =
                                                 this.scenes.active_scene_mut().source_mut(src_id)
@@ -13475,7 +13475,7 @@ pub fn run_with_options(force_mic: bool) {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(1040.), px(640.))),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("Val-Live".into()),
+                        title: Some("VantaLive".into()),
                         ..TitleBar::title_bar_options()
                     }),
                     ..TitleBar::window_options()
@@ -14295,17 +14295,17 @@ mod tests {
         }
         assert!(super::SettingsTab::ALL.contains(&super::SettingsTab::Stream));
 
-        // 4. Val-Live rebrand assets, About tab, and mandatory NOTICE.md attribution.
+        // 4. VantaLive rebrand assets, About tab, and mandatory NOTICE.md attribution.
         assert!(
-            assets.load(super::VAL_LIVE_ICON_PATH).unwrap().is_some(),
-            "Val-Live SVG icon must be embedded in AppAssets"
+            assets.load(super::VANTALIVE_ICON_PATH).unwrap().is_some(),
+            "VantaLive SVG icon must be embedded in AppAssets"
         );
         assert_eq!(
             super::ATTRIBUTION_NOTICE,
             "Based on Midulive by midudev (https://github.com/midudev/midulive)"
         );
         assert!(super::SettingsTab::ALL.contains(&super::SettingsTab::About));
-        assert_eq!(crate::ui_windows::build_window_labels().title, "Val-Live");
+        assert_eq!(crate::ui_windows::build_window_labels().title, "VantaLive");
 
         // 5. Automatic platform bitrate cap for live multistreaming (keeps Twitch stable).
         let mut yt = super::Destination::new(super::Platform::YouTube);
