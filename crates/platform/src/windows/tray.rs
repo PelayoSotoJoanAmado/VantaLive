@@ -459,9 +459,6 @@ fn run_tray_thread(
         return;
     }
 
-    // Aplica el ícono inicial de Val-Live también a la barra de tareas de la ventana principal.
-    apply_taskbar_icon(hwnd.0 as isize, hicon);
-
     let _ = ready_tx.send(Ok(hwnd.0 as isize));
 
     let mut msg = MSG::default();
