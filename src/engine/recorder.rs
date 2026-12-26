@@ -43,6 +43,16 @@ pub struct Recorder {
     audio_tracks: u8,
 }
 
+/// Metadatos opcionales para construir nombres de archivo descriptivos y ordenables
+/// (p. ej. `Fortnite 2026-12-25 04h03m [Gaming · 1080p60 · HEVC · 10M].mp4`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecordingFilenameMeta {
+    /// Juego o aplicación detectada en primer plano (si es `None`, usa `"Desktop"` en Windows).
+    pub subject: Option<String>,
+    /// Etiqueta corta del preset usado (`"Gaming"`, `"Chill"`, `"Custom"`, etc.).
+    pub preset_tag: Option<String>,
+}
+
 impl Recorder {
     pub fn start(
         dir: &str,
@@ -51,7 +61,15 @@ impl Recorder {
         request_keyframe: super::video_encoder::KeyframeRequester,
         workers: &OutputWorkers,
     ) -> Result<Self> {
-        Self::start_with_audio_tracks(dir, info, headers, request_keyframe, workers, 1)
+        Self::start_with_options(
+            dir,
+            info,
+            headers,
+            request_keyframe,
+            workers,
+            1,
+            RecordingFilenameMeta::default(),
+        )
     }
 
     /// Inicia la grabación MP4 aceptando hasta `audio_tracks` pistas de audio independientes
@@ -64,11 +82,32 @@ impl Recorder {
         workers: &OutputWorkers,
         audio_tracks: u8,
     ) -> Result<Self> {
+        Self::start_with_options(
+            dir,
+            info,
+            headers,
+            request_keyframe,
+            workers,
+            audio_tracks,
+            RecordingFilenameMeta::default(),
+        )
+    }
+
+    /// Inicia la grabación MP4 con pistas de audio y metadatos de nombramiento de archivo.
+    pub fn start_with_options(
+        dir: &str,
+        info: StreamInfo,
+        headers: Headers,
+        request_keyframe: super::video_encoder::KeyframeRequester,
+        workers: &OutputWorkers,
+        audio_tracks: u8,
+        filename_meta: RecordingFilenameMeta,
+    ) -> Result<Self> {
         let audio_tracks = audio_tracks.clamp(1, 8);
         std::fs::create_dir_all(dir).with_context(|| trf!("No se pudo crear la carpeta {dir}", "Could not create the folder {dir}"))?;
         let dir_path = Path::new(dir);
         check_free_space(dir_path)?;
-        let path = unique_path(dir_path, "mp4");
+        let path = unique_path_for(dir_path, "mp4", &info, &filename_meta);
         let file = File::create(&path).with_context(|| trf!("No se pudo crear {}", "Could not create {}", path.display()))?;
         let writer = BufWriter::with_capacity(1 << 20, file);
         let mut container = Mp4Writer::new(writer, &info)?;
@@ -257,24 +296,89 @@ fn check_free_space(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn unique_path(dir: &Path, ext: &str) -> PathBuf {
-    let prefix = if cfg!(target_os = "windows") {
-        "VantaLive"
+fn format_bitrate_tag(video_kbps: u32) -> String {
+    if video_kbps >= 1_000 {
+        if video_kbps.is_multiple_of(1_000) {
+            format!("{}M", video_kbps / 1_000)
+        } else {
+            format!("{:.1}M", video_kbps as f64 / 1_000.0)
+        }
+    } else if video_kbps > 0 {
+        format!("{video_kbps}k")
     } else {
-        "Midulive"
+        "Auto".to_string()
+    }
+}
+
+/// Construye el nombre base (sin extensión) de una grabación.
+///
+/// En Windows (o cuando se pasan metadatos explícitos) produce un formato legible y ordenable:
+/// `Fortnite 2026-12-25 04h03m [Gaming · 1080p60 · HEVC · 10M]`.
+pub fn format_recording_stem(
+    meta: &RecordingFilenameMeta,
+    info: &StreamInfo,
+    stamp: &str,
+) -> String {
+    let use_rich = cfg!(target_os = "windows")
+        || meta.subject.is_some()
+        || meta.preset_tag.is_some();
+    if !use_rich {
+        return format!("Midulive {stamp}");
+    }
+
+    let subject = meta
+        .subject
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Desktop");
+
+    let mut tags: Vec<String> = Vec::with_capacity(4);
+    if let Some(preset) = meta
+        .preset_tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        tags.push(preset.to_string());
+    }
+    if info.width > 0 && info.height > 0 && info.fps > 0 {
+        if info.width < info.height {
+            tags.push(format!("{}p{}V", info.width, info.fps));
+        } else {
+            tags.push(format!("{}p{}", info.height, info.fps));
+        }
+    }
+    tags.push(if info.hevc { "HEVC" } else { "H264" }.to_string());
+    if info.video_kbps > 0 {
+        tags.push(format_bitrate_tag(info.video_kbps));
+    }
+
+    format!("{subject} {stamp} [{}]", tags.join(" · "))
+}
+
+fn unique_path_for(
+    dir: &Path,
+    ext: &str,
+    info: &StreamInfo,
+    meta: &RecordingFilenameMeta,
+) -> PathBuf {
+    let stamp = if cfg!(target_os = "windows")
+        || meta.subject.is_some()
+        || meta.preset_tag.is_some()
+    {
+        chrono::Local::now().format("%Y-%m-%d %Hh%Mm").to_string()
+    } else {
+        chrono::Local::now().format("%Y-%m-%d %H-%M-%S").to_string()
     };
-    let stamp = local_timestamp();
-    let mut path = dir.join(format!("{prefix} {stamp}.{ext}"));
+    let stem = format_recording_stem(meta, info, &stamp);
+    let mut path = dir.join(format!("{stem}.{ext}"));
     let mut n = 2;
     while path.exists() {
-        path = dir.join(format!("{prefix} {stamp} ({n}).{ext}"));
+        path = dir.join(format!("{stem} ({n}).{ext}"));
         n += 1;
     }
     path
-}
-
-fn local_timestamp() -> String {
-    chrono::Local::now().format("%Y-%m-%d %H-%M-%S").to_string()
 }
 
 /// Espera al primer keyframe y rebasa los timestamps a cero.
@@ -1537,5 +1641,55 @@ mod tests {
         assert!(moov.windows(3).any(|w| w == b"Mix"));
         assert!(moov.windows(6).any(|w| w == b"System"));
         assert!(moov.windows(10).any(|w| w == b"Microphone"));
+    }
+
+    #[test]
+    fn format_recording_stem_builds_readable_tags() {
+        let gaming_hevc = StreamInfo {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            video_kbps: 10_000,
+            audio_kbps: 160,
+            hevc: true,
+        };
+        let meta = RecordingFilenameMeta {
+            subject: Some("Fortnite".to_string()),
+            preset_tag: Some("Gaming".to_string()),
+        };
+        assert_eq!(
+            format_recording_stem(&meta, &gaming_hevc, "2026-12-25 04h03m"),
+            "Fortnite 2026-12-25 04h03m [Gaming · 1080p60 · HEVC · 10M]"
+        );
+
+        let chill_hevc = StreamInfo {
+            video_kbps: 5_500,
+            ..gaming_hevc
+        };
+        let desktop_meta = RecordingFilenameMeta {
+            subject: None,
+            preset_tag: Some("Chill".to_string()),
+        };
+        assert_eq!(
+            format_recording_stem(&desktop_meta, &chill_hevc, "2026-12-25 04h03m"),
+            "Desktop 2026-12-25 04h03m [Chill · 1080p60 · HEVC · 5.5M]"
+        );
+
+        let vertical_h264 = StreamInfo {
+            width: 1080,
+            height: 1920,
+            fps: 60,
+            video_kbps: 6_000,
+            audio_kbps: 160,
+            hevc: false,
+        };
+        let custom_meta = RecordingFilenameMeta {
+            subject: Some("VALORANT".to_string()),
+            preset_tag: Some("Custom".to_string()),
+        };
+        assert_eq!(
+            format_recording_stem(&custom_meta, &vertical_h264, "2026-12-25 04h03m"),
+            "VALORANT 2026-12-25 04h03m [Custom · 1080p60V · H264 · 6M]"
+        );
     }
 }

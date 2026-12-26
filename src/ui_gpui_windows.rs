@@ -11,10 +11,10 @@ use crate::config::{
 };
 use crate::engine::flv::{self, StreamInfo};
 use crate::engine::output::{BroadcastOptions, Broadcaster, DestState, Headers, OutputWorkers};
-use crate::engine::recorder::Recorder;
+use crate::engine::recorder::{Recorder, RecordingFilenameMeta};
 use crate::engine::replay_buffer::{
     DEFAULT_REPLAY_BUFFER_SECS, REPLAY_BUFFER_DURATIONS, ReplayBuffer, estimated_ram_mb,
-    sanitize_duration_secs, save_snapshot_to_dir,
+    sanitize_duration_secs, save_snapshot_to_dir_with_meta,
 };
 use crate::engine::voice::{
     ClipDetector, LIMITER_LOOKAHEAD, Limiter, NOISE_GATE_DEFAULT_THRESHOLD_DB,
@@ -795,6 +795,29 @@ impl SimpleOutputPreset {
             && video.video_bitrate_kbps == cfg.video_bitrate_kbps
             && video.hevc == cfg.hevc
             && (self != Self::GamingValorant || pause_preview_on_record)
+    }
+
+    /// Etiqueta corta para el nombre del archivo `.mp4` grabado.
+    pub const fn filename_tag(self) -> &'static str {
+        match self {
+            Self::GamingValorant => "Gaming",
+            Self::GamingChill => "Chill",
+            Self::GamingUltraLight => "ULight",
+            Self::Balanced => "Balanced",
+            Self::HighQuality => "High",
+            Self::UltraYouTube => "Ultra",
+            Self::MaxEditing => "Max",
+            Self::Light => "Light",
+        }
+    }
+
+    /// Devuelve la etiqueta del preset activo o `"Custom"` si el usuario ajustó valores a mano.
+    pub fn tag_for(video: VideoOutputConfig, pause_preview_on_record: bool) -> &'static str {
+        Self::ALL
+            .into_iter()
+            .find(|preset| preset.matches(video, pause_preview_on_record))
+            .map(Self::filename_tag)
+            .unwrap_or("Custom")
     }
 }
 
@@ -2506,12 +2529,25 @@ fn gpui_engine_loop(
                                 state.last_replay_error = None;
                                 let out_dir = PathBuf::from(&state.output_dir);
                                 let info = pipeline.stream_info();
+                                let duration_secs = state.replay_buffer_secs;
+                                let subject = ::platform::windows::devices::detect_active_app_label();
+                                let preset_tag = SimpleOutputPreset::tag_for(
+                                    state.video,
+                                    state.pause_preview_on_record,
+                                );
                                 let out_cell = Arc::clone(&replay_save_result);
                                 ::platform::windows::spawn_detached(
                                     "vantalive-replay-save",
                                     move || {
-                                        let res = save_snapshot_to_dir(&snap, &out_dir, &info)
-                                            .map_err(|e| e.to_string());
+                                        let res = save_snapshot_to_dir_with_meta(
+                                            &snap,
+                                            &out_dir,
+                                            &info,
+                                            duration_secs,
+                                            subject.as_deref(),
+                                            Some(preset_tag),
+                                        )
+                                        .map_err(|e| e.to_string());
                                         *out_cell.lock().unwrap_or_else(|e| e.into_inner()) =
                                             Some(res);
                                     },
@@ -3353,13 +3389,20 @@ fn attach_recorder(
     let workers = OutputWorkers::default();
     let noop_kf = Arc::new(|_, _| {});
     let audio_tracks = if multitrack_audio { 3 } else { 1 };
-    let recorder = Recorder::start_with_audio_tracks(
+    let active_subject = ::platform::windows::devices::detect_active_app_label();
+    let preset_tag = SimpleOutputPreset::tag_for(state.video, state.pause_preview_on_record);
+    let filename_meta = RecordingFilenameMeta {
+        subject: active_subject.clone(),
+        preset_tag: Some(preset_tag.to_string()),
+    };
+    let recorder = Recorder::start_with_options(
         &state.output_dir,
         rec_info,
         rec_headers,
         noop_kf,
         &workers,
         audio_tracks,
+        filename_meta,
     )
     .map_err(|e| format!("Recorder::start failed: {e}"))?;
     let mp4_path = recorder.path.clone();
@@ -3396,13 +3439,18 @@ fn attach_recorder(
         let vert = ensure_vertical_branch(gpu, pipeline)?;
         let v_workers = OutputWorkers::default();
         let v_noop_kf = Arc::new(|_, _| {});
-        let v_rec = Recorder::start_with_audio_tracks(
+        let v_filename_meta = RecordingFilenameMeta {
+            subject: active_subject,
+            preset_tag: Some(preset_tag.to_string()),
+        };
+        let v_rec = Recorder::start_with_options(
             &v_dir_str,
             v_info,
             vert.headers.clone(),
             v_noop_kf,
             &v_workers,
             1,
+            v_filename_meta,
         )
         .map_err(|e| format!("Vertical Recorder::start failed: {e}"))?;
         let v_mp4_path = v_rec.path.clone();

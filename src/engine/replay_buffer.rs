@@ -247,13 +247,72 @@ pub fn unique_clip_path(output_dir: &Path) -> PathBuf {
     path
 }
 
+/// Formatea el nombre base (sin extensión) de un clip del Replay Buffer:
+/// `VALORANT Clip 2026-12-25 04h03m [60s · Gaming · HEVC]`.
+pub fn format_clip_stem(
+    subject: Option<&str>,
+    duration_secs: u32,
+    preset_tag: Option<&str>,
+    hevc: bool,
+    stamp: &str,
+) -> String {
+    let subj = subject
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Desktop");
+    let mut tags: Vec<String> = Vec::with_capacity(3);
+    if duration_secs > 0 {
+        tags.push(format!("{duration_secs}s"));
+    }
+    if let Some(preset) = preset_tag.map(str::trim).filter(|s| !s.is_empty()) {
+        tags.push(preset.to_string());
+    }
+    tags.push(if hevc { "HEVC" } else { "H264" }.to_string());
+    format!("{subj} Clip {stamp} [{}]", tags.join(" · "))
+}
+
+/// Genera una ruta única dentro de `<output_dir>/clips/` con juego/app, duración, preset y códec.
+pub fn unique_clip_path_with_meta(
+    output_dir: &Path,
+    duration_secs: u32,
+    info: &StreamInfo,
+    subject: Option<&str>,
+    preset_tag: Option<&str>,
+) -> PathBuf {
+    let clips_dir = output_dir.join("clips");
+    let stamp = chrono::Local::now().format("%Y-%m-%d %Hh%Mm").to_string();
+    let stem = format_clip_stem(subject, duration_secs, preset_tag, info.hevc, &stamp);
+    let mut path = clips_dir.join(format!("{stem}.mp4"));
+    let mut n = 2u32;
+    while path.exists() {
+        path = clips_dir.join(format!("{stem} ({n}).mp4"));
+        n += 1;
+    }
+    path
+}
+
 /// Vuelca una instantánea del Replay Buffer a `<output_dir>/clips/vantalive-clip-*.mp4`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn save_snapshot_to_dir(
     snapshot: &ReplaySnapshot,
     output_dir: &Path,
     info: &StreamInfo,
 ) -> Result<PathBuf> {
     let path = unique_clip_path(output_dir);
+    write_mp4_packets(&path, info, &snapshot.headers, &snapshot.packets)?;
+    Ok(path)
+}
+
+/// Vuelca una instantánea del Replay Buffer a `<output_dir>/clips/` con nombre descriptivo.
+pub fn save_snapshot_to_dir_with_meta(
+    snapshot: &ReplaySnapshot,
+    output_dir: &Path,
+    info: &StreamInfo,
+    duration_secs: u32,
+    subject: Option<&str>,
+    preset_tag: Option<&str>,
+) -> Result<PathBuf> {
+    let path = unique_clip_path_with_meta(output_dir, duration_secs, info, subject, preset_tag);
     write_mp4_packets(&path, info, &snapshot.headers, &snapshot.packets)?;
     Ok(path)
 }
@@ -402,5 +461,17 @@ mod tests {
         // 120 s a 10_000 kbps vídeo + 160 kbps audio ≈ 156 MB
         let mb = estimated_ram_mb(120, 10_000, 160);
         assert!((140..=170).contains(&mb), "expected ~150 MB, got {mb}");
+    }
+
+    #[test]
+    fn format_clip_stem_includes_subject_duration_preset_and_codec() {
+        assert_eq!(
+            format_clip_stem(Some("VALORANT"), 60, Some("Gaming"), true, "2026-12-25 04h03m"),
+            "VALORANT Clip 2026-12-25 04h03m [60s · Gaming · HEVC]"
+        );
+        assert_eq!(
+            format_clip_stem(None, 30, Some("Custom"), false, "2026-12-25 04h03m"),
+            "Desktop Clip 2026-12-25 04h03m [30s · Custom · H264]"
+        );
     }
 }

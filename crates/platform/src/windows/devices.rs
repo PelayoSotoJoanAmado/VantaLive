@@ -36,8 +36,9 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, WS_EX_TOOLWINDOW,
+    EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, GUID, Interface, PCWSTR, PWSTR};
 
@@ -505,6 +506,145 @@ pub fn enumerate_windows() -> Result<Vec<WindowInfo>, String> {
     Ok(ctx.windows)
 }
 
+/// Normaliza un título de ventana o nombre de proceso a una etiqueta corta y segura para
+/// nombres de archivo en Windows (por ejemplo, `"FortniteClient-Win64-Shipping"` → `"Fortnite"`,
+/// `"VALORANT  "` → `"VALORANT"`, `"YouTube - Google Chrome"` → `"Google Chrome"`).
+pub fn normalize_app_label_for_filename(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || is_ignored_system_title(trimmed) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let known: &[(&str, &str)] = &[
+        ("fortnite", "Fortnite"),
+        ("valorant", "VALORANT"),
+        ("league of legends", "League of Legends"),
+        ("counter-strike 2", "CS2"),
+        ("minecraft", "Minecraft"),
+        ("overwatch", "Overwatch"),
+        ("apex legends", "Apex Legends"),
+        ("grand theft auto v", "GTA V"),
+        ("gta v", "GTA V"),
+        ("call of duty", "Call of Duty"),
+        ("rocket league", "Rocket League"),
+        ("roblox", "Roblox"),
+        ("elden ring", "Elden Ring"),
+        ("dota 2", "Dota 2"),
+        ("marvel rivals", "Marvel Rivals"),
+        ("osu!", "osu"),
+    ];
+    for &(needle, canonical) in known {
+        if lower.contains(needle) {
+            return Some(canonical.to_string());
+        }
+    }
+
+    // Si es un título compuesto de navegador/editor ("Algo - Visual Studio Code"), toma la
+    // última parte corta cuando identifica la aplicación, o la primera si es más representativa.
+    let candidate = if let Some((_, app_suffix)) = trimmed.rsplit_once(" - ") {
+        let s = app_suffix.trim();
+        if !s.is_empty() && s.len() <= 28 {
+            s
+        } else {
+            trimmed
+        }
+    } else if let Some((_, app_suffix)) = trimmed.rsplit_once(" — ") {
+        let s = app_suffix.trim();
+        if !s.is_empty() && s.len() <= 28 {
+            s
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+
+    // Elimina caracteres ilegales de nombres de archivo en Windows y colapsa espacios.
+    let mut clean = String::with_capacity(candidate.len().min(32));
+    let mut prev_space = false;
+    for ch in candidate.chars() {
+        let forbidden = matches!(
+            ch,
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\0'..='\x1f'
+        );
+        if forbidden || ch.is_whitespace() {
+            if !prev_space && !clean.is_empty() {
+                clean.push(' ');
+                prev_space = true;
+            }
+        } else {
+            clean.push(ch);
+            prev_space = false;
+        }
+        if clean.chars().count() >= 28 {
+            break;
+        }
+    }
+    let clean = clean.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_string())
+    }
+}
+
+/// Lee el título visible de un `HWND` ignorando el propio proceso de VantaLive.
+fn window_title_if_foreign(hwnd: HWND, self_pid: u32) -> Option<String> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    // SAFETY: `hwnd` no es nulo; consulta visibilidad y PID sin escribir en memoria ajena.
+    let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+    if !visible {
+        return None;
+    }
+    let mut pid: u32 = 0;
+    // SAFETY: `pid` es un `u32` válido en la pila para `GetWindowThreadProcessId`.
+    let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 || pid == self_pid {
+        return None;
+    }
+    // SAFETY: `hwnd` es válido; obtiene longitud del título.
+    let title_len = unsafe { GetWindowTextLengthW(hwnd) };
+    if title_len <= 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; (title_len as usize) + 1];
+    // SAFETY: `buf` tiene capacidad para `title_len + 1` unidades UTF-16.
+    let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if copied <= 0 {
+        return None;
+    }
+    let title = String::from_utf16_lossy(&buf[..copied as usize]);
+    normalize_app_label_for_filename(&title)
+}
+
+/// Detecta de forma ligera (1 sola consulta Win32 al iniciar grabación o guardar clip)
+/// el juego o aplicación activa en primer plano, saltando la propia ventana de VantaLive.
+///
+/// Devuelve `None` si el usuario está en el escritorio sin ninguna ventana activa relevante.
+pub fn detect_active_app_label() -> Option<String> {
+    // SAFETY: `GetCurrentProcessId` y `GetForegroundWindow` no tienen precondiciones.
+    let (self_pid, fg) = unsafe { (GetCurrentProcessId(), GetForegroundWindow()) };
+    if let Some(label) = window_title_if_foreign(fg, self_pid) {
+        return Some(label);
+    }
+
+    // Si el foco está en VantaLive (p. ej. el usuario pulsó el botón Start recording),
+    // `EnumWindows` devuelve las ventanas visibles en Z-order de arriba hacia abajo
+    // excluyendo `self_pid`, minimizadas, tool windows y ventanas UWP ocultas.
+    let mut ctx = WindowEnumContext {
+        self_pid,
+        windows: Vec::new(),
+    };
+    let lparam = LPARAM((&mut ctx as *mut WindowEnumContext) as isize);
+    // SAFETY: `enum_windows_proc` es un callback Win32 válido y `ctx` vive durante toda la llamada.
+    let _ = unsafe { EnumWindows(Some(enum_windows_proc), lparam) };
+    ctx.windows
+        .iter()
+        .find_map(|w| normalize_app_label_for_filename(&w.title))
+}
+
 /// Bandera Win32 `PW_RENDERFULLCONTENT` (Windows 8.1+): captura contenido DWM/DirectComposition
 /// (navegadores Chromium, apps Electron, GPUI, etc.) además de GDI clásico.
 const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
@@ -822,5 +962,36 @@ mod tests {
         assert!(capture_window_thumbnail(1, 0, 260).is_err());
         assert!(capture_window_thumbnail(1, 460, 0).is_err());
         assert!(capture_window_thumbnail(0xDEAD_BEEF_u64, 460, 260).is_err());
+    }
+
+    #[test]
+    fn normalize_app_label_handles_games_browsers_and_illegal_chars() {
+        assert_eq!(
+            normalize_app_label_for_filename("FortniteClient-Win64-Shipping"),
+            Some("Fortnite".to_string())
+        );
+        assert_eq!(
+            normalize_app_label_for_filename("  VALORANT  "),
+            Some("VALORANT".to_string())
+        );
+        assert_eq!(
+            normalize_app_label_for_filename("YouTube - Google Chrome"),
+            Some("Google Chrome".to_string())
+        );
+        assert_eq!(
+            normalize_app_label_for_filename("Game: Boss/Fight?*<>|"),
+            Some("Game Boss Fight".to_string())
+        );
+        assert_eq!(normalize_app_label_for_filename("Program Manager"), None);
+        assert_eq!(normalize_app_label_for_filename("   "), None);
+    }
+
+    #[test]
+    fn detect_active_app_label_runs_without_panicking() {
+        if let Some(label) = detect_active_app_label() {
+            assert!(!label.is_empty());
+            assert!(label.chars().count() <= 28);
+            assert!(!label.chars().any(|c| matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')));
+        }
     }
 }
