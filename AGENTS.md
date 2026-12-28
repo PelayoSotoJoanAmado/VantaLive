@@ -23,7 +23,7 @@ Guía operativa para agentes trabajando en el port de **Midulive** (Rust, origin
    - **Nivel 2 (UI / modales / tipografía / colores / compositor):** Nivel 1 + captura real `.png` de la ventana abierta inspeccionada visualmente con `read_file`, comprobando explícitamente:
      - ningún texto cortado o desbordado (todo `flex_1()` con texto lleva `.min_w_0()`),
      - ningún botón con texto apretado (usar `.small()` en modales, nunca `.xsmall()` salvo iconos puros),
-     - márgenes y aire suficientes dentro de los modales (`Settings` responsive con tamaño configurable `Compacto / Normal / Grande`).
+     - márgenes y aire suficientes dentro de paneles y modales (estilo limpio y minimalista con `gap` y `padding` generosos, evitando líneas huérfanas o controles pegados; mantener `Settings window size` y `Interface & text size` escalando `rem_size`).
    - **Nivel 3 (movimiento / drag / vídeo A/V / encoder):** Nivel 1 + `verify.py --all` (MP4 binario verificado) o clip corto `.mp4` (3–5 s a `1 FPS`) inspeccionado con `read_file`.
 5. **Cambios incrementales y limpios:** arregla causas raíz, no parches superficiales. Mantén los diffs pequeños y enfocados por fase.
 6. **Licencia y marca:** este repo es GPL-3.0 con términos adicionales (`NOTICE.md`, `TRADEMARKS.md`). El fork se llama **VantaLive**, usa `resources/icons/vantalive.svg` y acredita *"Based on Midulive by midudev (https://github.com/midudev/midulive)"*.

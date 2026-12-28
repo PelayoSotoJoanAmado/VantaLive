@@ -617,9 +617,9 @@ impl VideoOutputConfig {
     }
 
     pub fn summary(self) -> String {
-        let codec = if self.hevc { "HEVC HW" } else { "H.264 HW" };
+        let codec = if self.hevc { "HEVC" } else { "H.264" };
         format!(
-            "{codec} · {} kbps · {} fps · AAC {} kbps",
+            "{codec} · {}k · {}fps · AAC {}k",
             self.video_bitrate_kbps, self.fps, self.audio_bitrate_kbps
         )
     }
@@ -893,6 +893,7 @@ pub struct GpuiRecorderState {
     pub hotkey_feedback_sound: bool,
     pub hotkeys: HotkeySettings,
     pub settings_size: u8,
+    pub ui_scale_percent: u16,
     pub minimize_to_tray: bool,
     pub output_dir: String,
     pub free_space_bytes: Option<u64>,
@@ -970,6 +971,7 @@ impl GpuiRecorderState {
             hotkey_feedback_sound: true,
             hotkeys: HotkeySettings::default(),
             settings_size: 1,
+            ui_scale_percent: 100,
             minimize_to_tray: false,
             output_dir,
             free_space_bytes,
@@ -4270,6 +4272,7 @@ fn persist_shell_config(
     cfg.ui.hotkey_feedback_sound = state.hotkey_feedback_sound;
     cfg.ui.hotkeys = state.hotkeys.clone();
     cfg.ui.settings_size = state.settings_size.min(2);
+    cfg.ui.ui_scale_percent = state.ui_scale_percent.clamp(85, 135);
     cfg.ui.minimize_to_tray = state.minimize_to_tray;
     for item in destinations {
         let updated = item.to_config_dest();
@@ -5339,6 +5342,8 @@ struct MiduliveWindowsShell {
     last_seen_replay_seq: u64,
     preview_paused: bool,
     preview_paused_for_gaming: bool,
+    /// Override manual del botón rápido de Preview (`Some(true)` = pausado, `Some(false)` = forzado visible, `None` = automático).
+    preview_manual_override: Option<bool>,
     closing: bool,
     force_quit: bool,
     scenes_dirty_since: Option<Instant>,
@@ -5429,6 +5434,7 @@ impl MiduliveWindowsShell {
         state.hotkey_feedback_sound = cfg.ui.hotkey_feedback_sound;
         state.hotkeys = cfg.ui.hotkeys.clone();
         state.settings_size = cfg.ui.settings_size.min(2);
+        state.ui_scale_percent = cfg.ui.ui_scale_percent.clamp(85, 135);
         state.minimize_to_tray = cfg.ui.minimize_to_tray;
 
         let initial_bindings = vec![
@@ -5676,6 +5682,7 @@ impl MiduliveWindowsShell {
             last_seen_replay_seq: 0,
             preview_paused: false,
             preview_paused_for_gaming: false,
+            preview_manual_override: None,
             closing: false,
             force_quit: false,
             scenes_dirty_since: None,
@@ -5779,12 +5786,14 @@ impl MiduliveWindowsShell {
             let hotkey_feedback_sound = self.state.hotkey_feedback_sound;
             let hotkeys = self.state.hotkeys.clone();
             let settings_size = self.state.settings_size;
+            let ui_scale_percent = self.state.ui_scale_percent;
             let minimize_to_tray = self.state.minimize_to_tray;
             self.state = guard.state.clone();
             self.state.pause_preview_on_record = pause_preview_on_record;
             self.state.hotkey_feedback_sound = hotkey_feedback_sound;
             self.state.hotkeys = hotkeys;
             self.state.settings_size = settings_size;
+            self.state.ui_scale_percent = ui_scale_percent;
             self.state.minimize_to_tray = minimize_to_tray;
             if self.state.last_replay_saved_seq != self.last_seen_replay_seq {
                 self.last_seen_replay_seq = self.state.last_replay_saved_seq;
@@ -5813,9 +5822,15 @@ impl MiduliveWindowsShell {
         let window_hidden = vp.width <= px(1.)
             || vp.height <= px(1.)
             || ::platform::windows::window::is_process_window_minimized_or_hidden();
-        let recording_pause = self.state.pause_preview_on_record
-            && (self.state.phase == RecordingPhase::Recording || self.state.replay_active);
-        let should_pause_preview = window_hidden || recording_pause;
+        let auto_recording_pause = self.state.pause_preview_on_record
+            && (self.state.phase == RecordingPhase::Recording
+                || self.state.replay_active
+                || self.state.is_streaming());
+        let stage_paused = match self.preview_manual_override {
+            Some(v) => v,
+            None => auto_recording_pause,
+        };
+        let should_pause_preview = window_hidden || stage_paused;
 
         if self.preview_paused != should_pause_preview {
             self.preview_paused = should_pause_preview;
@@ -5828,8 +5843,8 @@ impl MiduliveWindowsShell {
             }
             changed = true;
         }
-        if self.preview_paused_for_gaming != recording_pause {
-            self.preview_paused_for_gaming = recording_pause;
+        if self.preview_paused_for_gaming != stage_paused {
+            self.preview_paused_for_gaming = stage_paused;
             changed = true;
         }
 
@@ -6134,7 +6149,23 @@ impl MiduliveWindowsShell {
 
     fn toggle_pause_preview_on_record(&mut self, cx: &mut Context<Self>) {
         self.state.pause_preview_on_record = !self.state.pause_preview_on_record;
+        self.preview_manual_override = None;
         persist_shell_config(&self.state, &self.destinations, self.language);
+        cx.notify();
+    }
+
+    fn toggle_quick_preview_pause(&mut self, cx: &mut Context<Self>) {
+        let next_paused = !self.preview_paused_for_gaming;
+        self.preview_manual_override = Some(next_paused);
+        self.preview_paused_for_gaming = next_paused;
+        self.preview_paused = next_paused;
+        if let Some(engine) = &self.engine {
+            engine.preview_paused.store(next_paused, Ordering::Release);
+            if !next_paused {
+                notify_preview_wake(&engine.preview_wake);
+                notify_preview_wake(&engine.preview_v_wake);
+            }
+        }
         cx.notify();
     }
 
@@ -7358,6 +7389,8 @@ fn format_free_gb(bytes: Option<u64>) -> String {
 
 impl Render for MiduliveWindowsShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ui_scale = (self.state.ui_scale_percent.clamp(85, 135) as f32) / 100.0;
+        window.set_rem_size(px(16.0 * ui_scale));
         let theme = cx.theme().clone();
         let is_recording = self.state.phase == RecordingPhase::Recording;
         let is_stopping = self.state.phase == RecordingPhase::Stopping;
@@ -7510,6 +7543,64 @@ impl Render for MiduliveWindowsShell {
                                         CanvasId::Vertical,
                                     )),
                             )
+                            .child({
+                                let output_active = is_recording
+                                    || self.state.is_streaming()
+                                    || self.state.replay_active;
+                                let live_while_gaming = output_active
+                                    && self.state.pause_preview_on_record
+                                    && !self.preview_paused_for_gaming;
+                                let (btn_bg, btn_border, btn_fg) = if self.preview_paused_for_gaming {
+                                    (
+                                        palette::accent().opacity(0.18),
+                                        palette::accent().opacity(0.45),
+                                        theme.foreground,
+                                    )
+                                } else if live_while_gaming {
+                                    (
+                                        palette::warn().opacity(0.16),
+                                        palette::warn().opacity(0.45),
+                                        palette::warn(),
+                                    )
+                                } else {
+                                    (theme.muted, theme.border, theme.muted_foreground)
+                                };
+                                h_flex()
+                                    .id("top-preview-toggle")
+                                    .flex_none()
+                                    .h(px(24.))
+                                    .px_2p5()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .rounded(px(7.))
+                                    .bg(btn_bg)
+                                    .border_1()
+                                    .border_color(btn_border)
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(btn_fg)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.secondary_hover).text_color(theme.foreground))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_quick_preview_pause(cx);
+                                    }))
+                                    .child(
+                                        if self.preview_paused_for_gaming {
+                                            Icon::new(IconName::EyeOff)
+                                        } else {
+                                            Icon::new(IconName::Eye)
+                                        }
+                                        .xsmall(),
+                                    )
+                                    .child(if self.preview_paused_for_gaming {
+                                        tr("Preview pausado", "Preview paused")
+                                    } else {
+                                        tr("Preview", "Preview")
+                                    })
+                            })
                             .child(
                                 Button::new("top-settings")
                                     .ghost()
@@ -7768,10 +7859,34 @@ impl Render for MiduliveWindowsShell {
                                             div()
                                                 .text_xs()
                                                 .text_color(theme.muted_foreground)
-                                                .child(tr(
-                                                    "Grabación activa 100% en VRAM (DXGI → D3D11 → H.264 HW)",
-                                                    "Recording active 100% in VRAM (DXGI → D3D11 → H.264 HW)",
-                                                )),
+                                                .child({
+                                                    let codec = if self.state.video.hevc {
+                                                        "HEVC HW"
+                                                    } else {
+                                                        "H.264 HW"
+                                                    };
+                                                    trf!(
+                                                        "Captura activa 100% en VRAM (DXGI → D3D11 → {codec})",
+                                                        "Capture active 100% in VRAM (DXGI → D3D11 → {codec})"
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .pt_1p5()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .child(
+                                                    Button::new("resume-preview-overlay")
+                                                        .small()
+                                                        .outline()
+                                                        .icon(IconName::Eye)
+                                                        .label(tr("Mostrar preview", "Show preview"))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.toggle_quick_preview_pause(cx);
+                                                        })),
+                                                ),
                                         ),
                                 ),
                         )
@@ -10235,6 +10350,45 @@ impl Render for MiduliveWindowsShell {
                     };
 
                     let cur_settings_size = self.state.settings_size.min(2);
+                    let cur_ui_scale = self.state.ui_scale_percent.clamp(85, 135);
+                    let scale_btn = |id: &'static str, label: &'static str, pct: u16, active: bool| {
+                        div()
+                            .id(id)
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(34.))
+                            .px_2p5()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(theme.radius)
+                            .border_1()
+                            .border_color(if active {
+                                palette::accent()
+                            } else {
+                                theme.border
+                            })
+                            .bg(if active {
+                                palette::accent().opacity(0.16)
+                            } else {
+                                theme.secondary
+                            })
+                            .text_size(px(13.))
+                            .font_medium()
+                            .text_color(if active {
+                                theme.foreground
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.secondary_hover))
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.ui_scale_percent = pct;
+                                persist_shell_config(&this.state, &this.destinations, this.language);
+                                cx.notify();
+                            }))
+                    };
                     let size_btn = |id: &'static str, label: &'static str, sz: u8, active: bool| {
                         div()
                             .id(id)
@@ -10288,6 +10442,15 @@ impl Render for MiduliveWindowsShell {
                                 .child(size_btn("settings-sz-0", tr("Compacto", "Compact"), 0, cur_settings_size == 0))
                                 .child(size_btn("settings-sz-1", tr("Normal", "Normal"), 1, cur_settings_size == 1))
                                 .child(size_btn("settings-sz-2", tr("Grande", "Large"), 2, cur_settings_size == 2)),
+                        ))
+                        .child(settings_group(
+                            tr("Tamaño de texto e interfaz", "Interface & text size"),
+                            h_flex()
+                                .gap_2()
+                                .child(scale_btn("ui-scale-92", tr("Compacto (92%)", "Compact (92%)"), 92, cur_ui_scale <= 95))
+                                .child(scale_btn("ui-scale-100", tr("Normal (100%)", "Normal (100%)"), 100, (96..=106).contains(&cur_ui_scale)))
+                                .child(scale_btn("ui-scale-112", tr("Grande (112%)", "Large (112%)"), 112, (107..=118).contains(&cur_ui_scale)))
+                                .child(scale_btn("ui-scale-125", "XL (125%)", 125, cur_ui_scale >= 119)),
                         ))
                         .child(settings_group(
                             tr("Encuadre del lienzo", "Canvas framing"),
@@ -11613,8 +11776,9 @@ impl Render for MiduliveWindowsShell {
 
         let controls_body = v_flex()
             .size_full()
-            .p_3()
-            .gap_1p5()
+            .px(px(14.))
+            .py_3()
+            .gap_2p5()
             .child(stream_btn)
             .child(record_btn)
             .when(replay_enabled, |el| {
@@ -11631,22 +11795,30 @@ impl Render for MiduliveWindowsShell {
             .when_some(replay_status_row, |el, row| el.child(row))
             .child(div().flex_1())
             .child(
-                div()
+                v_flex()
                     .w_full()
-                    .text_center()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .font_features(tabular_figures())
-                    .child(self.state.encoding_summary()),
-            )
-            .child(
-                Button::new("controls-settings")
-                    .ghost()
-                    .small()
-                    .w_full()
-                    .icon(IconName::Settings)
-                    .label(tr("Ajustes", "Settings"))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx))),
+                    .gap_2()
+                    .pt_1()
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .truncate()
+                            .text_center()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .font_features(tabular_figures())
+                            .child(self.state.encoding_summary()),
+                    )
+                    .child(
+                        Button::new("controls-settings")
+                            .ghost()
+                            .small()
+                            .w_full()
+                            .icon(IconName::Settings)
+                            .label(tr("Ajustes", "Settings"))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx))),
+                    ),
             );
 
         let controls_panel = dock_panel("Controles", "Controls", div(), controls_body, &theme);
@@ -14280,12 +14452,12 @@ mod tests {
         assert!(st.set_audio_bitrate_kbps(192));
         assert_eq!(
             st.encoding_summary(),
-            "H.264 HW · 12000 kbps · 50 fps · AAC 192 kbps"
+            "H.264 · 12000k · 50fps · AAC 192k"
         );
         assert!(st.set_video_hevc(true));
         assert_eq!(
             st.encoding_summary(),
-            "HEVC HW · 12000 kbps · 50 fps · AAC 192 kbps"
+            "HEVC · 12000k · 50fps · AAC 192k"
         );
         st.set_mic_gain(10.0);
         assert_eq!(st.mic_gain, super::MIC_GAIN_MAX);

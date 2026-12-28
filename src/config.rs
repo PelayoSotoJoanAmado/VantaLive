@@ -1864,8 +1864,15 @@ pub struct UiSettings {
     pub hotkeys: HotkeySettings,
     /// Tamaño preferido del modal de Ajustes (`0` = Compacto, `1` = Normal, `2` = Grande).
     pub settings_size: u8,
+    /// Escala global de texto e interfaz en porcentaje (`92`, `100`, `112`, `125`).
+    #[serde(default = "default_ui_scale_percent")]
+    pub ui_scale_percent: u16,
     /// Si es `true`, pulsar la `×` oculta VantaLive en la bandeja del sistema en lugar de cerrarlo.
     pub minimize_to_tray: bool,
+}
+
+fn default_ui_scale_percent() -> u16 {
+    100
 }
 
 impl Default for UiSettings {
@@ -1882,6 +1889,7 @@ impl Default for UiSettings {
             hotkey_feedback_sound: true,
             hotkeys: HotkeySettings::default(),
             settings_size: 1,
+            ui_scale_percent: default_ui_scale_percent(),
             minimize_to_tray: false,
         }
     }
