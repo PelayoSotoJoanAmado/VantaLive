@@ -13,10 +13,11 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
-    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVGOPSize, ICodecAPI, IMF2DBuffer,
-    IMFActivate, IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType, IMFSample,
-    IMFShutdown, IMFTransform, METransformDrainComplete, METransformHaveOutput, METransformNeedInput,
-    MF_EVENT_FLAG_NONE, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
+    CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer, IMFActivate,
+    IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFShutdown,
+    IMFTransform, METransformDrainComplete, METransformHaveOutput, METransformNeedInput,
+    MF_EVENT_FLAG_NONE, MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
     MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
     MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MFCreateDXGIDeviceManager,
@@ -175,10 +176,13 @@ impl WindowsVideoEncoder {
         let subtype = if hevc { MFVideoFormat_HEVC } else { MFVideoFormat_H264 };
         let mft = activate_first_video_mft(subtype, flags)?;
 
-        // Desbloquear MFT asíncrono si es hardware.
+        // Desbloquear MFT asíncrono si es hardware y pedir baja latencia (0 reordenamiento).
         let mut is_async = false;
         // SAFETY: `mft` es un puntero COM válido recién activado.
         if let Ok(attrs) = unsafe { mft.GetAttributes() } {
+            // SAFETY: `attrs` es válido; `SetUINT32(MF_LOW_LATENCY, 1)` desactiva buffering
+            // interno innecesario y B-frames en encoders hardware (AMD/NVIDIA/Intel).
+            let _ = unsafe { attrs.SetUINT32(&MF_LOW_LATENCY, 1) };
             // SAFETY: `attrs` es válido; `GetUINT32` lee un atributo escalar.
             if unsafe { attrs.GetUINT32(&MF_TRANSFORM_ASYNC) }.unwrap_or(0) != 0 {
                 // SAFETY: `SetUINT32` desbloquea el uso asíncrono del MFT.
@@ -741,6 +745,9 @@ fn configure_codec_api(mft: &IMFTransform, cfg: VideoEncoderConfig) {
         (&CODECAPI_AVEncCommonMeanBitRate, cfg.bitrate_bps, "MeanBitRate"),
         (&CODECAPI_AVEncCommonMaxBitRate, cfg.bitrate_bps, "MaxBitRate"),
         (&CODECAPI_AVEncMPVGOPSize, gop_size, "GOPSize"),
+        // Forzar 0 B-frames para que DTS == PTS (cts=0 en FLV/RTMP y MP4) y evitar
+        // reordenamiento de fotogramas o desincronización A/V en YouTube/Twitch.
+        (&CODECAPI_AVEncMPVDefaultBPictureCount, 0u32, "DefaultBPictureCount(0)"),
     ];
     for (guid, val, name) in props {
         let var = variant_u32(val);
@@ -749,6 +756,11 @@ fn configure_codec_api(mft: &IMFTransform, cfg: VideoEncoderConfig) {
         if let Err(err) = unsafe { codec_api.SetValue(guid, &var) } {
             log::debug!("ICodecAPI::SetValue({name}={val}) skipped: {err}");
         }
+    }
+    let low_latency = VARIANT::from(true);
+    // SAFETY: `codec_api` es válido y `low_latency` es un `VARIANT` VT_BOOL en la pila.
+    if let Err(err) = unsafe { codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &low_latency) } {
+        log::debug!("ICodecAPI::SetValue(LowLatencyMode=true) skipped: {err}");
     }
 }
 

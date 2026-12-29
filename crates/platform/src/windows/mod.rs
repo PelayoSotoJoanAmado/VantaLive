@@ -47,9 +47,45 @@ pub mod process {
             log::error!("failed to spawn thread '{name}': {err}");
         }
     }
+
+    /// Guard RAII que solicita resolución de temporizador de 1 ms en Windows (`timeBeginPeriod(1)`)
+    /// mientras hay grabación, directo o Replay Buffer activo, evitando el jitter de 15.6 ms de
+    /// `std::thread::sleep` y manteniendo el pacing clavado a 60.0 fps sin deriva A/V.
+    pub struct HighResTimerGuard {
+        period_ms: u32,
+    }
+
+    impl HighResTimerGuard {
+        /// Activa la resolución de temporizador de 1 ms si el SO la concede.
+        pub fn acquire_1ms() -> Option<Self> {
+            use windows::Win32::Media::{TIMERR_NOERROR, timeBeginPeriod};
+            const PERIOD_MS: u32 = 1;
+            // SAFETY: `timeBeginPeriod(1)` es una llamada WinMM segura sin punteros;
+            // si devuelve `TIMERR_NOERROR`, `Drop` balanceará exactamente con `timeEndPeriod(1)`.
+            let res = unsafe { timeBeginPeriod(PERIOD_MS) };
+            if res == TIMERR_NOERROR {
+                Some(Self {
+                    period_ms: PERIOD_MS,
+                })
+            } else {
+                log::debug!("timeBeginPeriod({PERIOD_MS}) returned {res}");
+                None
+            }
+        }
+    }
+
+    impl Drop for HighResTimerGuard {
+        fn drop(&mut self) {
+            use windows::Win32::Media::timeEndPeriod;
+            // SAFETY: Balancea exactamente la llamada exitosa a `timeBeginPeriod(self.period_ms)`.
+            unsafe {
+                let _ = timeEndPeriod(self.period_ms);
+            }
+        }
+    }
 }
 
-pub use process::spawn_detached;
+pub use process::{HighResTimerGuard, spawn_detached};
 
 #[cfg(test)]
 mod tests {
@@ -68,6 +104,13 @@ mod tests {
             let _ = tx.send(42u32);
         });
         assert_eq!(rx.recv().expect("worker should reply"), 42);
+    }
+
+    #[test]
+    fn high_res_timer_guard_acquires_and_drops_cleanly() {
+        let guard = HighResTimerGuard::acquire_1ms();
+        assert!(guard.is_some(), "Windows should grant 1 ms timer resolution");
+        drop(guard);
     }
 
     #[test]

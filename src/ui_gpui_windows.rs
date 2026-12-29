@@ -1691,11 +1691,13 @@ struct ActivePipeline {
     replay_buffer: Option<ReplayBuffer>,
     started: Instant,
     frame_idx: u32,
+    last_video_pts_ms: u32,
     encoded_video_frames: u32,
     encoded_audio_packets: u32,
     emitted_audio_frames: usize,
     limiter_discarded: usize,
     pcm_buf: Vec<i16>,
+    _timer_guard: Option<::platform::windows::HighResTimerGuard>,
 }
 
 impl ActivePipeline {
@@ -2923,8 +2925,16 @@ fn gpui_engine_loop(
                 if lost_for >= Duration::from_secs(15) {
                     Err("Desktop capture lost during active output".to_string())
                 } else {
-                    audio_monitor.drain_idle_peaks(&mut state);
-                    Ok(())
+                    // Seguimos codificando audio al reloj real mientras reconecta DXGI para que
+                    // el directo/grabación no pierda sonido ni acumule desfase A/V al volver.
+                    let elapsed_ms = pipeline
+                        .started
+                        .elapsed()
+                        .as_millis()
+                        .min(u128::from(u32::MAX)) as u32;
+                    let res = step_pipeline_audio(pipeline, &mut audio_monitor, elapsed_ms);
+                    state.peaks = audio_monitor.mixer.take_peaks();
+                    res
                 }
             };
 
@@ -3226,11 +3236,13 @@ fn create_pipeline(
         replay_buffer: None,
         started: Instant::now(),
         frame_idx: 0,
+        last_video_pts_ms: 0,
         encoded_video_frames: 0,
         encoded_audio_packets: 0,
         emitted_audio_frames: 0,
         limiter_discarded: 0,
         pcm_buf: Vec::with_capacity(AUDIO_SAMPLE_RATE as usize / 10),
+        _timer_guard: ::platform::windows::HighResTimerGuard::acquire_1ms(),
     })
 }
 
@@ -3671,79 +3683,53 @@ fn push_encoded_frames(
     }
 }
 
-fn step_pipeline_frame(
+/// Calcula el timestamp de vídeo (`pts_ms`) anclado al reloj real (`elapsed_ms`)
+/// garantizando monotonicidad estricta para evitar deriva A/V ante tirones o reconexiones DXGI.
+fn next_wall_clock_pts_ms(frame_idx: u32, elapsed_ms: u64, last_video_pts_ms: u32) -> u32 {
+    if frame_idx == 0 {
+        return 0;
+    }
+    let clamped = elapsed_ms.min(u64::from(u32::MAX)) as u32;
+    clamped.max(last_video_pts_ms.saturating_add(1))
+}
+
+/// Calcula cuántas muestras de audio a `sample_rate` deben haberse emitido hasta `clock_ms`
+/// (+1 periodo de frame) para mantener audio y vídeo sincronizados con el mismo reloj real.
+fn wall_clock_audio_needed(
+    clock_ms: u32,
+    fps: u64,
+    sample_rate: u32,
+    emitted_audio_frames: usize,
+) -> usize {
+    let frame_ms = 1000 / fps.max(1);
+    let target_audio_ms = u64::from(clock_ms).saturating_add(frame_ms);
+    let target_total = (target_audio_ms * u64::from(sample_rate) / 1000) as usize;
+    target_total.saturating_sub(emitted_audio_frames)
+}
+
+fn step_pipeline_audio(
     pipeline: &mut ActivePipeline,
-    cap: &mut DesktopCapture,
     audio_monitor: &mut AudioMonitor,
-    state: &mut GpuiRecorderState,
+    clock_ms: u32,
 ) -> Result<(), String> {
     let fps = u64::from(pipeline.video.fps.max(1));
-    let pts_ms = (u64::from(pipeline.frame_idx) * 1000 / fps) as u32;
-    // Encode 100% zero-copy en GPU directamente desde la textura NV12 en VRAM.
-    let frames = pipeline.encoder.encode_texture(cap.nv12_texture(), pts_ms)?;
-    let sec_target = pipeline.secondary.as_ref().map(|s| s.target);
-    let primary_rec = match sec_target {
-        None | Some(SecondaryTarget::Broadcaster) => pipeline.recorder.as_mut(),
-        Some(SecondaryTarget::Recorder) => None,
-    };
-    let primary_bc = match sec_target {
-        None | Some(SecondaryTarget::Recorder) => pipeline.broadcaster.as_ref().map(|b| &b.broadcaster),
-        Some(SecondaryTarget::Broadcaster) => None,
-    };
-    push_encoded_frames(
-        &mut pipeline.headers,
-        primary_rec,
-        primary_bc,
-        pipeline.replay_buffer.as_mut(),
-        frames,
-        &mut pipeline.encoded_video_frames,
-    );
-    if let Some(sec) = pipeline.secondary.as_mut() {
-        let sec_frames = sec.encoder.encode_texture(cap.nv12_texture(), pts_ms)?;
-        let mut sec_count = 0u32;
-        match sec.target {
-            SecondaryTarget::Broadcaster => {
-                push_encoded_frames(
-                    &mut sec.headers,
-                    None,
-                    pipeline.broadcaster.as_ref().map(|b| &b.broadcaster),
-                    None,
-                    sec_frames,
-                    &mut sec_count,
-                );
-            }
-            SecondaryTarget::Recorder => {
-                push_encoded_frames(
-                    &mut sec.headers,
-                    pipeline.recorder.as_mut(),
-                    None,
-                    None,
-                    sec_frames,
-                    &mut sec_count,
-                );
-            }
-        }
-    }
-    if let Some(vert) = pipeline.vertical.as_mut()
-        && cap.vertical_enabled()
-    {
-        let v_nv12 = cap.convert_vertical_to_nv12()?;
-        let v_frames = vert.encoder.encode_texture(v_nv12, pts_ms)?;
-        push_encoded_frames(
-            &mut vert.headers,
-            vert.recorder.as_mut(),
-            vert.broadcaster.as_ref().map(|b| &b.broadcaster),
-            None,
-            v_frames,
-            &mut vert.encoded_frames,
-        );
-    }
-
     let want_multitrack = pipeline.recorder.is_some() && pipeline.multitrack_audio;
-    if let Some(aac) = pipeline.aac_encoder.as_mut() {
-        let target_total =
-            ((u64::from(pipeline.frame_idx) + 1) * u64::from(AUDIO_SAMPLE_RATE) / fps) as usize;
-        let needed = target_total.saturating_sub(pipeline.emitted_audio_frames);
+    let mut remaining = wall_clock_audio_needed(
+        clock_ms,
+        fps,
+        AUDIO_SAMPLE_RATE,
+        pipeline.emitted_audio_frames,
+    );
+    // Trocear recuperaciones largas (ej. micro-corte o reconexión) en bloques de <= 250 ms.
+    const MAX_AUDIO_CHUNK: usize = (AUDIO_SAMPLE_RATE as usize) / 4;
+
+    while remaining > 0 {
+        let Some(aac) = pipeline.aac_encoder.as_mut() else {
+            break;
+        };
+        let needed = remaining.min(MAX_AUDIO_CHUNK);
+        remaining -= needed;
+
         let lookahead_rem = LIMITER_LOOKAHEAD.saturating_sub(pipeline.limiter_discarded);
         let pull = needed + lookahead_rem;
 
@@ -3821,6 +3807,79 @@ fn step_pipeline_frame(
             }
         }
     }
+    Ok(())
+}
+
+fn step_pipeline_frame(
+    pipeline: &mut ActivePipeline,
+    cap: &mut DesktopCapture,
+    audio_monitor: &mut AudioMonitor,
+    state: &mut GpuiRecorderState,
+) -> Result<(), String> {
+    let elapsed_ms = pipeline.started.elapsed().as_millis() as u64;
+    let pts_ms = next_wall_clock_pts_ms(pipeline.frame_idx, elapsed_ms, pipeline.last_video_pts_ms);
+    pipeline.last_video_pts_ms = pts_ms;
+    // Encode 100% zero-copy en GPU directamente desde la textura NV12 en VRAM.
+    let frames = pipeline.encoder.encode_texture(cap.nv12_texture(), pts_ms)?;
+    let sec_target = pipeline.secondary.as_ref().map(|s| s.target);
+    let primary_rec = match sec_target {
+        None | Some(SecondaryTarget::Broadcaster) => pipeline.recorder.as_mut(),
+        Some(SecondaryTarget::Recorder) => None,
+    };
+    let primary_bc = match sec_target {
+        None | Some(SecondaryTarget::Recorder) => pipeline.broadcaster.as_ref().map(|b| &b.broadcaster),
+        Some(SecondaryTarget::Broadcaster) => None,
+    };
+    push_encoded_frames(
+        &mut pipeline.headers,
+        primary_rec,
+        primary_bc,
+        pipeline.replay_buffer.as_mut(),
+        frames,
+        &mut pipeline.encoded_video_frames,
+    );
+    if let Some(sec) = pipeline.secondary.as_mut() {
+        let sec_frames = sec.encoder.encode_texture(cap.nv12_texture(), pts_ms)?;
+        let mut sec_count = 0u32;
+        match sec.target {
+            SecondaryTarget::Broadcaster => {
+                push_encoded_frames(
+                    &mut sec.headers,
+                    None,
+                    pipeline.broadcaster.as_ref().map(|b| &b.broadcaster),
+                    None,
+                    sec_frames,
+                    &mut sec_count,
+                );
+            }
+            SecondaryTarget::Recorder => {
+                push_encoded_frames(
+                    &mut sec.headers,
+                    pipeline.recorder.as_mut(),
+                    None,
+                    None,
+                    sec_frames,
+                    &mut sec_count,
+                );
+            }
+        }
+    }
+    if let Some(vert) = pipeline.vertical.as_mut()
+        && cap.vertical_enabled()
+    {
+        let v_nv12 = cap.convert_vertical_to_nv12()?;
+        let v_frames = vert.encoder.encode_texture(v_nv12, pts_ms)?;
+        push_encoded_frames(
+            &mut vert.headers,
+            vert.recorder.as_mut(),
+            vert.broadcaster.as_ref().map(|b| &b.broadcaster),
+            None,
+            v_frames,
+            &mut vert.encoded_frames,
+        );
+    }
+
+    step_pipeline_audio(pipeline, audio_monitor, pts_ms)?;
 
     pipeline.frame_idx += 1;
     let elapsed = pipeline.started.elapsed();
@@ -14611,6 +14670,46 @@ mod tests {
                 None,
             ),
             Some(logo_id)
+        );
+    }
+
+    #[test]
+    fn wall_clock_av_sync_stays_locked_across_jitter_and_dxgi_reconnects() {
+        let fps = 60u64;
+        let sample_rate = 48_000u32;
+        let mut last_pts = 0u32;
+        let mut emitted_audio = 0usize;
+
+        // 1. Primer frame siempre en 0 ms.
+        let p0 = super::next_wall_clock_pts_ms(0, 5, last_pts);
+        assert_eq!(p0, 0);
+        emitted_audio += super::wall_clock_audio_needed(p0, fps, sample_rate, emitted_audio);
+
+        // 2. Dos frames llegando en el mismo milisegundo -> monotonicidad estricta (+1 ms).
+        let p1 = super::next_wall_clock_pts_ms(1, 0, last_pts);
+        assert_eq!(p1, 1);
+        last_pts = p1;
+
+        // 3. 10 segundos corriendo ligeramente lento (~58 fps = 17.24 ms/frame) + corte DXGI de 2.5 s.
+        for i in 2..=600u32 {
+            let simulated_ms = if i < 300 {
+                (u64::from(i) * 1724) / 100
+            } else {
+                (u64::from(i) * 1724) / 100 + 2_500
+            };
+            let pts = super::next_wall_clock_pts_ms(i, simulated_ms, last_pts);
+            assert!(pts > last_pts, "video PTS must remain strictly monotonic");
+            last_pts = pts;
+            emitted_audio += super::wall_clock_audio_needed(pts, fps, sample_rate, emitted_audio);
+        }
+
+        // Al terminar, la línea de tiempo de audio (muestras emitidas / 48 kHz) debe coincidir
+        // con el reloj de vídeo (dentro de 1 periodo de frame = 17 ms), 0 deriva acumulada.
+        let audio_ms = (emitted_audio as u64 * 1000) / u64::from(sample_rate);
+        let drift_ms = audio_ms.abs_diff(u64::from(last_pts));
+        assert!(
+            drift_ms <= 20,
+            "A/V drift should stay <= 20 ms after jitter + 2.5s DXGI stall, got {drift_ms} ms (audio={audio_ms}, video={last_pts})"
         );
     }
 }
