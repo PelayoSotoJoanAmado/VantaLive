@@ -17,18 +17,21 @@ use std::sync::Arc;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC,
-    D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_SRC_ALPHA,
-    D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER, D3D11_CULL_NONE,
-    D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_RASTERIZER_DESC,
-    D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC, D3D11_SUBRESOURCE_DATA,
-    D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
-    ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
-    ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
-    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
+    D3D11_BLEND_SRC_ALPHA, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL,
+    D3D11_COMPARISON_NEVER, D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_RENDER_TARGET_VIEW_DESC,
+    D3D11_RENDER_TARGET_VIEW_DESC_0, D3D11_RTV_DIMENSION_TEXTURE2D, D3D11_SAMPLER_DESC,
+    D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_RTV, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_VIEWPORT, ID3D11BlendState, ID3D11Buffer, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Multithread, ID3D11PixelShader, ID3D11RasterizerState,
+    ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
+    ID3D11VertexShader,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::core::{Interface, PCSTR};
 
@@ -1356,6 +1359,338 @@ impl CanvasCompositor {
             },
         );
         Ok(srv)
+    }
+}
+
+const NV12_CONVERTER_HLSL: &str = r#"
+Texture2D<float4> bgra_tex : register(t0);
+SamplerState lin_sampler   : register(s0);
+
+struct VsOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+VsOut vs_nv12(uint vid : SV_VertexID) {
+    float2 uv = float2((vid << 1) & 2u, vid & 2u);
+    VsOut o;
+    o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    o.uv = uv;
+    return o;
+}
+
+// ITU-R BT.709 Full-Range RGB [0..1] -> Limited-Range Y [16..235]/255.
+float ps_nv12_y(VsOut i) : SV_Target {
+    int3 px = int3(int2(i.pos.xy), 0);
+    float3 rgb = saturate(bgra_tex.Load(px).rgb);
+    float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    return (16.0 + 219.0 * luma) / 255.0;
+}
+
+// ITU-R BT.709 Full-Range RGB [0..1] -> Limited-Range CbCr [16..240]/255 con filtro caja 2x2.
+float2 ps_nv12_uv(VsOut i) : SV_Target {
+    float3 rgb = saturate(bgra_tex.SampleLevel(lin_sampler, i.uv, 0.0).rgb);
+    float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    float cb = (rgb.b - luma) / 1.8556;
+    float cr = (rgb.r - luma) / 1.5748;
+    return float2(128.0 + 224.0 * cb, 128.0 + 224.0 * cr) / 255.0;
+}
+"#;
+
+/// Superficie destino `DXGI_FORMAT_NV12` con vistas de renderizado D3D11.1 para plano Y (`R8_UNORM`)
+/// y plano UV intercalado (`R8G8_UNORM`), evitando por completo `ID3D11VideoProcessor`.
+pub(crate) struct Nv12RenderTarget {
+    pub(crate) texture: ID3D11Texture2D,
+    rtv_y: ID3D11RenderTargetView,
+    rtv_uv: ID3D11RenderTargetView,
+    width: u32,
+    height: u32,
+}
+
+impl Nv12RenderTarget {
+    pub(crate) fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self, String> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut tex: Option<ID3D11Texture2D> = None;
+        // SAFETY: `device` es COM válido; asigna textura NV12 en VRAM con soporte RTV + SRV.
+        unsafe {
+            device
+                .CreateTexture2D(&desc, None, Some(&mut tex))
+                .map_err(|e| format!("CreateTexture2D(NV12 target) failed: {e}"))?;
+        }
+        let tex = tex.ok_or_else(|| "CreateTexture2D(NV12 target) returned null".to_string())?;
+        Self::from_texture(device, tex, width, height)
+    }
+
+    pub(crate) fn from_texture(
+        device: &ID3D11Device,
+        texture: ID3D11Texture2D,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
+        let y_desc = D3D11_RENDER_TARGET_VIEW_DESC {
+            Format: DXGI_FORMAT_R8_UNORM,
+            ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_RTV { MipSlice: 0 },
+            },
+        };
+        let mut rtv_y: Option<ID3D11RenderTargetView> = None;
+        // SAFETY: D3D11.1+ soporta RTV `R8_UNORM` sobre el plano Y (luminancia) de `DXGI_FORMAT_NV12`.
+        unsafe {
+            device
+                .CreateRenderTargetView(&texture, Some(&y_desc), Some(&mut rtv_y))
+                .map_err(|e| format!("CreateRenderTargetView(NV12 Y) failed: {e}"))?;
+        }
+        let rtv_y = rtv_y.ok_or_else(|| "CreateRenderTargetView(NV12 Y) returned null".to_string())?;
+
+        let uv_desc = D3D11_RENDER_TARGET_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8_UNORM,
+            ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_RTV { MipSlice: 0 },
+            },
+        };
+        let mut rtv_uv: Option<ID3D11RenderTargetView> = None;
+        // SAFETY: D3D11.1+ soporta RTV `R8G8_UNORM` sobre el plano UV (crominancia) de `DXGI_FORMAT_NV12`.
+        unsafe {
+            device
+                .CreateRenderTargetView(&texture, Some(&uv_desc), Some(&mut rtv_uv))
+                .map_err(|e| format!("CreateRenderTargetView(NV12 UV) failed: {e}"))?;
+        }
+        let rtv_uv =
+            rtv_uv.ok_or_else(|| "CreateRenderTargetView(NV12 UV) returned null".to_string())?;
+
+        Ok(Self {
+            texture,
+            rtv_y,
+            rtv_uv,
+            width,
+            height,
+        })
+    }
+}
+
+/// Conversor GPU BGRA → NV12 BT.709 (rango vídeo 16–235 / 16–240) implementado con Pixel Shaders
+/// HLSL puros en los núcleos 3D de Direct3D 11 (estilo OBS Studio), sin tocar `ID3D11VideoProcessor`
+/// ni competir con el motor hardware VCN de decodificación de vídeo en navegadores/juegos.
+pub(crate) struct Nv12ShaderConverter {
+    vs: ID3D11VertexShader,
+    ps_y: ID3D11PixelShader,
+    ps_uv: ID3D11PixelShader,
+    sampler_linear: ID3D11SamplerState,
+    rasterizer: ID3D11RasterizerState,
+}
+
+impl Nv12ShaderConverter {
+    pub(crate) fn new(device: &ID3D11Device) -> Result<Self, String> {
+        let compile = |entry: PCSTR, target: PCSTR| -> Result<ID3DBlob, String> {
+            let mut code: Option<ID3DBlob> = None;
+            let mut errs: Option<ID3DBlob> = None;
+            let src = NV12_CONVERTER_HLSL.as_bytes();
+            // SAFETY: `src` apunta a bytes HLSL estáticos válidos durante toda la llamada `D3DCompile`.
+            let res = unsafe {
+                D3DCompile(
+                    src.as_ptr().cast::<c_void>(),
+                    src.len(),
+                    PCSTR(c"nv12_converter.hlsl".as_ptr().cast::<u8>()),
+                    None,
+                    None,
+                    entry,
+                    target,
+                    0,
+                    0,
+                    &mut code,
+                    Some(&mut errs),
+                )
+            };
+            if let Err(err) = res {
+                let detail = errs
+                    .map(|blob| {
+                        // SAFETY: `blob` es un `ID3DBlob` válido devuelto por `D3DCompile`.
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(
+                                blob.GetBufferPointer().cast::<u8>(),
+                                blob.GetBufferSize(),
+                            )
+                        };
+                        String::from_utf8_lossy(bytes).trim().to_string()
+                    })
+                    .unwrap_or_default();
+                return Err(format!("D3DCompile(nv12_converter) failed: {err} {detail}"));
+            }
+            code.ok_or_else(|| "D3DCompile(nv12_converter) returned null blob".to_string())
+        };
+
+        let vs_blob = compile(
+            PCSTR(c"vs_nv12".as_ptr().cast::<u8>()),
+            PCSTR(c"vs_5_0".as_ptr().cast::<u8>()),
+        )?;
+        let ps_y_blob = compile(
+            PCSTR(c"ps_nv12_y".as_ptr().cast::<u8>()),
+            PCSTR(c"ps_5_0".as_ptr().cast::<u8>()),
+        )?;
+        let ps_uv_blob = compile(
+            PCSTR(c"ps_nv12_uv".as_ptr().cast::<u8>()),
+            PCSTR(c"ps_5_0".as_ptr().cast::<u8>()),
+        )?;
+
+        let mut vs: Option<ID3D11VertexShader> = None;
+        // SAFETY: `vs_blob` contiene bytecode `vs_5_0` válido.
+        unsafe {
+            let bytes = std::slice::from_raw_parts(
+                vs_blob.GetBufferPointer().cast::<u8>(),
+                vs_blob.GetBufferSize(),
+            );
+            device
+                .CreateVertexShader(bytes, None, Some(&mut vs))
+                .map_err(|e| format!("CreateVertexShader(nv12) failed: {e}"))?;
+        }
+        let vs = vs.ok_or_else(|| "CreateVertexShader(nv12) returned null".to_string())?;
+
+        let mut ps_y: Option<ID3D11PixelShader> = None;
+        // SAFETY: `ps_y_blob` contiene bytecode `ps_5_0` válido.
+        unsafe {
+            let bytes = std::slice::from_raw_parts(
+                ps_y_blob.GetBufferPointer().cast::<u8>(),
+                ps_y_blob.GetBufferSize(),
+            );
+            device
+                .CreatePixelShader(bytes, None, Some(&mut ps_y))
+                .map_err(|e| format!("CreatePixelShader(nv12_y) failed: {e}"))?;
+        }
+        let ps_y = ps_y.ok_or_else(|| "CreatePixelShader(nv12_y) returned null".to_string())?;
+
+        let mut ps_uv: Option<ID3D11PixelShader> = None;
+        // SAFETY: `ps_uv_blob` contiene bytecode `ps_5_0` válido.
+        unsafe {
+            let bytes = std::slice::from_raw_parts(
+                ps_uv_blob.GetBufferPointer().cast::<u8>(),
+                ps_uv_blob.GetBufferSize(),
+            );
+            device
+                .CreatePixelShader(bytes, None, Some(&mut ps_uv))
+                .map_err(|e| format!("CreatePixelShader(nv12_uv) failed: {e}"))?;
+        }
+        let ps_uv = ps_uv.ok_or_else(|| "CreatePixelShader(nv12_uv) returned null".to_string())?;
+
+        let samp_desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            MipLODBias: 0.0,
+            MaxAnisotropy: 1,
+            ComparisonFunc: D3D11_COMPARISON_NEVER,
+            BorderColor: [0.0; 4],
+            MinLOD: 0.0,
+            MaxLOD: f32::MAX,
+        };
+        let mut sampler_linear: Option<ID3D11SamplerState> = None;
+        // SAFETY: `samp_desc` es un POD válido para muestreo bilineal CLAMP.
+        unsafe {
+            device
+                .CreateSamplerState(&samp_desc, Some(&mut sampler_linear))
+                .map_err(|e| format!("CreateSamplerState(nv12) failed: {e}"))?;
+        }
+        let sampler_linear =
+            sampler_linear.ok_or_else(|| "CreateSamplerState(nv12) returned null".to_string())?;
+
+        let rast_desc = D3D11_RASTERIZER_DESC {
+            FillMode: D3D11_FILL_SOLID,
+            CullMode: D3D11_CULL_NONE,
+            FrontCounterClockwise: false.into(),
+            DepthBias: 0,
+            DepthBiasClamp: 0.0,
+            SlopeScaledDepthBias: 0.0,
+            DepthClipEnable: true.into(),
+            ScissorEnable: false.into(),
+            MultisampleEnable: false.into(),
+            AntialiasedLineEnable: false.into(),
+        };
+        let mut rasterizer: Option<ID3D11RasterizerState> = None;
+        // SAFETY: `rast_desc` es un POD válido sin culling.
+        unsafe {
+            device
+                .CreateRasterizerState(&rast_desc, Some(&mut rasterizer))
+                .map_err(|e| format!("CreateRasterizerState(nv12) failed: {e}"))?;
+        }
+        let rasterizer =
+            rasterizer.ok_or_else(|| "CreateRasterizerState(nv12) returned null".to_string())?;
+
+        Ok(Self {
+            vs,
+            ps_y,
+            ps_uv,
+            sampler_linear,
+            rasterizer,
+        })
+    }
+
+    pub(crate) fn convert(
+        &self,
+        context: &ID3D11DeviceContext,
+        bgra_srv: &ID3D11ShaderResourceView,
+        dst: &Nv12RenderTarget,
+    ) {
+        let _ctx_lock = D3d11ContextLock::acquire(context);
+        let vp_y = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: dst.width as f32,
+            Height: dst.height as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let vp_uv = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: (dst.width / 2).max(1) as f32,
+            Height: (dst.height / 2).max(1) as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+
+        // SAFETY: Todos los shaders, RTVs y SRV pertenecen al mismo `ID3D11Device`.
+        // Desvinculamos RTV/SRV antes y después para evitar conflictos de recurso simultáneo.
+        unsafe {
+            context.OMSetRenderTargets(None, None);
+            context.PSSetShaderResources(0, Some(&[None]));
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.RSSetState(&self.rasterizer);
+            context.OMSetBlendState(None, None, 0xFFFF_FFFF);
+            context.VSSetShader(&self.vs, None);
+            context.PSSetSamplers(0, Some(&[Some(self.sampler_linear.clone())]));
+
+            // Pasada 1: Plano Y (luminancia BT.709 1:1).
+            context.RSSetViewports(Some(&[vp_y]));
+            context.OMSetRenderTargets(Some(&[Some(dst.rtv_y.clone())]), None);
+            context.PSSetShader(&self.ps_y, None);
+            context.PSSetShaderResources(0, Some(&[Some(bgra_srv.clone())]));
+            context.Draw(3, 0);
+
+            // Pasada 2: Plano UV (crominancia BT.709 2x2 submuestreada).
+            context.RSSetViewports(Some(&[vp_uv]));
+            context.OMSetRenderTargets(Some(&[Some(dst.rtv_uv.clone())]), None);
+            context.PSSetShader(&self.ps_uv, None);
+            context.Draw(3, 0);
+
+            context.PSSetShaderResources(0, Some(&[None]));
+            context.OMSetRenderTargets(None, None);
+        }
     }
 }
 

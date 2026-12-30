@@ -111,16 +111,23 @@ Lo que medimos en la práctica en esta sesión:
 4. **Usa `in-your-own-words` antes de cambios ambiguos:** si un pedido tiene varios retoques de UX o requisitos largos, pídele al agente que resuma tu objetivo en sus propias palabras antes de tocar código; atrapa malentendidos en 1 turno.
 
 ### La Pirámide Invertida de Confianza (Lauren Tan / `pstack`)
-Invierte la mayor parte del esfuerzo arriba (donde la máquina impide errores) y reduce el cuello de botella humano abajo:
+Invierte la mayor parte del esfuerzo arriba (donde la máquina impide errores con 0 % de ambigüedad) y deja la revisión humana abajo solo para auditar producto y detectar qué pruebas faltan arriba:
 
 ```text
-[══════════════════════════════════════════]  1. CODEBASE, TIPOS Y LINTERS (determinista)
-      [══════════════════════════════]        2. VERIFICACIÓN EJECUTABLE (tests + evidencia real)
-            [══════════════════]              3. REGLAS EN PROSA (AGENTS.md + pocas skills)
-                   [════]                     4. HUMAN REVIEW (auditas evidencia y producto)
+[══════════════════════════════════════════════════]  1. CÓDIGO BASE Y TIPOS ESTRICTOS (rustc / tsc / javac)
+    [══════════════════════════════════════════]      2. ANÁLISIS ESTÁTICO Y LINTERS (clippy / ESLint / Checkstyle)
+          [══════════════════════════════]            3. VERIFICACIÓN EN EJECUCIÓN (verify.py + PNG + MP4 en dist/verify-evidence/)
+                [══════════════════]                  4. PROSA + FEATURE MAP (AGENTS.md + docs/FEATURE_MAP.md + skills)
+                       [════]                         5. REVISIÓN HUMANA (auditas evidencia real y UX)
 ```
 
-- Cada vez que un agente cometa un error repetible, súbelo de nivel: conviértelo en un tipo, un lint o un check en tu script de verificación en vez de añadir más prosa al `AGENTS.md`.
+- **¿El análisis estático es solo para React?** **No — existe en todos los ecosistemas:**
+  - En **Rust (VantaLive):** `rustc` + `#![forbid(unsafe_code)]` es la Capa 1 (tipos y fronteras); **`cargo clippy -D clippy::undocumented_unsafe_blocks`** es la Capa 2 (análisis estático/linter).
+  - En **TypeScript / React / Angular:** `tsc --noEmit` es la Capa 1; **`ESLint` / `Biome`** es la Capa 2.
+  - En **Java / Spring Boot:** `javac` es la Capa 1; **`Checkstyle` / `SpotBugs` / `SonarLint`** es la Capa 2.
+  - En **Python / FastAPI:** `mypy` / `pyright` es la Capa 1; **`ruff`** es la Capa 2.
+- **Regla de oro de Lauren Tan:** cada vez que corrijas al agente dos veces por el mismo patrón, súbelo de la Capa 4 (prosa) a la Capa 2 (regla de linter) o Capa 3 (script `verify.py`).
+- **Evidencia visible para el humano:** el script de verificación deja sus artefactos reales (`verify-report.json`, capturas `.png` y clips `.mp4`) en `dist/verify-evidence/` (ignorado por Git) para que puedas inspeccionarlos cuando quieras.
 
 ### Escalera de Verificación (`VERIFY` + `show-me-your-work`)
 Elige siempre el nivel más económico que **pruebe de verdad** el cambio:
@@ -148,8 +155,10 @@ Cuando más adelante quieras entender el motor por dentro (sin prisa):
 - **Rama local:** `windows-port` (Roadmap Hito 1 → Hito 5.3 completado al 100%, verificado en `4a5ea49` con preview 100% zero-copy `PaintSurface` DXGI).
 - **Archivos clave del sistema agéntico ya creados en el repo:**
   - `AGENTS.md`
+  - `docs/FEATURE_MAP.md` (Mapa de funcionalidades y puntos de verificación determinista)
   - `docs/WINDOWS_ROADMAP.md`
   - `docs/WINDOWS_UI_PLAN.md`
+  - `dist/verify-evidence/` (Carpeta local ignorada por Git con reportes JSON, capturas `.png` y clips `.mp4` reales)
   - `.agents/skills/macos-port-audit/`
   - `.agents/skills/verify-midulive/`
   - `.agents/skills/in-your-own-words/` (+ paquete curado `pstack`: `interrogate`, `show-me-your-work`, `architect`, `arena`, `tdd`, `unslop`, `create-verification-skill`, `maintain-verification-skill`)

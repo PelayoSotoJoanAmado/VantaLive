@@ -15,7 +15,7 @@ Guía operativa para agentes trabajando en el port de **Midulive** (Rust, origin
   - UI: `vendor/gpui-pre-apple` (Metal) → evaluar backend Windows de GPUI
 
 ## 2. Principios de ingeniería (estilo `pstack`)
-1. **Inspecciona antes de editar:** lee `docs/WINDOWS_ROADMAP.md`, revisa `git log -n 5 --oneline` y corre scripts de diagnóstico antes de proponer cambios. Al cerrar un hito, marca `[x]` en `docs/WINDOWS_ROADMAP.md`.
+1. **Inspecciona antes de editar:** lee `docs/WINDOWS_ROADMAP.md`, `docs/FEATURE_MAP.md` (mapa de pantallas, flags de prueba y archivos clave), revisa `git log -n 5 --oneline` y corre scripts de diagnóstico antes de proponer cambios. Al cerrar un hito, marca `[x]` en `docs/WINDOWS_ROADMAP.md`.
 2. **Alinea antes de picar código (`in-your-own-words`):** ante pedidos ambiguos o con varios cambios de UX, resume el plan en tus propias palabras y confirma antes de editar.
 3. **Separa lo determinista de lo no determinista:** nunca escanees manualmente 50 archivos si existe un script en `.agents/skills/*/scripts/`. Usa scripts para inventarios, compilación y tests; reserva el razonamiento para diseño de `trait`s y debugging.
 4. **Escalera de verificación obligatoria (`VERIFY` + `show-me-your-work`):** ninguna tarea está terminada sin evidencia ejecutable del nivel adecuado (siempre el más barato que pruebe realmente el cambio):
@@ -30,7 +30,7 @@ Guía operativa para agentes trabajando en el port de **Midulive** (Rust, origin
 
 ## 3. Convenciones del código
 - **Idioma en UI:** toda cadena visible usa `tr("Español", "English")` o `trf!(...)`. Logs y CLI (`--selftest`) van en inglés.
-- **Comandos de verificación:**
+- **Comandos de verificación (dejan evidencia visible en `dist/verify-evidence/`, ignorada por Git — no borrar al terminar):**
   - Rápido: `python .agents/skills/verify-midulive/scripts/verify.py --doctor --unit`
   - Completo (hitos / release): `python .agents/skills/verify-midulive/scripts/verify.py --all`
   - Clippy unsafe: `cargo clippy -p midulive-platform --all-targets -- -D clippy::undocumented_unsafe_blocks`

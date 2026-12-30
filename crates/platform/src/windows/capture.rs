@@ -1,32 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Captura de pantalla zero-copy en Windows con DXGI Desktop Duplication
-//! y conversión BGRA → NV12 + escalado en GPU mediante `ID3D11VideoProcessor`.
+//! y conversión BGRA → NV12 BT.709 en GPU mediante Pixel Shaders HLSL D3D11
+//! (sin tocar `ID3D11VideoProcessor` para no competir con el bloque VCN del navegador/juegos).
 
 use super::camera::{CameraCapture, CameraGpuTexture};
-use super::compositor::{CanvasCompositor, LayerKind, LayerSpec, LiveTextureMap};
+use super::compositor::{
+    CanvasCompositor, LayerKind, LayerSpec, LiveTextureMap, Nv12RenderTarget, Nv12ShaderConverter,
+};
 use super::gpu::GpuDevice;
 use super::webview::{WebViewCapture, WebViewGpuTexture};
 use super::window_capture::WindowCapture;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
+#[cfg(test)]
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-    D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
-    D3D11_VIDEO_USAGE_OPTIMAL_QUALITY, D3D11_VPIV_DIMENSION_TEXTURE2D,
-    D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView,
-    ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor,
-    ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
-    ID3D11VideoProcessorOutputView,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView,
+    ID3D11ShaderResourceView, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_MODE_ROTATION,
-    DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270,
-    DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_ROTATE90,
+    DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter, IDXGIDevice, IDXGIOutput1,
@@ -327,20 +322,18 @@ fn clip_capture_rects(
 
 /// Capturador de monitor zero-copy en GPU:
 /// DXGI → `CanvasCompositor` (shader D3D11 Catmull-Rom + rotación + `#0D0F14` letterbox → BGRA)
-/// → `ID3D11VideoProcessor` 1:1 (BGRA → NV12 BT.709 para Media Foundation H.264).
+/// → `Nv12ShaderConverter` HLSL 1:1 (BGRA → NV12 BT.709 bajo demanda, sin tocar VCN/VideoProcessor).
 pub struct DesktopCapture {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
-    video_context: ID3D11VideoContext,
-    _enumerator: ID3D11VideoProcessorEnumerator,
-    processor: ID3D11VideoProcessor,
     compositor: CanvasCompositor,
-    nv12_output: ID3D11Texture2D,
-    output_view: ID3D11VideoProcessorOutputView,
+    nv12_converter: Nv12ShaderConverter,
+    nv12_target: Nv12RenderTarget,
     bgra_output: ID3D11Texture2D,
     bgra_rtv: ID3D11RenderTargetView,
-    bgra_vp_input_view: ID3D11VideoProcessorInputView,
+    bgra_srv: ID3D11ShaderResourceView,
+    nv12_dirty: bool,
     last_desktop_tex: Option<ID3D11Texture2D>,
     last_desktop_rtv: Option<ID3D11RenderTargetView>,
     output_index: u32,
@@ -361,11 +354,8 @@ pub struct DesktopCapture {
     vertical_layers: Vec<LayerSpec>,
     vertical_bgra_output: Option<ID3D11Texture2D>,
     vertical_bgra_rtv: Option<ID3D11RenderTargetView>,
-    vertical_nv12_output: Option<ID3D11Texture2D>,
-    vertical_vp_enum: Option<ID3D11VideoProcessorEnumerator>,
-    vertical_processor: Option<ID3D11VideoProcessor>,
-    vertical_vp_in_view: Option<ID3D11VideoProcessorInputView>,
-    vertical_vp_out_view: Option<ID3D11VideoProcessorOutputView>,
+    vertical_bgra_srv: Option<ID3D11ShaderResourceView>,
+    vertical_nv12_target: Option<Nv12RenderTarget>,
     camera_slots: HashMap<String, CameraSlot>,
     window_slots: HashMap<u64, WindowSlot>,
     web_slots: HashMap<u64, WebSlot>,
@@ -436,102 +426,12 @@ impl DesktopCapture {
         let raw_rotation = DisplayRotation::from_dxgi(dup_desc.Rotation);
         let rotation = effective_stream_rotation(raw_rotation, src_width, src_height, logical_desktop_size);
 
-        let video_device: ID3D11VideoDevice = gpu
-            .device()
-            .cast()
-            .map_err(|e| format!("ID3D11Device -> ID3D11VideoDevice failed: {e}"))?;
-        let video_context: ID3D11VideoContext = gpu
-            .context()
-            .cast()
-            .map_err(|e| format!("ID3D11DeviceContext -> ID3D11VideoContext failed: {e}"))?;
-
-        // El `ID3D11VideoProcessor` opera SIEMPRE 1:1 (`out_width x out_height` BGRA → NV12 BT.709)
-        // sobre `bgra_output` ya compuesto por `CanvasCompositor`, evitando errores `0x80070057`
-        // y bugs de `VideoProcessorSetStreamDestRect` en drivers AMD/Intel.
-        let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
-            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-            InputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
-            InputWidth: out_width,
-            InputHeight: out_height,
-            OutputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
-            OutputWidth: out_width,
-            OutputHeight: out_height,
-            Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
-        };
-        // SAFETY: `video_device` es COM válido; `content_desc` describe el flujo progresivo 1:1.
-        let enumerator = unsafe {
-            video_device
-                .CreateVideoProcessorEnumerator(&content_desc)
-                .map_err(|e| format!("CreateVideoProcessorEnumerator failed: {e}"))?
-        };
-        // SAFETY: Crea el procesador de vídeo hardware índice 0 para conversión BGRA → NV12.
-        let processor = unsafe {
-            video_device
-                .CreateVideoProcessor(&enumerator, 0)
-                .map_err(|e| format!("CreateVideoProcessor(NV12) failed: {e}"))?
-        };
-
-        let full_rect = RECT {
-            left: 0,
-            top: 0,
-            right: out_width as i32,
-            bottom: out_height as i32,
-        };
-        // SAFETY: `video_context` y `processor` son COM válidos; rectángulos 1:1 cubren el lienzo completo.
-        unsafe {
-            video_context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&full_rect));
-            video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&full_rect));
-            video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&full_rect));
-        }
-        configure_video_processor_color_space(&video_context, &processor);
-
         let compositor = CanvasCompositor::new(gpu.device())?;
-
-        // Textura NV12 reutilizable en VRAM (destino del VideoProcessor y entrada de Media Foundation).
-        let tex_desc = D3D11_TEXTURE2D_DESC {
-            Width: out_width,
-            Height: out_height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_NV12,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
-        };
-        let mut nv12_output: Option<ID3D11Texture2D> = None;
-        // SAFETY: `gpu.device()` es COM válido; `CreateTexture2D` asigna textura NV12 en VRAM.
-        unsafe {
-            gpu.device()
-                .CreateTexture2D(&tex_desc, None, Some(&mut nv12_output))
-                .map_err(|e| format!("CreateTexture2D(NV12 output) failed: {e}"))?;
-        }
-        let nv12_output = nv12_output.ok_or_else(|| "CreateTexture2D(NV12) returned null".to_string())?;
-
-        let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
-            },
-        };
-        let mut output_view: Option<ID3D11VideoProcessorOutputView> = None;
-        // SAFETY: `nv12_output` tiene `D3D11_BIND_RENDER_TARGET` y coincide con `enumerator`.
-        unsafe {
-            video_device
-                .CreateVideoProcessorOutputView(
-                    &nv12_output,
-                    &enumerator,
-                    &out_view_desc,
-                    Some(&mut output_view),
-                )
-                .map_err(|e| format!("CreateVideoProcessorOutputView(NV12) failed: {e}"))?;
-        }
-        let output_view =
-            output_view.ok_or_else(|| "CreateVideoProcessorOutputView(NV12) returned null".to_string())?;
+        let nv12_converter = Nv12ShaderConverter::new(gpu.device())?;
+        let nv12_target = Nv12RenderTarget::new(gpu.device(), out_width, out_height)?;
 
         // Textura BGRA reutilizable en VRAM a resolución completa del lienzo (sin submuestra 4:2:0):
-        // destino de `CanvasCompositor`, fuente del preview GPUI y entrada 1:1 del VideoProcessor NV12.
+        // destino de `CanvasCompositor`, fuente zero-copy del preview GPUI y entrada SRV del shader NV12.
         let bgra_desc = D3D11_TEXTURE2D_DESC {
             Width: out_width,
             Height: out_height,
@@ -562,44 +462,26 @@ impl DesktopCapture {
         }
         let bgra_rtv = bgra_rtv.ok_or_else(|| "CreateRenderTargetView(BGRA) returned null".to_string())?;
 
-        let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-            FourCC: 0,
-            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                Texture2D: D3D11_TEX2D_VPIV {
-                    MipSlice: 0,
-                    ArraySlice: 0,
-                },
-            },
-        };
-        let mut bgra_vp_input_view: Option<ID3D11VideoProcessorInputView> = None;
-        // SAFETY: `bgra_output` es `B8G8R8A8_UNORM`, `MiscFlags = 0`, y coincide 1:1 con `enumerator`.
+        let mut bgra_srv: Option<ID3D11ShaderResourceView> = None;
+        // SAFETY: `bgra_output` tiene `D3D11_BIND_SHADER_RESOURCE`.
         unsafe {
-            video_device
-                .CreateVideoProcessorInputView(
-                    &bgra_output,
-                    &enumerator,
-                    &in_view_desc,
-                    Some(&mut bgra_vp_input_view),
-                )
-                .map_err(|e| format!("CreateVideoProcessorInputView(BGRA output) failed: {e}"))?;
+            gpu.device()
+                .CreateShaderResourceView(&bgra_output, None, Some(&mut bgra_srv))
+                .map_err(|e| format!("CreateShaderResourceView(BGRA output) failed: {e}"))?;
         }
-        let bgra_vp_input_view = bgra_vp_input_view
-            .ok_or_else(|| "CreateVideoProcessorInputView(BGRA output) returned null".to_string())?;
+        let bgra_srv = bgra_srv.ok_or_else(|| "CreateShaderResourceView(BGRA) returned null".to_string())?;
 
         Ok(Self {
             device: gpu.device().clone(),
             context: gpu.context().clone(),
             duplication,
-            video_context,
-            _enumerator: enumerator,
-            processor,
             compositor,
-            nv12_output,
-            output_view,
+            nv12_converter,
+            nv12_target,
             bgra_output,
             bgra_rtv,
-            bgra_vp_input_view,
+            bgra_srv,
+            nv12_dirty: true,
             last_desktop_tex: None,
             last_desktop_rtv: None,
             output_index,
@@ -620,11 +502,8 @@ impl DesktopCapture {
             vertical_layers: Vec::new(),
             vertical_bgra_output: None,
             vertical_bgra_rtv: None,
-            vertical_nv12_output: None,
-            vertical_vp_enum: None,
-            vertical_processor: None,
-            vertical_vp_in_view: None,
-            vertical_vp_out_view: None,
+            vertical_bgra_srv: None,
+            vertical_nv12_target: None,
             camera_slots: HashMap::new(),
             window_slots: HashMap::new(),
             web_slots: HashMap::new(),
@@ -640,7 +519,7 @@ impl DesktopCapture {
 
     /// Devuelve una referencia a la textura NV12 actual en GPU (`DXGI_FORMAT_NV12`).
     pub fn nv12_texture(&self) -> &ID3D11Texture2D {
-        &self.nv12_output
+        &self.nv12_target.texture
     }
 
     /// Devuelve una referencia a la textura BGRA actual en GPU (`DXGI_FORMAT_B8G8R8A8_UNORM`).
@@ -1025,189 +904,46 @@ impl DesktopCapture {
         let rtv = rtv.ok_or_else(|| {
             "CreateRenderTargetView(vertical BGRA output) returned null".to_string()
         })?;
+        let mut srv: Option<ID3D11ShaderResourceView> = None;
+        // SAFETY: `tex` tiene `D3D11_BIND_SHADER_RESOURCE`.
+        unsafe {
+            self.device
+                .CreateShaderResourceView(&tex, None, Some(&mut srv))
+                .map_err(|e| format!("CreateShaderResourceView(vertical BGRA output) failed: {e}"))?;
+        }
+        let srv = srv.ok_or_else(|| {
+            "CreateShaderResourceView(vertical BGRA output) returned null".to_string()
+        })?;
         self.vertical_bgra_output = Some(tex);
         self.vertical_bgra_rtv = Some(rtv);
+        self.vertical_bgra_srv = Some(srv);
         Ok(())
     }
 
     fn ensure_vertical_nv12_target(&mut self) -> Result<(), String> {
         self.ensure_vertical_target()?;
-        if self.vertical_nv12_output.is_some()
-            && self.vertical_processor.is_some()
-            && self.vertical_vp_in_view.is_some()
-            && self.vertical_vp_out_view.is_some()
-        {
+        if self.vertical_nv12_target.is_some() {
             return Ok(());
         }
-        let bgra_tex = self
-            .vertical_bgra_output
-            .as_ref()
-            .ok_or_else(|| "vertical_bgra_output not initialized".to_string())?;
-        let video_device: ID3D11VideoDevice = self
-            .device
-            .cast()
-            .map_err(|e| format!("ID3D11Device -> ID3D11VideoDevice failed: {e}"))?;
-
-        let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
-            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-            InputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
-            InputWidth: VERTICAL_WIDTH,
-            InputHeight: VERTICAL_HEIGHT,
-            OutputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
-            OutputWidth: VERTICAL_WIDTH,
-            OutputHeight: VERTICAL_HEIGHT,
-            Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
-        };
-        // SAFETY: `video_device` es COM válido; crea enumerador 1:1 1080×1920.
-        let enumerator = unsafe {
-            video_device
-                .CreateVideoProcessorEnumerator(&content_desc)
-                .map_err(|e| format!("CreateVideoProcessorEnumerator(vertical) failed: {e}"))?
-        };
-        // SAFETY: Crea el procesador de vídeo hardware índice 0 para BGRA → NV12 vertical.
-        let processor = unsafe {
-            video_device
-                .CreateVideoProcessor(&enumerator, 0)
-                .map_err(|e| format!("CreateVideoProcessor(vertical) failed: {e}"))?
-        };
-        let full_rect = RECT {
-            left: 0,
-            top: 0,
-            right: VERTICAL_WIDTH as i32,
-            bottom: VERTICAL_HEIGHT as i32,
-        };
-        // SAFETY: `self.video_context` y `processor` son COM válidos; rectángulos 1:1.
-        unsafe {
-            self.video_context
-                .VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&full_rect));
-            self.video_context
-                .VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&full_rect));
-            self.video_context
-                .VideoProcessorSetOutputTargetRect(&processor, true, Some(&full_rect));
-        }
-        configure_video_processor_color_space(&self.video_context, &processor);
-
-        let nv12_desc = D3D11_TEXTURE2D_DESC {
-            Width: VERTICAL_WIDTH,
-            Height: VERTICAL_HEIGHT,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_NV12,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
-        };
-        let mut nv12_tex: Option<ID3D11Texture2D> = None;
-        // SAFETY: `self.device` es COM válido; asigna textura NV12 1080×1920 en VRAM.
-        unsafe {
-            self.device
-                .CreateTexture2D(&nv12_desc, None, Some(&mut nv12_tex))
-                .map_err(|e| format!("CreateTexture2D(vertical NV12) failed: {e}"))?;
-        }
-        let nv12_tex =
-            nv12_tex.ok_or_else(|| "CreateTexture2D(vertical NV12) returned null".to_string())?;
-
-        let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
-            },
-        };
-        let mut out_view: Option<ID3D11VideoProcessorOutputView> = None;
-        // SAFETY: `nv12_tex` tiene `D3D11_BIND_RENDER_TARGET` y coincide con `enumerator`.
-        unsafe {
-            video_device
-                .CreateVideoProcessorOutputView(
-                    &nv12_tex,
-                    &enumerator,
-                    &out_view_desc,
-                    Some(&mut out_view),
-                )
-                .map_err(|e| format!("CreateVideoProcessorOutputView(vertical NV12) failed: {e}"))?;
-        }
-        let out_view = out_view
-            .ok_or_else(|| "CreateVideoProcessorOutputView(vertical NV12) returned null".to_string())?;
-
-        let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-            FourCC: 0,
-            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                Texture2D: D3D11_TEX2D_VPIV {
-                    MipSlice: 0,
-                    ArraySlice: 0,
-                },
-            },
-        };
-        let mut in_view: Option<ID3D11VideoProcessorInputView> = None;
-        // SAFETY: `bgra_tex` es `B8G8R8A8_UNORM` 1080×1920 y coincide con `enumerator`.
-        unsafe {
-            video_device
-                .CreateVideoProcessorInputView(
-                    bgra_tex,
-                    &enumerator,
-                    &in_view_desc,
-                    Some(&mut in_view),
-                )
-                .map_err(|e| format!("CreateVideoProcessorInputView(vertical BGRA) failed: {e}"))?;
-        }
-        let in_view = in_view
-            .ok_or_else(|| "CreateVideoProcessorInputView(vertical BGRA) returned null".to_string())?;
-
-        self.vertical_nv12_output = Some(nv12_tex);
-        self.vertical_vp_enum = Some(enumerator);
-        self.vertical_processor = Some(processor);
-        self.vertical_vp_in_view = Some(in_view);
-        self.vertical_vp_out_view = Some(out_view);
+        let target = Nv12RenderTarget::new(&self.device, VERTICAL_WIDTH, VERTICAL_HEIGHT)?;
+        self.vertical_nv12_target = Some(target);
         Ok(())
     }
 
-    /// Convierte 1:1 en GPU (`BT.709`) la textura vertical compuesta (`1080×1920` BGRA) a NV12
+    /// Convierte 1:1 en GPU (`BT.709` HLSL) la textura vertical compuesta (`1080×1920` BGRA) a NV12
     /// y devuelve la textura NV12 en VRAM lista para codificación hardware zero-copy.
     pub fn convert_vertical_to_nv12(&mut self) -> Result<&ID3D11Texture2D, String> {
         self.ensure_vertical_nv12_target()?;
-        let in_view = self
-            .vertical_vp_in_view
+        let srv = self
+            .vertical_bgra_srv
             .as_ref()
-            .ok_or_else(|| "vertical_vp_in_view missing".to_string())?
-            .clone();
-        let out_view = self
-            .vertical_vp_out_view
+            .ok_or_else(|| "vertical_bgra_srv missing".to_string())?;
+        let target = self
+            .vertical_nv12_target
             .as_ref()
-            .ok_or_else(|| "vertical_vp_out_view missing".to_string())?;
-        let proc = self
-            .vertical_processor
-            .as_ref()
-            .ok_or_else(|| "vertical_processor missing".to_string())?;
-
-        let stream = D3D11_VIDEO_PROCESSOR_STREAM {
-            Enable: true.into(),
-            OutputIndex: 0,
-            InputFrameOrField: 0,
-            PastFrames: 0,
-            FutureFrames: 0,
-            ppPastSurfaces: std::ptr::null_mut(),
-            pInputSurface: std::mem::ManuallyDrop::new(Some(in_view)),
-            ppFutureSurfaces: std::ptr::null_mut(),
-            ppPastSurfacesRight: std::ptr::null_mut(),
-            pInputSurfaceRight: std::mem::ManuallyDrop::new(None),
-            ppFutureSurfacesRight: std::ptr::null_mut(),
-        };
-        let mut streams = [stream];
-
-        // SAFETY: `VideoProcessorBlt` convierte 1:1 `vertical_bgra_output` → `vertical_nv12_output` en GPU.
-        let res = unsafe {
-            self.video_context
-                .VideoProcessorBlt(proc, out_view, 0, &streams)
-                .map_err(|e| format!("VideoProcessorBlt(vertical NV12) failed: {e}"))
-        };
-        // SAFETY: Liberamos el `ManuallyDrop` de `pInputSurface` para evitar fuga COM.
-        let _ = unsafe { std::mem::ManuallyDrop::take(&mut streams[0].pInputSurface) };
-        res?;
-        self.vertical_nv12_output
-            .as_ref()
-            .ok_or_else(|| "vertical_nv12_output missing".to_string())
+            .ok_or_else(|| "vertical_nv12_target missing".to_string())?;
+        self.nv12_converter.convert(&self.context, srv, target);
+        Ok(&target.texture)
     }
 
     /// Re-compone inmediatamente el último frame en VRAM con las capas/transformación actuales sin
@@ -1221,19 +957,19 @@ impl DesktopCapture {
         if cached.is_none() && self.custom_layers.is_none() {
             return Ok(false);
         }
-        self.composite_all(cached.as_ref())?;
+        self.composite_all(cached.as_ref(), false)?;
         self.has_frame = true;
         self.transform_dirty = false;
         self.layers_dirty = false;
         Ok(true)
     }
 
-    /// Copia los últimos frames NV12 y BGRA (sin submuestra 4:2:0) en VRAM hacia `slot` (no-op si `!has_frame`).
+    /// Copia el último frame BGRA (sin submuestra 4:2:0) en VRAM hacia `slot` (no-op si `!has_frame`).
     pub fn copy_preview_to(&self, slot: &super::preview::PreviewFrameSlot) -> Result<(), String> {
         if !self.has_frame {
             return Ok(());
         }
-        slot.update_from_nv12_and_bgra(&self.nv12_output, &self.bgra_output)
+        slot.update_from_bgra(&self.bgra_output)
     }
 
     /// Resolución efectiva del escritorio capturado ya orientada tras aplicar `rotation`.
@@ -1246,9 +982,13 @@ impl DesktopCapture {
     }
 
     /// Compone el lienzo horizontal (multicapa o `Desktop` clásico) → `bgra_output`, convierte
-    /// `bgra_output` → `nv12_output` 1:1 en GPU y, si `vertical_enabled`, compone también el
-    /// lienzo vertical 1080×1920 con la misma textura de escritorio.
-    fn composite_all(&mut self, clean_tex: Option<&ID3D11Texture2D>) -> Result<(), String> {
+    /// opcionalmente `bgra_output` → `nv12_target` en HLSL (solo si `convert_nv12`) y, si
+    /// `vertical_enabled`, compone también el lienzo vertical 1080×1920.
+    fn composite_all(
+        &mut self,
+        clean_tex: Option<&ID3D11Texture2D>,
+        convert_nv12: bool,
+    ) -> Result<(), String> {
         if self.vertical_enabled {
             self.ensure_vertical_target()?;
         }
@@ -1301,30 +1041,14 @@ impl DesktopCapture {
             )?;
         }
 
-        let stream = D3D11_VIDEO_PROCESSOR_STREAM {
-            Enable: true.into(),
-            OutputIndex: 0,
-            InputFrameOrField: 0,
-            PastFrames: 0,
-            FutureFrames: 0,
-            ppPastSurfaces: std::ptr::null_mut(),
-            pInputSurface: std::mem::ManuallyDrop::new(Some(self.bgra_vp_input_view.clone())),
-            ppFutureSurfaces: std::ptr::null_mut(),
-            ppPastSurfacesRight: std::ptr::null_mut(),
-            pInputSurfaceRight: std::mem::ManuallyDrop::new(None),
-            ppFutureSurfacesRight: std::ptr::null_mut(),
-        };
-        let mut streams = [stream];
-
-        // SAFETY: `VideoProcessorBlt` convierte 1:1 `bgra_output` → `nv12_output` BT.709 en GPU.
-        let nv12_res = unsafe {
-            self.video_context
-                .VideoProcessorBlt(&self.processor, &self.output_view, 0, &streams)
-                .map_err(|e| format!("VideoProcessorBlt(NV12) failed: {e}"))
-        };
-        // SAFETY: Liberamos el `ManuallyDrop` de `pInputSurface` para evitar fuga COM.
-        let _ = unsafe { std::mem::ManuallyDrop::take(&mut streams[0].pInputSurface) };
-        nv12_res
+        if convert_nv12 {
+            self.nv12_converter
+                .convert(&self.context, &self.bgra_srv, &self.nv12_target);
+            self.nv12_dirty = false;
+        } else {
+            self.nv12_dirty = true;
+        }
+        Ok(())
     }
 
     /// Inspecciona `desktop_tex.GetDesc()` y copia/convierte el frame a `last_desktop_tex`
@@ -1439,11 +1163,9 @@ impl DesktopCapture {
         Ok(clean_tex)
     }
 
-    /// Captura el siguiente frame del escritorio y lo convierte a NV12 + BGRA en GPU (zero-copy).
-    ///
-    /// Si el escritorio no cambió dentro de `timeout_ms` (`DXGI_ERROR_WAIT_TIMEOUT`) y ya
-    /// existe un frame previo, reutiliza el frame en VRAM (o re-aplica `CaptureTransform` si cambió).
-    pub fn capture_nv12(&mut self, timeout_ms: u32) -> Result<&ID3D11Texture2D, String> {
+    /// Captura el siguiente frame del escritorio componiendo siempre `bgra_output` (preview)
+    /// y convirtiendo a `NV12` en GPU solo cuando `need_nv12` es `true` (grabación/directo/replay).
+    pub fn capture_frame(&mut self, timeout_ms: u32, need_nv12: bool) -> Result<(), String> {
         let live_updated = self.poll_live_sources();
 
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -1458,8 +1180,7 @@ impl DesktopCapture {
         match acquire_res {
             Ok(()) => {
                 // Copiamos la superficie del escritorio a nuestra textura privada y soltamos
-                // `ReleaseFrame()` + `Flush()` ANTES de componer/convertir NV12 para no retener
-                // el swapchain del DWM/MPO (evita bucles de 3-4 frames en vídeo de Chrome/AMD).
+                // `ReleaseFrame()` + `Flush()` ANTES de componer para no retener el swapchain DWM.
                 let clean_res = (|| -> Result<ID3D11Texture2D, String> {
                     let res = resource
                         .ok_or_else(|| "AcquireNextFrame succeeded with null resource".to_string())?;
@@ -1480,26 +1201,36 @@ impl DesktopCapture {
                 }
 
                 let clean_tex = clean_res?;
-                self.composite_all(Some(&clean_tex))?;
+                self.composite_all(Some(&clean_tex), need_nv12)?;
                 self.has_frame = true;
                 self.transform_dirty = false;
                 self.layers_dirty = false;
-                Ok(&self.nv12_output)
+                Ok(())
             }
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                 if self.transform_dirty || self.layers_dirty || live_updated {
                     let cached = self.last_desktop_tex.clone();
                     if cached.is_some() || self.custom_layers.is_some() {
-                        self.composite_all(cached.as_ref())?;
+                        self.composite_all(cached.as_ref(), need_nv12)?;
                         self.has_frame = true;
                         self.transform_dirty = false;
                         self.layers_dirty = false;
                     }
+                } else if need_nv12 && self.nv12_dirty && self.has_frame {
+                    self.nv12_converter
+                        .convert(&self.context, &self.bgra_srv, &self.nv12_target);
+                    self.nv12_dirty = false;
                 }
-                Ok(&self.nv12_output)
+                Ok(())
             }
             Err(e) => Err(format!("AcquireNextFrame failed: {e}")),
         }
+    }
+
+    /// Captura el siguiente frame del escritorio y garantiza conversión a `NV12` en VRAM (zero-copy).
+    pub fn capture_nv12(&mut self, timeout_ms: u32) -> Result<&ID3D11Texture2D, String> {
+        self.capture_frame(timeout_ms, true)?;
+        Ok(&self.nv12_target.texture)
     }
 
     pub fn has_captured_frame(&self) -> bool {
@@ -1508,7 +1239,7 @@ impl DesktopCapture {
 }
 
 /// Determina si la textura DXGI ya viene pre-rotada por el driver o si necesita
-/// `VideoProcessorSetStreamRotation` comparando sus dimensiones con `DesktopCoordinates`.
+/// rotación en el shader comparando sus dimensiones con `DesktopCoordinates`.
 fn effective_stream_rotation(
     raw_rotation: DisplayRotation,
     tex_w: u32,
@@ -1528,52 +1259,6 @@ fn effective_stream_rotation(
     raw_rotation
 }
 
-/// Construye el campo de bits `D3D11_VIDEO_PROCESSOR_COLOR_SPACE` según `d3d11.h`:
-/// - bit 0: `Usage` (0 = Playback, 1 = Video processing)
-/// - bit 1: `RGB_Range` (0 = Full 0–255, 1 = Limited 16–235)
-/// - bit 2: `YCbCr_Matrix` (0 = BT.601, 1 = BT.709)
-/// - bit 3: `YCbCr_xvYCC` (0 = Conventional, 1 = xvYCC)
-/// - bits 4..5: `Nominal_Range` (0 = Undefined, 1 = 16–235, 2 = 0–255)
-const fn make_vp_color_space(
-    usage: u32,
-    rgb_range: u32,
-    ycbcr_matrix: u32,
-    ycbcr_xvycc: u32,
-    nominal_range: u32,
-) -> D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-    D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-        _bitfield: (usage & 1)
-            | ((rgb_range & 1) << 1)
-            | ((ycbcr_matrix & 1) << 2)
-            | ((ycbcr_xvycc & 1) << 3)
-            | ((nominal_range & 3) << 4),
-    }
-}
-
-/// Configura explícitamente el espacio de color del `ID3D11VideoProcessor`:
-/// - Entrada (stream 0): RGB full-range 0–255 (`Usage=0`, `RGB_Range=0`, `YCbCr_Matrix=1` BT.709).
-/// - Salida: NV12 BT.709 limited/video-range (`Usage=0`, `RGB_Range=0`, `YCbCr_Matrix=1`,
-///   `Nominal_Range=1` = 16..235).
-fn configure_video_processor_color_space(
-    video_context: &ID3D11VideoContext,
-    processor: &ID3D11VideoProcessor,
-) {
-    let input_cs = make_vp_color_space(0, 0, 1, 0, 0);
-    let output_cs = make_vp_color_space(
-        0,
-        0,
-        1,
-        0,
-        D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235.0 as u32,
-    );
-    // SAFETY: `video_context` y `processor` son objetos COM válidos; los punteros
-    // `input_cs` y `output_cs` apuntan a estructuras POD válidas en el stack.
-    unsafe {
-        video_context.VideoProcessorSetStreamColorSpace(processor, 0, &input_cs);
-        video_context.VideoProcessorSetOutputColorSpace(processor, &output_cs);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1582,7 +1267,7 @@ mod tests {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
     #[test]
-    fn video_processor_bgra_to_nv12_preserves_bt709_brightness_and_channels() {
+    fn hlsl_shader_bgra_to_nv12_preserves_bt709_brightness_and_channels() {
         let gpu = GpuDevice::new().expect("GPU D3D11 should initialize");
         let w = 64u32;
         let h = 96u32; // 6 bandas horizontales de 16 filas cada una.
@@ -1632,107 +1317,25 @@ mod tests {
         }
         let src_tex = src_tex.expect("BGRA src texture should be non-null");
 
-        let nv12_desc = D3D11_TEXTURE2D_DESC {
-            Width: w,
-            Height: h,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_NV12,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
-        };
-        let mut nv12_tex: Option<ID3D11Texture2D> = None;
-        // SAFETY: `gpu.device()` es COM válido; `nv12_desc` describe textura NV12 en VRAM.
+        let mut src_srv: Option<ID3D11ShaderResourceView> = None;
+        // SAFETY: `src_tex` tiene `D3D11_BIND_SHADER_RESOURCE`.
         unsafe {
             gpu.device()
-                .CreateTexture2D(&nv12_desc, None, Some(&mut nv12_tex))
-                .expect("CreateTexture2D(NV12 dst) should succeed");
+                .CreateShaderResourceView(&src_tex, None, Some(&mut src_srv))
+                .expect("CreateShaderResourceView(BGRA src) should succeed");
         }
-        let nv12_tex = nv12_tex.expect("NV12 dst texture should be non-null");
+        let src_srv = src_srv.expect("BGRA src SRV should be non-null");
 
-        let video_device: ID3D11VideoDevice = gpu.device().cast().expect("ID3D11VideoDevice");
-        let video_context: ID3D11VideoContext = gpu.context().cast().expect("ID3D11VideoContext");
-        let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
-            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-            InputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
-            InputWidth: w,
-            InputHeight: h,
-            OutputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
-            OutputWidth: w,
-            OutputHeight: h,
-            Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
-        };
-        // SAFETY: `video_device` es COM válido; crea enumerador y procesador hardware.
-        let enumerator = unsafe {
-            video_device
-                .CreateVideoProcessorEnumerator(&content_desc)
-                .expect("CreateVideoProcessorEnumerator")
-        };
-        // SAFETY: Crea el procesador de vídeo hardware índice 0.
-        let processor = unsafe {
-            video_device
-                .CreateVideoProcessor(&enumerator, 0)
-                .expect("CreateVideoProcessor")
-        };
-        configure_video_processor_color_space(&video_context, &processor);
-
-        let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-            FourCC: 0,
-            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 },
-            },
-        };
-        let mut in_view = None;
-        // SAFETY: `src_tex` y `enumerator` son COM válidos.
-        unsafe {
-            video_device
-                .CreateVideoProcessorInputView(&src_tex, &enumerator, &in_view_desc, Some(&mut in_view))
-                .expect("CreateVideoProcessorInputView");
-        }
-        let in_view = in_view.expect("input view");
-
-        let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
-            },
-        };
-        let mut out_view = None;
-        // SAFETY: `nv12_tex` tiene `D3D11_BIND_RENDER_TARGET`.
-        unsafe {
-            video_device
-                .CreateVideoProcessorOutputView(&nv12_tex, &enumerator, &out_view_desc, Some(&mut out_view))
-                .expect("CreateVideoProcessorOutputView");
-        }
-        let out_view = out_view.expect("output view");
-
-        let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
-            Enable: true.into(),
-            OutputIndex: 0,
-            InputFrameOrField: 0,
-            PastFrames: 0,
-            FutureFrames: 0,
-            ppPastSurfaces: std::ptr::null_mut(),
-            pInputSurface: std::mem::ManuallyDrop::new(Some(in_view)),
-            ppFutureSurfaces: std::ptr::null_mut(),
-            ppPastSurfacesRight: std::ptr::null_mut(),
-            pInputSurfaceRight: std::mem::ManuallyDrop::new(None),
-            ppFutureSurfacesRight: std::ptr::null_mut(),
-        }];
-        // SAFETY: Ejecuta conversión BGRA -> NV12 en GPU y libera `ManuallyDrop` inmediatamente.
-        let blt_res = unsafe { video_context.VideoProcessorBlt(&processor, &out_view, 0, &streams) };
-        // SAFETY: Libera el `ManuallyDrop` de `pInputSurface` para evitar fuga COM.
-        let _ = unsafe { std::mem::ManuallyDrop::take(&mut streams[0].pInputSurface) };
-        blt_res.expect("VideoProcessorBlt should succeed");
+        let converter =
+            Nv12ShaderConverter::new(gpu.device()).expect("Nv12ShaderConverter::new should succeed");
+        let nv12_target =
+            Nv12RenderTarget::new(gpu.device(), w, h).expect("Nv12RenderTarget::new should succeed");
+        converter.convert(gpu.context(), &src_srv, &nv12_target);
 
         let mut renderer = PreviewRenderer::new_offscreen(&gpu, w, h)
             .expect("PreviewRenderer::new_offscreen should succeed");
         let roundtrip = renderer
-            .render_nv12_to_bgra_readback(&nv12_tex)
+            .render_nv12_to_bgra_readback(&nv12_target.texture)
             .expect("readback should succeed");
 
         let cx = (w as usize) / 2;

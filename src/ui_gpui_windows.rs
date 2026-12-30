@@ -2805,7 +2805,17 @@ fn gpui_engine_loop(
             cmd_dirty = true;
         }
 
-        if desktop.is_none() && Instant::now() >= next_capture_retry {
+        let skip_idle_capture =
+            active.is_none() && preview_paused.load(Ordering::Acquire);
+        if skip_idle_capture && desktop.is_some() {
+            // Al pausar el preview o minimizar sin salida activa, soltamos `IDXGIOutputDuplication`
+            // para que Windows DWM mantenga libres los planos hardware MPO de vídeo (Chrome/juegos).
+            desktop = None;
+            capture_retry_attempts = 0;
+            capture_lost_since = None;
+        }
+
+        if !skip_idle_capture && desktop.is_none() && Instant::now() >= next_capture_retry {
             desktop = open_desktop_capture(
                 &gpu,
                 &preview,
@@ -2834,19 +2844,18 @@ fn gpui_engine_loop(
         }
 
         let mut capture_lost = false;
-        let skip_idle_capture =
-            active.is_none() && preview_paused.load(Ordering::Acquire);
+        let need_nv12 = active.is_some();
         if !skip_idle_capture
             && let Some(cap) = desktop.as_mut()
         {
-            let timeout_ms = if active.is_some() {
+            let timeout_ms = if need_nv12 {
                 4
             } else if woke_from_cmd {
                 0
             } else {
                 4
             };
-            match cap.capture_nv12(timeout_ms) {
+            match cap.capture_frame(timeout_ms, need_nv12) {
                 Ok(_) => {
                     let cur_size = cap.desktop_size();
                     if cur_size != state.active_desktop_size {
@@ -3031,7 +3040,7 @@ fn open_desktop_capture(
             }
             cap.set_vertical_layers(v_enabled, v_layers.to_vec());
             for _ in 0..5 {
-                if cap.capture_nv12(10).is_err() || cap.has_captured_frame() {
+                if cap.capture_frame(10, false).is_err() || cap.has_captured_frame() {
                     break;
                 }
             }
