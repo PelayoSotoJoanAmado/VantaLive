@@ -356,6 +356,7 @@ pub struct DesktopCapture {
     vertical_bgra_rtv: Option<ID3D11RenderTargetView>,
     vertical_bgra_srv: Option<ID3D11ShaderResourceView>,
     vertical_nv12_target: Option<Nv12RenderTarget>,
+    vertical_nv12_dirty: bool,
     camera_slots: HashMap<String, CameraSlot>,
     window_slots: HashMap<u64, WindowSlot>,
     web_slots: HashMap<u64, WebSlot>,
@@ -504,6 +505,7 @@ impl DesktopCapture {
             vertical_bgra_rtv: None,
             vertical_bgra_srv: None,
             vertical_nv12_target: None,
+            vertical_nv12_dirty: true,
             camera_slots: HashMap::new(),
             window_slots: HashMap::new(),
             web_slots: HashMap::new(),
@@ -520,6 +522,20 @@ impl DesktopCapture {
     /// Devuelve una referencia a la textura NV12 actual en GPU (`DXGI_FORMAT_NV12`).
     pub fn nv12_texture(&self) -> &ID3D11Texture2D {
         &self.nv12_target.texture
+    }
+
+    /// Prepara el último frame compuesto para codificar, incluso después de abrir una
+    /// nueva captura en modo preview. No expone una textura sin contenido inicializado.
+    pub fn prepare_nv12_for_encode(&mut self) -> bool {
+        if !self.has_frame {
+            return false;
+        }
+        if self.nv12_dirty {
+            self.nv12_converter
+                .convert(&self.context, &self.bgra_srv, &self.nv12_target);
+            self.nv12_dirty = false;
+        }
+        true
     }
 
     /// Devuelve una referencia a la textura BGRA actual en GPU (`DXGI_FORMAT_B8G8R8A8_UNORM`).
@@ -927,6 +943,7 @@ impl DesktopCapture {
         }
         let target = Nv12RenderTarget::new(&self.device, VERTICAL_WIDTH, VERTICAL_HEIGHT)?;
         self.vertical_nv12_target = Some(target);
+        self.vertical_nv12_dirty = true;
         Ok(())
     }
 
@@ -942,7 +959,10 @@ impl DesktopCapture {
             .vertical_nv12_target
             .as_ref()
             .ok_or_else(|| "vertical_nv12_target missing".to_string())?;
-        self.nv12_converter.convert(&self.context, srv, target);
+        if self.vertical_nv12_dirty {
+            self.nv12_converter.convert(&self.context, srv, target);
+            self.vertical_nv12_dirty = false;
+        }
         Ok(&target.texture)
     }
 
@@ -1025,6 +1045,7 @@ impl DesktopCapture {
                     VERTICAL_HEIGHT,
                     &self.vertical_layers,
                 )?;
+                self.vertical_nv12_dirty = true;
             }
             self.compositor
                 .prune_unused_images(&[horiz_layers, &self.vertical_layers]);
@@ -1216,10 +1237,8 @@ impl DesktopCapture {
                         self.transform_dirty = false;
                         self.layers_dirty = false;
                     }
-                } else if need_nv12 && self.nv12_dirty && self.has_frame {
-                    self.nv12_converter
-                        .convert(&self.context, &self.bgra_srv, &self.nv12_target);
-                    self.nv12_dirty = false;
+                } else if need_nv12 {
+                    self.prepare_nv12_for_encode();
                 }
                 Ok(())
             }
@@ -1352,6 +1371,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn preview_only_frame_is_converted_on_demand_before_encoding() {
+        let gpu = GpuDevice::new().expect("GPU D3D11 should initialize");
+        let mut cap = DesktopCapture::new(&gpu, 1280, 720)
+            .expect("DXGI DesktopCapture should initialize");
+        assert!(!cap.prepare_nv12_for_encode(), "no frame has been composed yet");
+
+        // Una escena vacía permite crear un frame BGRA sin esperar cambios en el escritorio.
+        cap.set_layers(Vec::new());
+        assert!(cap.recomposite_now().expect("BGRA composition should succeed"));
+        assert!(cap.has_captured_frame());
+        assert!(cap.nv12_dirty);
+        assert!(cap.prepare_nv12_for_encode());
+        assert!(!cap.nv12_dirty);
+        assert!(cap.prepare_nv12_for_encode());
+        assert!(!cap.nv12_dirty);
+    }
+
+    #[test]
+    fn vertical_nv12_is_invalidated_only_when_composited() {
+        let gpu = GpuDevice::new().expect("GPU D3D11 should initialize");
+        let mut cap = DesktopCapture::new(&gpu, 1280, 720)
+            .expect("DXGI DesktopCapture should initialize");
+        cap.set_layers(Vec::new());
+        cap.set_vertical_layers(true, Vec::new());
+        assert!(cap.recomposite_now().expect("BGRA composition should succeed"));
+        assert!(cap.vertical_nv12_dirty);
+        cap.convert_vertical_to_nv12().expect("first conversion should succeed");
+        assert!(!cap.vertical_nv12_dirty);
+        cap.convert_vertical_to_nv12().expect("cached conversion should succeed");
+        assert!(!cap.vertical_nv12_dirty);
+        cap.set_vertical_layers(true, Vec::new());
+        assert!(cap.recomposite_now().expect("BGRA composition should succeed"));
+        assert!(cap.vertical_nv12_dirty);
     }
 
     #[test]

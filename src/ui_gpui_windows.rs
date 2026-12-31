@@ -2209,6 +2209,38 @@ fn gpui_engine_loop(
         let mut pending_layers: Option<(Vec<LayerSpec>, bool, Vec<LayerSpec>)> = None;
         let woke_from_cmd = woke_cmd.is_some();
         while let Some(cmd) = woke_cmd.take().or_else(|| cmd_rx.try_recv().ok()) {
+            // El preview pausado libera DXGI en espera. Una salida debe recuperar
+            // la captura antes de crear el pipeline, incluso desde un hotkey.
+            if active.is_none()
+                && desktop.is_none()
+                && matches!(
+                    &cmd,
+                    EngineCommand::StartRecording
+                        | EngineCommand::StartStreaming(_)
+                        | EngineCommand::SetReplayBuffer { enabled: true, .. }
+                )
+            {
+                desktop = open_desktop_capture(
+                    &gpu,
+                    &preview,
+                    &preview_wake,
+                    &preview_v,
+                    &preview_v_wake,
+                    state.selected_display_index(),
+                    state.video.width,
+                    state.video.height,
+                    state.capture_transform,
+                    current_h_layers.as_deref(),
+                    current_v_enabled,
+                    &current_v_layers,
+                    &mut last_capture_err,
+                );
+                if let Some(cap) = desktop.as_ref() {
+                    state.active_desktop_size = cap.desktop_size();
+                    capture_retry_attempts = 0;
+                    cmd_dirty = true;
+                }
+            }
             match cmd {
                 EngineCommand::SelectDisplay(output_idx) => {
                     if state.can_change_capture_settings()
@@ -2883,7 +2915,7 @@ fn gpui_engine_loop(
                     }
                 }
                 Err(err) => {
-                    log::warn!("GPUI DesktopCapture::capture_nv12 error ({err}); resetting");
+                    log::warn!("GPUI DesktopCapture::capture_frame error ({err}); resetting");
                     capture_lost = true;
                 }
             }
@@ -2894,6 +2926,8 @@ fn gpui_engine_loop(
             // Al entrar o salir de pantalla completa exclusiva (ej. Valorant), Windows invalida
             // `IDXGIOutputDuplication` (`DXGI_ERROR_ACCESS_LOST`). Intentamos reconectar al instante
             // antes de esperar backoff para no cortar la grabación, directo ni Replay Buffer.
+            // Suelta la duplicación anterior antes de solicitar otra sobre el mismo monitor.
+            drop(desktop.take());
             desktop = open_desktop_capture(
                 &gpu,
                 &preview,
@@ -2922,7 +2956,9 @@ fn gpui_engine_loop(
         audio_monitor.pump_inputs(&mut state);
 
         if let Some(pipeline) = active.as_mut() {
-            let step_res = if let Some(cap) = desktop.as_mut() {
+            let step_res = if let Some(cap) = desktop.as_mut()
+                && cap.prepare_nv12_for_encode()
+            {
                 capture_lost_since = None;
                 step_pipeline_frame(pipeline, cap, &mut audio_monitor, &mut state)
             } else {
